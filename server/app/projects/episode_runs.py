@@ -25,8 +25,11 @@ from server.app.models import CredentialFreeRequest
 from server.app.projects.episode_export import export_episodes
 from server.app.projects.models import EpisodeItem, EpisodeRun
 from server.app.projects.shared_assets import previous_episode_tail
-from server.app.tasks.models import TaskBatch
-from server.app.tasks.service import TaskService
+from server.app.projects.video_wait import (
+    request_recheck, retry_candidates, retry_failed_units, waiting_states,
+)
+from server.app.tasks.models import TaskBatch, TaskItem
+from server.app.tasks.service import VIDEO_TASK_TYPES, TaskConflict, TaskService
 from server.app.video_model_profiles import video_model_profile
 
 log = logging.getLogger(__name__)
@@ -34,6 +37,10 @@ log = logging.getLogger(__name__)
 Current = Annotated[CurrentUser, Depends(require_csrf)]
 Reader = Annotated[CurrentUser, Depends(require_user)]
 Database = Annotated[Session, Depends(get_db)]
+
+
+class VideoRetry(CredentialFreeRequest):
+    retry_key: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class ScriptInfo(CredentialFreeRequest):
@@ -117,16 +124,41 @@ def _response(db, run):
         TaskBatch.owner_user_id == run.owner_user_id,
         TaskBatch.id.in_([row.task_id for row in rows if row.task_id]),
     ))}
+    video_tasks = [t.id for t in tasks.values() if t.task_type in VIDEO_TASK_TYPES]
+    waits = waiting_states(db, video_tasks, run.owner_user_id) if video_tasks else {}
+    readings = {}
+    if video_tasks:
+        for batch_id, position, progress in db.execute(
+            select(TaskItem.batch_id, TaskItem.position, TaskItem.result_snapshot["provider_progress"].as_integer())
+            .where(TaskItem.batch_id.in_(video_tasks), TaskItem.status.in_(("running", "waiting_provider")))
+            .order_by(TaskItem.position)
+        ):
+            if type(progress) is int and 0 <= progress <= 100:
+                readings.setdefault(batch_id, []).append({"position": position, "progress": progress})
     held, spent = episode_run_cost(db, run.id)
     episodes = []
     for row in rows:
         task = tasks.get(row.task_id)
+        if task and task.project_id != row.project_id:
+            task = None
+        recovery = {}
+        if task and row.stage == "videos":
+            recovery = waits.get(task.id, {})
+            if row.error and not recovery and run.status in ("attention", "running"):
+                _, key = retry_candidates(db, task)
+                if key:
+                    recovery = {"retryable_video": True, "video_retry_key": key}
         episodes.append({
             "title": row.title, "project_id": None if row.stage in ("draft", "queued") else row.project_id,
-            "stage": row.stage, "error": row.error, "task_id": row.task_id,
+            "stage": row.stage, "error": (
+                "视频生成失败，已确认失败单元未扣费，可单独重试。"
+                if recovery.get("retryable_video") else row.error
+            ), "task_id": row.task_id,
+            **recovery,
             "completed": task.completed_items if task else 0, "total": task.total_items if task else 0,
             "task_status": task.status if task else None,
             **{k: v for k, v in row.details.items() if k != "script_context"},
+            **({"provider_progress": readings.get(task.id, [])} if task and row.stage == "videos" else {}),
         })
     return {"id": run.id, "status": run.status, "episodes": episodes, "spent_units": spent,
             "held_units": held, "budget_units": run.options.get("budget_units"), "auto": run.options["auto"],
@@ -225,6 +257,42 @@ def configure_episode_runs(app, worker, advance, preflight):
     @app.get("/api/episode-runs/{run_id}")
     def detail(run_id: str, current: Reader, db: Database):
         return _response(db, _owned(db, current.id, run_id))
+
+    def video_batch(db, owner, run_id, project_id):
+        run = _owned(db, owner, run_id, lock=True)
+        episode = db.scalar(_items(run_id).where(
+            EpisodeItem.project_id == project_id
+        ).with_for_update())
+        if not episode:
+            raise HTTPException(404, "Episode not found")
+        batch = db.scalar(select(TaskBatch).where(
+            TaskBatch.id == episode.task_id, TaskBatch.owner_user_id == owner,
+            TaskBatch.project_id == project_id, TaskBatch.task_type.in_(VIDEO_TASK_TYPES),
+        ))
+        if run.status in ("complete", "cancelled") or episode.stage != "videos" or not batch:
+            raise HTTPException(409, "该集当前没有待处理的视频任务")
+        return run, episode, batch
+
+    @app.post("/api/episode-runs/{run_id}/episodes/{project_id}/recheck", status_code=202)
+    def recheck(run_id: str, project_id: str, current: Current, db: Database):
+        run, _, batch = video_batch(db, current.id, run_id, project_id)
+        request_recheck(db, batch)
+        db.commit()
+        return _response(db, run)
+
+    @app.post("/api/episode-runs/{run_id}/episodes/{project_id}/retry-video", status_code=202)
+    def retry_video(run_id: str, project_id: str, payload: VideoRetry, current: Current, db: Database):
+        run, episode, batch = video_batch(db, current.id, run_id, project_id)
+        preflight(db)
+        try:
+            retry_failed_units(db, run, episode, batch, payload.retry_key)
+            db.commit()
+        except TaskConflict:
+            db.rollback()
+            raise HTTPException(409, "任务状态已变化，请刷新后重试") from None
+        worker.notify()
+        wake.set()
+        return _response(db, run)
 
     @app.post("/api/episode-runs/{run_id}/episodes/{position}/prioritize", status_code=202)
     def prioritize_episode(run_id: str, position: int, current: Current, db: Database):

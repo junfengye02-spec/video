@@ -218,7 +218,7 @@ export function ShotList({
                     <span className={styles.meta}>
                       <span />
                       {generationItem
-                        ? <ShotTaskStatusLabel status={generationItem.status} />
+                        ? <ShotTaskStatusLabel item={generationItem} />
                         : <ShotStatusLabel status={shot.status} />}
                     </span>
                     {dependencyMessage ? (

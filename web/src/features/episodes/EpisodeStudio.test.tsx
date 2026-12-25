@@ -5,17 +5,31 @@ import { httpClient } from "../../platform/http/HttpClient";
 import { generationService } from "../generation/GenerationService";
 import { batches, type Run } from "./episodeBatch";
 import { EpisodeStudio } from "./EpisodeStudio";
+import { defaultsKey } from "./modelDefaults";
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); localStorage.removeItem(defaultsKey); });
 
 function setup(configured = true, initialScript = "推门。\n---\n回头。") {
+  if (!vi.isMockFunction(httpClient.json)) {
+    vi.spyOn(httpClient, "json").mockResolvedValue({enabled:false, model:"gpt-6.3-astra"});
+  }
+  const profile = {
+    provider: "newapi", operation: "text_to_video" as const, supported_duration_seconds: [],
+    supports_start_frame: false, supports_end_frame: false, supports_extend: false,
+    supports_multi_shot_prompt: true, max_narrative_beats_per_unit: null,
+    contract_source: "provider_catalog" as const, profile_revision: "test",
+    duration_configuration_status: "configured" as const,
+  };
   vi.spyOn(generationService, "listModels").mockImplementation(async capability => ({
-    capability, models: ["Dreamina Seedance 2.6 flash", "gpt-5.5", "gpt-image-2"],
-    profiles: configured ? [{
-      model_id: "Dreamina Seedance 2.6 flash", operation: "text_to_video",
+    capability, models: capability === "video" ? ["Muse 2 Video", "muse-video-2.0", "Dreamina Seedance 2.6 flash"] : ["gpt-5.5", "gpt-image-2"],
+    profiles: configured && capability === "video" ? [{
+      ...profile, model_id: "muse-video-2.0", fixed_duration_seconds: null,
+      duration_mode: "flexible", min_duration_seconds: 4, max_duration_seconds: 15, step_duration_seconds: 1,
+    }, {
+      ...profile, model_id: "Dreamina Seedance 2.6 flash", min_duration_seconds: null, max_duration_seconds: null,
       duration_mode: "fixed", fixed_duration_seconds: 10,
     }] : [],
-  } as Awaited<ReturnType<typeof generationService.listModels>>));
+  }));
   vi.spyOn(batches, "list").mockResolvedValue({runs: []});
   const start = vi.spyOn(batches, "start");
   function Editor() {
@@ -28,7 +42,7 @@ function setup(configured = true, initialScript = "推门。\n---\n回头。") {
 }
 
 const run: Run = {
-  id:"run1", status:"requests", created_at:"2026-01-01", auto:true, video_model:"Dreamina Seedance 2.6 flash",
+  id:"run1", status:"requests", created_at:"2026-01-01", auto:true, video_model:"muse-video-2.0",
   budget_units:12000000, spent_units:3000, held_units:0, episodes:[
     {title:"雨夜", stage:"requests", project_id:"pid", plan_id:"plan", completed:0, total:0, task_id:null, error:null},
   ],
@@ -70,7 +84,7 @@ it("keeps retry identity, previews the exact plan, then explicitly releases the 
   expect(start.mock.calls[0]).toEqual(start.mock.calls[1]);
   expect(start).toHaveBeenCalledWith(expect.objectContaining({
     concurrency:2, review_requests:true, duration_policy:"strict",
-    duration_seconds:30, allow_longer:false, idempotency_key:expect.any(String),
+    video_model:"muse-video-2.0", duration_seconds:30, allow_longer:false, idempotency_key:expect.any(String),
   }));
   expect(read).toHaveBeenCalledWith("/api/projects/pid/generation-plan/plan/requests",{method:"GET"});
   expect(control).not.toHaveBeenCalled();
@@ -187,4 +201,22 @@ it("lets the creator opt out of the enabled GPT cleanup default for a single pro
   fireEvent.click(await enabledButton("确认生成方案"));
   expect(start).toHaveBeenCalledTimes(1);
   expect(start.mock.calls[0][0]).not.toHaveProperty("cleanup_model");
+});
+
+it("distinguishes the episode length from the exact default model’s per-call range", async () => {
+  setup();
+  expect(await screen.findByText(/单次生成 4–15 秒，按内容时长向上取整到秒/)).toBeVisible();
+  fireEvent.click(screen.getByText("高级设置"));
+  expect(screen.getByRole("button", {name: "分镜视频"})).toHaveTextContent("muse-video-2.0 · 单次 4–15 秒，每档 1 秒");
+});
+
+it("keeps an explicit saved video model and its own duration", async () => {
+  localStorage.setItem(defaultsKey, JSON.stringify({video: "Dreamina Seedance 2.6 flash"}));
+  const start = setup().mockResolvedValue(run);
+  fireEvent.click(screen.getByText("高级设置"));
+  expect(await screen.findByRole("button", {name: "分镜视频"})).toHaveTextContent("Dreamina Seedance 2.6 flash");
+  expect(screen.queryByText(/单次生成 4–15 秒/)).toBeNull();
+  fireEvent.click(await enabledButton("一键成片 · 2 集"));
+  fireEvent.click(await enabledButton("确认并生成 2 集"));
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({video_model: "Dreamina Seedance 2.6 flash"}));
 });

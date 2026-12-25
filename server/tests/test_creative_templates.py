@@ -13,7 +13,7 @@ def test_versioned_templates_are_stage_scoped():
     assert len(lianjing.template_versions(*range(1, 19))) == 18
     for number in range(1, 19):
         template = lianjing.template(number)
-        assert template["version"] == "1.0"
+        assert template["version"] == ("1.0.1" if number == 6 else "1.0")
         assert template["body"] and template["delivery"] and template["inputs"]
     raw = "  雨夜。\n\n林岚推门。  "
     request = prepare_storyboard_request(

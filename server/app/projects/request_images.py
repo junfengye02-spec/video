@@ -21,7 +21,7 @@ def preview_images(
         for image in request.get("images") or []:
             # An unresolved predecessor must stay unillustrated until dispatch.
             asset = by_id.get(image.get("asset_id"))
-            digest = image.get("sha256")
+            digest = image.get("source_sha256") or image.get("sha256")
             if not asset or not digest:
                 continue
             for ref in asset.get("reference_images") or []:
@@ -45,7 +45,10 @@ def preview_images(
                         image["media_url"] = media_download_url(
                             project_id, rel.as_posix()
                         )
-                        image["label"] = asset.get("label")
+                        suffix = {"face": " · 正脸", "full_body": " · 全身"}.get(
+                            image.get("view"), ""
+                        )
+                        image["label"] = (asset.get("label") or asset["id"]) + suffix
                         break
                 except (HTTPException, OSError, RuntimeError, ValueError):
                     continue

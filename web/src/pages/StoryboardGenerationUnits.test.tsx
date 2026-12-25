@@ -518,7 +518,7 @@ describe("Storyboard generation-unit mock E2E", () => {
     expect(screen.getByRole("button", { name: "生成 1 个待处理单元" })).toBeInTheDocument();
   });
 
-  it("requires whole-unit confirmation and retains the old active asset during replacement", async () => {
+  it.each([null, 40])("requires whole-unit confirmation and retains the old active asset during replacement at %s progress", async (progress) => {
     const sourceShots = shots(2);
     const old = unit(sourceShots, 1, "omni_flash-10s", 10, {
       id: "unit-old",
@@ -568,6 +568,7 @@ describe("Storyboard generation-unit mock E2E", () => {
       response.task.items = response.task.items?.map((item) => ({
         ...item,
         status: "waiting_provider" as const,
+        result: progress === null ? null : { provider_progress: progress },
       })) ?? [];
       return response;
     });
@@ -601,7 +602,7 @@ describe("Storyboard generation-unit mock E2E", () => {
       generation_plan_id: replacementPlan.id,
       generation_unit_ids: [replacement.id],
     })));
-    expect(await screen.findByText("等待中")).toBeInTheDocument();
+    expect(await screen.findByText(progress === null ? "等待中" : "供应商生成中 40%")).toBeInTheDocument();
     expect(screen.getByText(/assets\/video\/units\/unit-old\/v1\.mp4/)).toBeInTheDocument();
   });
 

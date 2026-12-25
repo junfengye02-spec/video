@@ -460,6 +460,25 @@ class TaskService:
             raise TaskNotFound
         return batch
 
+    def can_retry_uncharged_unit(self, batch: TaskBatch, item: TaskItem, *, lock: bool) -> bool:
+        if item.batch_id != batch.id or not item.billing_job_id:
+            return False
+        job = self._generation_job_for_item(item)
+        # Deadline-based missing receipt/result statuses are not evidence
+        # that a provider failed to generate the original clip.
+        if not job or job.status not in {
+            "provider_pricing_unstable_no_charge",
+            "provider_quote_rate_limited_no_charge",
+            "provider_pricing_unavailable_no_charge",
+            "provider_not_submitted_no_charge",
+            "provider_rejected_no_charge",
+            "failed_no_charge",
+        }:
+            return False
+        return self._rotatable_failed_generation_unit(
+            item=item, batch=batch, billing_job=job, lock=lock, strict=False,
+        ) is not None
+
     def retry_owned_item(
         self,
         *,
@@ -467,6 +486,7 @@ class TaskService:
         item_id: str,
         owner_user_id: str,
         project_id: str,
+        commit: bool = True,
     ) -> TaskItem:
         batch = self.require_owned_batch(batch_id, owner_user_id, project_id)
         item = self.db.scalar(
@@ -581,6 +601,10 @@ class TaskService:
                 reopened.append(dependent)
 
         self._refresh_batch_fields(batch)
+        if not commit:
+            # An episode retry commits its failed roots and run state together.
+            self.db.flush()
+            return item
         self.db.commit()
         self._emit_item(batch, item, "Task item queued for retry")
         for dependent in reopened:
@@ -1242,7 +1266,8 @@ class TaskService:
         now = _now()
         item.billing_job_id = billing_job_id
         item.status = "waiting_provider"
-        item.progress = max(5, item.progress)
+        if "provider_progress" not in (item.result_snapshot or {}):
+            item.progress = max(5, item.progress)
         item.retryable = False
         item.error_code = None
         item.error_message = None
@@ -1256,6 +1281,45 @@ class TaskService:
         self._emit_item(batch, item, "Task item waiting for provider")
         self._emit_batch(batch, "Task waiting for provider")
         return True
+
+    def record_video_progress(self, job_id: str, progress: int) -> None:
+        """Keep the provider reading separate from local submission/publication milestones."""
+        if type(progress) is not int or not 0 <= progress <= 100:
+            return
+        # The initial poll can precede the worker binding the billing job.
+        item = self.db.scalar(
+            select(TaskItem)
+            .where(
+                TaskItem.task_type.in_(VIDEO_TASK_TYPES),
+                TaskItem.status.in_(("running", "waiting_provider")),
+                or_(
+                    TaskItem.billing_job_id == job_id,
+                    and_(TaskItem.billing_job_id.is_(None), TaskItem.settlement_key == job_id),
+                ),
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if item is None:
+            self.db.rollback()
+            return
+        batch = self.db.scalar(
+            select(TaskBatch).where(TaskBatch.id == item.batch_id).with_for_update(skip_locked=True)
+        )
+        if batch is None:
+            self.db.rollback()
+            return
+        try:
+            self._validate_claim_billing_job(item, batch, job_id)
+        except TaskStateError:
+            return
+        item.result_snapshot = {**(item.result_snapshot or {}), "provider_progress": progress}
+        item.progress = progress
+        # Only update the numeric projection, never advance task or unit state here.
+        self.db.flush()
+        batch.progress = int(self.db.scalar(
+            select(func.avg(TaskItem.progress)).where(TaskItem.batch_id == batch.id)
+        ))
+        self.db.commit()
 
     def record_provider_poll(
         self,
@@ -1294,6 +1358,10 @@ class TaskService:
         for item in items:
             item.status = "queued"
             # The next claim resumes local publication and is not a provider retry.
+            if "provider_progress" in (item.result_snapshot or {}):
+                item.result_snapshot = {
+                    k: v for k, v in item.result_snapshot.items() if k != "provider_progress"
+                } or None
             item.attempt_count = max(0, item.attempt_count - 1)
             item.retryable = True
             item.error_code = None
@@ -1886,7 +1954,8 @@ class TaskService:
                 else:
                     item.status = "waiting_provider"
                     item.retryable = False
-                    item.progress = max(5, item.progress)
+                    if "provider_progress" not in (item.result_snapshot or {}):
+                        item.progress = max(5, item.progress)
                     item.provider_wait_started_at = item.provider_wait_started_at or now
                     item.provider_next_poll_at = now
                 batch_ids.add(item.batch_id)

@@ -55,22 +55,30 @@ def versions(key: str, db: Annotated[Session, Depends(get_db)]):
         .where(TemplateRevision.number == number)
         .order_by(TemplateRevision.revision.desc())
     )
+    base = builtin(number)
     return {
         "versions": [
             *(
                 {"version": r.version, "body": r.body, "restored_from": r.restored_from}
                 for r in rows
             ),
-            {"version": "1.0", "body": builtin(number)["body"]},
+            *(
+                [{"version": base["version"], "body": base["body"]}]
+                if base["version"] != "1.0"
+                else []
+            ),
+            {"version": "1.0", "body": builtin(number, original=True)["body"]},
         ]
     }
 
 
 class PublishRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    expected_version: str = Field(pattern=r"^1\.[0-9]{1,9}$")
+    expected_version: str = Field(pattern=r"^1\.(?:[0-9]{1,9}|0\.1)$")
     body: str | None = Field(default=None, min_length=1, max_length=10000)
-    restore_version: str | None = Field(default=None, pattern=r"^1\.[0-9]{1,9}$")
+    restore_version: str | None = Field(
+        default=None, pattern=r"^1\.(?:[0-9]{1,9}|0\.1)$"
+    )
 
     @model_validator(mode="after")
     def single_operation(self):
@@ -100,7 +108,11 @@ def publish(
     body = payload.body
     if payload.restore_version:
         if payload.restore_version == "1.0":
+            body = builtin(number, original=True)["body"]
+        elif payload.restore_version == default["version"]:
             body = default["body"]
+        elif payload.restore_version.count(".") != 1:
+            raise HTTPException(404, "未找到历史版本")
         else:
             older = db.get(TemplateRevision, (number, int(payload.restore_version[2:])))
             if not older or older.version != payload.restore_version:

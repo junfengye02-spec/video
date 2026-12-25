@@ -96,6 +96,45 @@ describe("VideoModelAdminPage", () => {
     expect(screen.queryByText("removed/model-v1")).not.toBeInTheDocument();
   });
 
+  it.each([[null, true], [6, true], [1, false]] as const)("preserves limit %s and multi-shot %s", async (limit, multi) => {
+    const model = catalog.models[0];
+    if (limit) serviceMocks.listAdminVideoModels.mockResolvedValueOnce({
+      ...catalog, models: [{...model, operation_rules: {text_to_video: {
+        call_duration_seconds: 10, max_narrative_beats_per_unit: limit, supports_multi_shot_prompt: multi,
+      }}}],
+    });
+    render(<VideoModelAdminPage />);
+    fireEvent.change(await screen.findByLabelText(model.model_id + " · 输入模式"), {target: {value: "text_to_video"}});
+    expect(screen.getByLabelText("段内切镜")).toHaveProperty("checked", multi);
+    expect(screen.getByLabelText("最多镜数")).toHaveValue(limit);
+    const review = screen.getAllByRole("button", { name: "复核变更" })[0];
+    expect(review).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("验证状态"), {target: {value: "verified"}});
+    fireEvent.click(review);
+    const dialog = screen.getByRole("dialog", { name: "确认 " + model.model_id });
+    expect(dialog).toHaveTextContent("最多镜数 " + (limit ?? "不限"));
+    fireEvent.change(within(dialog).getByLabelText("变更原因"), {target: {value: "配置多镜"}});
+    fireEvent.click(within(dialog).getByRole("button", {name: "保存时长"}));
+    await waitFor(() => expect(serviceMocks.updateAdminVideoModelDuration).toHaveBeenCalledWith(
+      model.model_id, expect.objectContaining({ operation_rules: {text_to_video: expect.objectContaining({
+        supports_multi_shot_prompt: multi, max_narrative_beats_per_unit: limit,
+      })}}),
+    ));
+  });
+
+  it.each([["muse-video-2.0", true], ["Muse 2 Video", false]] as const)(
+    "respects the image-to-video start-frame default for %s", async (modelId, expected) => {
+      serviceMocks.listAdminVideoModels.mockResolvedValueOnce({
+        ...catalog, models: [{ ...catalog.models[0], model_id: modelId }],
+      });
+      render(<VideoModelAdminPage />);
+      fireEvent.change(await screen.findByLabelText(modelId + " · 输入模式"), {target: {value: "image_to_video"}});
+      expect(screen.getByLabelText("首帧绑定")).toHaveProperty("checked", expected);
+      expect(screen.getByLabelText("最多镜数")).toHaveAttribute("placeholder", "不限");
+      expect(screen.getByRole("button", {name: "复核变更"})).toBeDisabled();
+    },
+  );
+
   it("requires confirmation and a reason before saving, then shows the new version", async () => {
     render(<VideoModelAdminPage />);
     const modelId = catalog.models[0].model_id;

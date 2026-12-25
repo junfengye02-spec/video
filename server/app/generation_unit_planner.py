@@ -793,6 +793,32 @@ def _pending_runs(
     return runs
 
 
+def _character_looks(
+    shots: Sequence[Mapping[str, Any]],
+    series_bible: Mapping[str, Any] | None,
+) -> dict[str, list[tuple[str, str]]]:
+    """Match the provider's union of forward and reverse asset links."""
+    links: dict[str, set[str]] = {}
+    for shot in shots:
+        for ref in shot.get("asset_ids") or []:
+            links.setdefault(str(ref).strip(), set()).add(str(shot["id"]))
+
+    looks: dict[str, list[tuple[str, str]]] = {}
+    for asset in (series_bible or {}).get("assets") or []:
+        if not isinstance(asset, Mapping) or asset.get("kind") != "character":
+            continue
+        character = str(asset.get("character_id") or "").strip()
+        asset_id = str(asset.get("id") or "").strip()
+        if not character or not asset_id:
+            continue
+        look = str(asset.get("look_id") or "").strip()
+        shot_ids = {str(raw).strip() for raw in asset.get("shot_ids") or []}
+        shot_ids.update(links.get(asset_id, ()))
+        for shot_id in shot_ids:
+            looks.setdefault(shot_id, []).append((character, look))
+    return looks
+
+
 def _plan_run(
     shots: Sequence[Mapping[str, Any]],
     *,
@@ -930,9 +956,11 @@ def _plan_run(
                 segments[index] = segment.model_copy(
                     update={"recommended_content_duration_seconds": round(seconds, 6)}
                 )
+    looks = _character_looks(shots, series_bible)
     groups, conflict = _partition(
         segments,
         shots=segment_shots,
+        looks=looks,
         operations=segment_operations,
         profiles=segment_profiles,
         target=target_hint,
@@ -996,6 +1024,7 @@ def _plan_run(
                 shots=segment_shots,
                 start=start,
                 end=end + 1,
+                looks=looks,
                 operations=segment_operations,
                 profiles=segment_profiles,
                 director=director,
@@ -1045,6 +1074,7 @@ def _partition(
     segments: Sequence[GenerationSegment],
     *,
     shots: Sequence[Mapping[str, Any]],
+    looks: Mapping[str, list[tuple[str, str]]],
     operations: Sequence[VideoOperation],
     profiles: Sequence[VideoModelProfile],
     target: float | None,
@@ -1107,13 +1137,14 @@ def _partition(
                 shots=shots,
                 start=start,
                 end=end,
+                looks=looks,
                 operations=operations,
                 profiles=profiles,
                 director=director,
                 boundaries=boundaries,
                 merge_after=merge_after,
             )
-            if cap and minimum > cap + 1e-8:
+            if not rejection and cap and minimum > cap + 1e-8:
                 rejection = f"至少需要 {minimum:g} 秒，超过当前模式 {cap:g} 秒上限"
             if rejection:
                 ids = "、".join(seg.source_shot_id for seg in segments[start:end])
@@ -1269,6 +1300,7 @@ def _group_rejection(
     shots: Sequence[Mapping[str, Any]],
     start: int,
     end: int,
+    looks: Mapping[str, list[tuple[str, str]]],
     operations: Sequence[VideoOperation],
     profiles: Sequence[VideoModelProfile],
     director: bool,
@@ -1278,6 +1310,14 @@ def _group_rejection(
     for segment in segments[start + 1 : end]:
         if segment.source_shot_id in boundaries:
             return boundaries[segment.source_shot_id]
+    # Check the entire candidate, since cutaways can separate two looks.
+    selected: dict[str, str] = {}
+    for segment in segments[start:end]:
+        for character, look in looks.get(segment.source_shot_id, ()):
+            if selected.setdefault(character, look) != look:
+                if end == start + 1:
+                    return f"同一镜中角色 {character} 关联多套造型，请只保留一套"
+                return f"角色 {character} 换装，前后造型需分开生成"
     profile = profiles[start]
     if not director and any(
         operations[index] != operations[start] for index in range(start, end)
@@ -1303,7 +1343,8 @@ def _group_rejection(
         )
         if enforce_limits and (
             not profile.supports_multi_shot_prompt
-            or end - start > profile.max_narrative_beats_per_unit
+            or (profile.max_narrative_beats_per_unit is not None
+                and end - start > profile.max_narrative_beats_per_unit)
         ):
             return f"当前模式最多合拍 {profile.max_narrative_beats_per_unit if profile.supports_multi_shot_prompt else 1} 镜"
         for index in range(start, end - 1):

@@ -19,7 +19,7 @@ import type {
 } from "../../../domain/types";
 import type { UIStrings } from "../../../i18n";
 import { Button, Dialog } from "../../../shared/ui";
-import { adoptedSeconds } from "../model/generationUnitMedia";
+import { adoptedSeconds, providerProgress } from "../model/generationUnitMedia";
 import styles from "./GenerationPlanPanel.module.css";
 
 type UnitRecord = GenerationUnit | GenerationExecutionUnit;
@@ -197,6 +197,7 @@ export function GenerationPlanPanel({
             {rows.map((row, index) => {
               const task = generationItems.get(row.unit.id);
               const status = task?.item.status ?? row.unit.status;
+              const progress = providerProgress(task?.item);
               const protectedUnit = generationPlan.protected_generation_unit_ids.includes(row.unit.id);
               const active = "active" in row.unit && row.unit.active === true;
               const planned = row.source === "plan" && row.unit.status === "planned";
@@ -223,7 +224,8 @@ export function GenerationPlanPanel({
                       {replacement ? <UnitBadge icon={<RefreshCw size={12} />} label={strings.unitStatusRegenerate} /> : null}
                       <UnitBadge
                         icon={planned ? <Check size={12} /> : undefined}
-                        label={unitStatusLabel(status, strings)}
+                        label={progress === null ? unitStatusLabel(status, strings)
+                          : `${strings.shotTaskStatusLabels.waiting_provider} ${progress}%`}
                       />
                     </span>
                   </header>

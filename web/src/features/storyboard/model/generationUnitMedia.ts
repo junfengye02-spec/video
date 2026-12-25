@@ -2,7 +2,15 @@ import type {
   GenerationExecutionSnapshot,
   GenerationExecutionUnit,
   Shot,
+  TaskItem,
 } from "../../../domain/types";
+
+export function providerProgress(item?: TaskItem): number | null {
+  if (item?.status !== "waiting_provider" && item?.status !== "running") return null;
+  const progress = item.result?.provider_progress;
+  return typeof progress === "number" && Number.isInteger(progress) && progress >= 0 && progress <= 100
+    ? progress : null;
+}
 
 export interface ShotGenerationUnitMedia {
   complete: boolean;

@@ -11,7 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
-from server.app.video_catalog import VIDEO_CATALOG
+from server.app.video_catalog import MUSE_VIDEO_MODEL, VIDEO_CATALOG
 
 VideoOperation = Literal[
     "text_to_video",
@@ -61,8 +61,8 @@ class DurationRule(BaseModel):
 class OperationRule(DurationRule):
     call_duration_seconds: float = Field(gt=0)
     verification_status: Literal["verified", "pending", "unsupported"] = "pending"
-    max_narrative_beats_per_unit: int = Field(default=1, ge=1)
-    supports_multi_shot_prompt: bool = False
+    max_narrative_beats_per_unit: int | None = Field(default=None, ge=1)
+    supports_multi_shot_prompt: bool = True
     supports_start_frame: bool = False
     supports_end_frame: bool = False
     max_reference_images: int | None = Field(default=None, ge=1)
@@ -97,9 +97,9 @@ class VideoModelProfile(BaseModel):
     supports_start_frame: bool = False
     supports_end_frame: bool = False
     supports_extend: bool = False
-    supports_sequential_beats: bool = False
-    supports_multi_shot_prompt: bool = False
-    max_narrative_beats_per_unit: int = Field(default=1, ge=1)
+    supports_sequential_beats: bool = True
+    supports_multi_shot_prompt: bool = True
+    max_narrative_beats_per_unit: int | None = Field(default=None, ge=1)
     max_reference_images: int | None = Field(default=None, ge=1)
     contract_source: ContractSource
     profile_revision: str
@@ -232,9 +232,9 @@ class _TechnicalCapability:
     supports_start_frame: bool = False
     supports_end_frame: bool = False
     supports_extend: bool = False
-    supports_sequential_beats: bool = False
-    supports_multi_shot_prompt: bool = False
-    max_narrative_beats_per_unit: int = 1
+    supports_sequential_beats: bool = True
+    supports_multi_shot_prompt: bool = True
+    max_narrative_beats_per_unit: int | None = None
     max_reference_images: int | None = None
 
 
@@ -283,8 +283,8 @@ _CAPABILITY_INDEX = {
     for capability in _STATIC_CAPABILITIES
 }
 
-# Plain image-to-video can mean reference guidance only. Allow a single
-# start-frame slot when the model also advertises native frame control.
+# Plain image-to-video can mean reference guidance only. The project
+# explicitly opts Muse into single-frame relay without marking it verified.
 _CATALOG_OPERATIONS: tuple[VideoOperation, ...] = (
     "text_to_video",
     "image_to_video",
@@ -292,6 +292,8 @@ _CATALOG_OPERATIONS: tuple[VideoOperation, ...] = (
 )
 for _model_id, _contract in VIDEO_CATALOG.items():
     for _operation in _CATALOG_OPERATIONS:
+        if _model_id == MUSE_VIDEO_MODEL and _operation == "first_last_frame_to_video":
+            continue
         _native_pair = (
             _operation == "first_last_frame_to_video"
             and "first-last-frame" in _contract["video_modes"]
@@ -303,7 +305,10 @@ for _model_id, _contract in VIDEO_CATALOG.items():
             or (
                 _operation == "image_to_video"
                 and "image-to-video" in _contract["video_modes"]
-                and "first-last-frame" in _contract["video_modes"]
+                and (
+                    _model_id == MUSE_VIDEO_MODEL
+                    or "first-last-frame" in _contract["video_modes"]
+                )
             ),
             supports_end_frame=_native_pair,
             max_reference_images=_contract["video_image_limit"],

@@ -53,6 +53,7 @@ from server.app.billing.execution import (
     ProviderResultUnavailable,
 )
 from server.app.billing.service import BillingService, ProviderPricingUnavailable
+from server.app.character_planning import is_character_sheet
 from server.app.core.config import AppSettings, get_settings
 from server.app.consistency import apply_consistency_scores, evaluate_storyboard_consistency
 from server.app.continuity_frames import (
@@ -217,6 +218,8 @@ from server.app.video_model_profiles import (
     GenerationPlan,
     VideoModelProfile,
     build_generation_plan,
+    maximum_duration_seconds,
+    video_model_profile,
     model_profiles,
     operation_for_shot,
 )
@@ -5201,17 +5204,24 @@ def create_app(
         elif selected:
             for asset in selected:
                 custom = len(selected) == 1
+                kind = payload.kind if custom else str(asset.get("kind"))
+                prompt = payload.prompt if custom else str(
+                    asset.get("prompt") or asset.get("description") or asset.get("label") or "resource"
+                )
+                # A character sheet has its own layout, independent of the
+                # episode's framing. Keep explicit pixel sizes and manual art.
+                sheet = kind == "character" and is_character_sheet(prompt) and payload.size in IMAGE_PRESETS
                 task_inputs.append(
                     (
                         {
-                            "kind": payload.kind if custom else str(asset.get("kind")),
+                            "kind": kind,
                             "label": payload.label if custom else str(asset.get("label") or "Resource"),
                             "description": payload.description if custom else str(asset.get("description") or ""),
-                            "prompt": payload.prompt if custom else str(asset.get("prompt") or asset.get("description") or asset.get("label") or "resource"),
+                            "prompt": prompt,
                             "model": payload.model,
                             "count": 1,
                             "size": payload.size,
-                            "aspect_ratio": payload.aspect_ratio,
+                            "aspect_ratio": "3:2" if sheet else payload.aspect_ratio,
                             "quality": payload.quality,
                         },
                         "resource_asset",
@@ -8008,6 +8018,7 @@ def create_app(
         try:
             generation_plan = build_generation_plan(
                 storyboard=scoped_storyboard,
+                series_bible=series_bible,
                 model_id=video_model,
                 shot_ids=payload.shot_ids,
                 target_duration_seconds=_creative_target_duration(creative_workflow),
@@ -9115,11 +9126,19 @@ def create_app(
                 if first and first.position < row.position and not first.error and first.stage in ("queued", "planning"):
                     return
             visible = shared_bible(db, store, run.id, pid)
+            # Read only the local duration contracts, before any provider call.
+            limits = [
+                maximum_duration_seconds(video_model_profile(opts["video_model"], op, db=db))
+                for op in ("text_to_video", "image_to_video")
+            ]
+            context = director_context(
+                visible, opts, row.position, row.details.get("script_context"),
+                max_unit_seconds=min((limit for limit in limits if limit), default=None),
+            )
             plan = queue_storyboard(pid, project, store, db, settings, StoryboardPlanRequest(
                 prompt_profile="lianjing", prompt=row.script, project_type="single_video",
                 text_model=opts["text_model"], video_model=opts["video_model"], control_end_frames=False,
-            ), shared_bible=director_context(visible, opts, row.position, row.details.get("script_context")),
-                cleanup_model=opts.get("cleanup_model"))
+            ), shared_bible=context, cleanup_model=opts.get("cleanup_model"))
             row.task_id = plan.task_id
             return
         if row.stage == "review":

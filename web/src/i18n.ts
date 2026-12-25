@@ -26,7 +26,7 @@ export interface UIStrings {
     unconfiguredDuration: string;
     fixedDuration: (seconds: number) => string;
     supportedDurations: (seconds: number[]) => string;
-    flexibleDuration: (minimum: number | null, maximum: number | null) => string;
+    flexibleDuration: (minimum: number | null, maximum: number | null, step?: number | null) => string;
     frameCapabilityBoth: string;
     frameCapabilityStart: string;
     frameCapabilityEnd: string;
@@ -74,6 +74,7 @@ export interface UIStrings {
     startFrame: string;
     endFrame: string;
     shots: string;
+    unlimited: string;
     refs: string;
     multi: string;
     invalidRule: string;
@@ -792,7 +793,7 @@ const STRINGS: Record<Locale, UIStrings> = {
       unconfiguredDuration: "The administrator has not configured a generation duration",
       fixedDuration: (seconds) => `Fixed ${seconds}s`,
       supportedDurations: (seconds) => `Supports ${seconds.join(" / ")}s`,
-      flexibleDuration: (minimum, maximum) => `Adjustable ${minimum ?? "?"}-${maximum ?? "?"}s`,
+      flexibleDuration: (minimum, maximum, step) => `${minimum ?? "?"}–${maximum ?? "?"}s per call${step ? `, ${step}s steps` : ""}`,
       frameCapabilityBoth: "Native first and last frames",
       frameCapabilityStart: "Native first frame",
       frameCapabilityEnd: "Native last frame",
@@ -840,6 +841,7 @@ const STRINGS: Record<Locale, UIStrings> = {
       startFrame: "Start frame",
       endFrame: "End frame",
       shots: "Shot limit",
+      unlimited: "Unlimited",
       refs: "Reference limit",
       multi: "Internal cuts",
       invalidRule: "Check the range, step and shot limit.",
@@ -1719,7 +1721,7 @@ const STRINGS: Record<Locale, UIStrings> = {
       unconfiguredDuration: "\u7ba1\u7406\u5458\u5c1a\u672a\u914d\u7f6e\u751f\u6210\u65f6\u957f",
       fixedDuration: (seconds) => `\u56fa\u5b9a ${seconds} \u79d2`,
       supportedDurations: (seconds) => `\u652f\u6301 ${seconds.join(" / ")} \u79d2`,
-      flexibleDuration: (minimum, maximum) => `\u53ef\u8c03 ${minimum ?? "?"}-${maximum ?? "?"} \u79d2`,
+      flexibleDuration: (minimum, maximum, step) => `单次 ${minimum ?? "?"}–${maximum ?? "?"} 秒${step ? `，每档 ${step} 秒` : ""}`,
       frameCapabilityBoth: "\u652f\u6301\u539f\u751f\u9996\u5c3e\u5e27",
       frameCapabilityStart: "\u652f\u6301\u539f\u751f\u9996\u5e27",
       frameCapabilityEnd: "\u652f\u6301\u539f\u751f\u5c3e\u5e27",
@@ -1767,6 +1769,7 @@ const STRINGS: Record<Locale, UIStrings> = {
       startFrame: "首帧绑定",
       endFrame: "末帧绑定",
       shots: "最多镜数",
+      unlimited: "不限",
       refs: "参考上限",
       multi: "段内切镜",
       invalidRule: "请检查时长范围、步长与镜数限制。",

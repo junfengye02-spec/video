@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Literal
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from server.app.billing.lease import (
@@ -270,6 +271,13 @@ def resume_billed_video_job(
         )
         heartbeat(force=True)
         if task.status in {"queued", "in_progress", "unknown"}:
+            # Both the first poll and the reconciliation worker pass this lease fence.
+            if task.status != "unknown" and getattr(task, "progress", None) is not None:
+                try:
+                    TaskService(db).record_video_progress(snapshot.id, task.progress)
+                except SQLAlchemyError:
+                    db.rollback()
+                    logging.getLogger(__name__).warning("Could not save video progress for job %s", snapshot.id)
             return outcome
         if task.status == "failed":
             outcome = "failed"

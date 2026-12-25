@@ -1,5 +1,5 @@
 // Keep the initial choices aligned with the production catalog. Saved choices win.
-export const defaultVideoModel = "Dreamina Seedance 2.6 flash";
+export const defaultVideoModel = "muse-video-2.0";
 export const defaultTextModel = "gpt-6.3-astra";
 export const imageRatios = ["1:1", "5:4", "4:5", "4:3", "3:4", "3:2", "2:3", "16:9", "9:16", "21:9"]
   .map(value => ({ value, label: value }));

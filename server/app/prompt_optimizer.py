@@ -11,7 +11,8 @@ from server.app.billing.execution import (
     finalize_billed_sync_result,
     retry_payment_required_quote,
 )
-from server.app.lianjing import ASSET_TEMPLATES, instructions
+from server.app.character_planning import SHEET_RULE
+from server.app.lianjing import ASSET_TEMPLATES, character_sheets_enabled, instructions
 from server.app.lianjing.versions import published_templates
 from server.app.model_output_normalization import (
     normalize_shot_language,
@@ -82,6 +83,8 @@ def _build_user_message(source_text: str, context: dict[str, Any] | None = None)
         )
         if context.get("reference_purpose") == "review":
             lines.append(_REVIEW_INSTRUCTIONS.get(context.get("asset_kind"), "Review board."))
+        elif context.get("asset_kind") == "character" and character_sheets_enabled():
+            lines.append("除非用户指定其他视角，否则正文以如下要求开头。" + SHEET_RULE)
         else:
             lines.append("Primary reference: a single view, one subject, no contact sheet or grid.")
         lines.append(

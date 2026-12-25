@@ -12,9 +12,11 @@ from server.app.billing.models import GenerationJob
 from server.app.billing.health import require_billing_worker_healthy
 from server.app.billing.bootstrap import ensure_billing_settings
 from server.app.billing.lease import (
+    VIDEO_UNCONFIRMED,
     FencedReconciliationClaim,
     claim_reconciliation,
     heartbeat_claim,
+    reschedule_claim,
     resolve_claim,
 )
 from server.app.billing.reconciliation import resume_reconcile_publish_job
@@ -29,6 +31,7 @@ from server.app.provider.newapi import (
     InvalidNewApiResponse,
     NewApiCallError,
     NewApiClient,
+    NewApiError,
     NewApiRateLimited,
     PreparedNewApiRequest,
     QuoteNotFound,
@@ -123,6 +126,33 @@ def recover_accepted_reference(
     )
     billing.mark_receipt_pending(child.id, claim=claim)
     raise ProviderResultPending("provider result is pending")
+
+
+def _defer_uncertain_video(billing, child, newapi, claim):
+    """A lost POST response, including a gateway 500, never authorizes replay."""
+    _heartbeat_or_pending(billing.db, claim)
+    try:
+        status = newapi.get_quote_status("video", child.token_alias, child.quote_id)
+    except NewApiError:
+        status = None
+    _heartbeat_or_pending(billing.db, claim)
+    if status is not None and status.reference_type == "task" and status.reference_id:
+        billing.bind_provider_reference(child.id, "task", status.reference_id, claim=claim)
+        billing.mark_receipt_pending(child.id, claim=claim)
+    elif (
+        status is not None
+        and status.status == "failed"
+        and not status.consumed_at
+        and _proves_pre_acceptance(status)
+    ):
+        code = "provider_rejected_no_charge"
+        billing.fail_unsubmitted(child.id, code, claim=claim)
+        resolve_claim(billing.db, claim)
+        raise ProviderGenerationFailed(child.id, code)
+    else:
+        billing.mark_reference_recovery_pending(child.id, claim=claim)
+    reschedule_claim(billing.db, claim, delay_seconds=5, last_error=VIDEO_UNCONFIRMED)
+    raise ProviderResultPending("video submission is unconfirmed", child.id)
 
 
 def _load_status_or_defer(
@@ -319,7 +349,9 @@ def execute_billed_provider_call(
             )
             billing.mark_receipt_pending(child.id, claim=claim)
             return ProviderCallContext(child.id, capability, result, claim)
-        except (QuoteStale, AmbiguousNewApiResult):
+        except (QuoteStale, AmbiguousNewApiResult) as exc:
+            if capability == "video" and isinstance(exc, AmbiguousNewApiResult):
+                _defer_uncertain_video(billing, child, newapi, claim)
             _heartbeat_or_pending(db, claim)
             status = _load_status_or_defer(
                 db=db, billing=billing, newapi=newapi, child=child,
@@ -352,7 +384,9 @@ def execute_billed_provider_call(
             except PaymentRequiredQuote:
                 resolve_claim(db, claim)
                 raise
-        except (NewApiCallError, NewApiRateLimited):
+        except (NewApiCallError, NewApiRateLimited) as exc:
+            if capability == "video" and isinstance(exc, NewApiCallError):
+                _defer_uncertain_video(billing, child, newapi, claim)
             _heartbeat_or_pending(db, claim)
             status = _load_status_or_defer(
                 db=db, billing=billing, newapi=newapi, child=child,

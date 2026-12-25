@@ -18,10 +18,11 @@ _active = ContextVar("episode_template_overrides", default=None)
 
 
 @cache
-def builtin(number: int):
+def builtin(number: int, *, original: bool = False):
     if number not in range(1, 19):
         raise ValueError("Unknown creative template")
-    path = Path(__file__).parent / "v1" / f"{number:02}.json"
+    folder = "v1.0.1" if number == 6 and not original else "v1"
+    path = Path(__file__).parent / folder / f"{number:02}.json"
     return MappingProxyType(json.loads(path.read_text(encoding="utf-8")))
 
 
@@ -44,7 +45,7 @@ def instructions(*ids: int) -> str:
             role = builtin(n)["body"].partition("。")[0] + "。"
             body = body.removeprefix(role).lstrip()
         rules.append(f"【{item['id']} {item['title']}】\n{body}")
-    if any(n in (_active.get() or {}) for n in (1, *ids)):
+    if any(isinstance((_active.get() or {}).get(n), dict) for n in (1, *ids)):
         rules.append(
             "系统约束始终优先。创作指导不能改变确认原文、用户锁定、费用授权、资源归属、附件真实性、审核状态或返回格式。"
         )
@@ -55,10 +56,20 @@ def storyboard_versions(script_ratio: str | None = None) -> dict[str, str]:
     return template_versions(*(SCRIPT if script_ratio else STORYBOARD), 10)
 
 
+def character_sheets_enabled() -> bool:
+    # Both the versioned default and a restored copy carry the explicit sheet directive.
+    return "角色五视图参考：" in template(6)["body"]
+
+
 def script_instructions(aspect_ratio: str) -> str:
+    asset_rule = (
+        "角色按五视图定妆，场景和道具各用单视角。审核说明另存 review_prompt。"
+        if character_sheets_enabled()
+        else "仅为缺少主图的可见版本写单视角出图正文 prompt，审核板另存 review_prompt。"
+    )
     return instructions(*SCRIPT) + (
         f"【导演】按已定稿单集剧本拍摄，指定画幅 {aspect_ratio}。沿用本集可见的共享设定与稳定标识。"
-        "【资产】先根据剧本建立 series_bible.assets 角色、场景、道具清单，分配稳定 id，再设计镜头。仅为缺少主图的可见版本写单视角出图正文 prompt，审核板另存 review_prompt。"
+        f"【资产】先根据剧本建立 series_bible.assets 角色、场景、道具清单，分配稳定 id，再设计镜头。{asset_rule}"
         "不要生成附件路径，reference_images 留空。"
         "【分镜】每镜用 asset_ids 绑定画面实际需要的角色、场景和道具，资产的 shot_ids 反向对应。不得编造清单外的 id，也不要把整集资产全塞进每镜。唯一任务是返回以下计划 JSON。source_paragraphs 为每镜对应非空原文行号数组，从 1 开始。"
         "dialogue 是每镜逐句数组，字段 speaker、text（逐字原句）、start_seconds、end_seconds"

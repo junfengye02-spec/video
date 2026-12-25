@@ -24,9 +24,15 @@ from server.app.billing.execution import (
     retry_payment_required_quote,
 )
 from server.app.billing.models import GenerationJob
-from server.app.consistency import review_script
+from server.app.character_planning import (
+    apply_character_sheets,
+    bind_looks,
+    resolve_characters,
+)
+from server.app.consistency import review_board_script
 from server.app.lianjing import (
     STORYBOARD,
+    character_sheets_enabled,
     instructions,
     script_instructions,
     storyboard_versions,
@@ -43,6 +49,11 @@ from server.app.models import (
     ShotDirection,
 )
 from server.app.provider.newapi import PreparedNewApiRequest
+from server.app.script_pacing import (
+    PACING_INSTRUCTIONS,
+    pacing_guide,
+    prepare_first_pass,
+)
 from server.app.script_preparation import DIRECTOR_SCHEMA, fit_dialogue_tail, paragraphs
 
 PLANNING_MAX_COMPLETION_TOKENS = 12000
@@ -166,6 +177,9 @@ def prepare_storyboard_request(
         system = instructions(18, 10) + PLAN_SCHEMA
     elif script_ratio:
         system = script_instructions(script_ratio) + (DIRECTOR_SCHEMA if numbered else PLAN_SCHEMA)
+        if numbered and shared_bible.get("pacing_version") == 1:
+            system += PACING_INSTRUCTIONS
+            shared_bible = {**shared_bible, "speech_windows": pacing_guide(prompt, shared_bible.get("cleanup"))}
         if numbered:
             prompt = json.dumps(list(enumerate(paragraphs(prompt), 1)), ensure_ascii=False)
     shared = ""
@@ -397,6 +411,7 @@ def _parse_billed_storyboard_response(
             value, title, project_type, narrative_beats=narrative_beats,
             allow_partial=bool(script or revision == "script_repair"), preview=preview,
             script_context=shared_bible if script and not revision and not narrative_beats else None,
+            episode_script=script,
         )
         board = value["storyboard"]
         board["template_versions"] = template_versions(18, 10) if revision else storyboard_versions(script)
@@ -404,7 +419,13 @@ def _parse_billed_storyboard_response(
             bible = value["series_bible"]
             bible["project_brief"] = script
             _reuse_visible_assets(bible, board["shots"], shared_bible or {})
-            board["review_issues"] = review_script(script, board["shots"])
+            if character_sheets_enabled() and not revision:
+                apply_character_sheets(bible)
+            if shared_bible and shared_bible.get("pacing_version") == 1 and not revision:
+                board["pacing_version"] = 1
+                if shared_bible.get("max_unit_seconds"):
+                    board["max_unit_seconds"] = shared_bible["max_unit_seconds"]
+            board["review_issues"] = review_board_script(script, board)
         return value
     except Exception as exc:  # noqa: BLE001 — mask validation details at provider boundary
         _log_plan_failure("parse", exc, len(response_content), finish)
@@ -569,6 +590,7 @@ def _normalize_storyboard(
     allow_partial: bool = False,
     preview: bool = False,
     script_context: dict[str, Any] | None = None,
+    episode_script: str | None = None,
 ) -> None:
     confirmed_beats = _normalize_narrative_beats(narrative_beats)
     root = _plan_fields(data)
@@ -601,13 +623,17 @@ def _normalize_storyboard(
         "episodes": bible.get("episodes"),
     }
     _normalize_series_characters(series_bible)
-    _normalize_series_assets(series_bible)
+    sheets = bool(episode_script and character_sheets_enabled())
+    _normalize_series_assets(series_bible, sheets=sheets)
     continuity_plan = _normalize_continuity_plan(root.get("continuity_plan"), series_bible, project_type)
     series_bible.pop("episodes", None)
     character_ids = {
         label.casefold(): person["id"]
         for person in series_bible["characters"] for label in (person["name"], person["id"])
     }
+    remap = {}
+    if sheets:
+        character_ids, remap = resolve_characters(series_bible)
     asset_labels = {asset["id"]: asset["label"] for asset in series_bible["assets"]}
     shots: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -635,6 +661,9 @@ def _normalize_storyboard(
             source.get("characters", source.get("character_ids")),
             "id", "character_id", "name", "label",
         )
+        asset_refs = _plan_labels(source.get("asset_ids"), "id", "asset_id")
+        if sheets and not any(ref in remap for ref in asset_refs):
+            asset_refs.extend(ref for ref in character_refs if ref in remap)
         locations = _plan_labels(source.get("location"), "name", "label", "location", "id", "description")
         location = locations[0] if locations else ""
         props = _plan_labels(source.get("props"), "name", "label", "id", "description")
@@ -659,10 +688,9 @@ def _normalize_storyboard(
             "output_url": None,
             "output_path": None,
             "version": 1,
-            "asset_ids": [
-                ref for ref in _plan_labels(source.get("asset_ids"), "id", "asset_id")
-                if ref in asset_labels
-            ],
+            "asset_ids": _ordered_values(
+                remap.get(ref, ref) for ref in asset_refs if remap.get(ref, ref) in asset_labels
+            ),
         }
         supplied_ids = [
             str(item).strip()
@@ -734,12 +762,16 @@ def _normalize_storyboard(
         ):
             shot["can_end_unit"] = False
     fit_dialogue_tail(shots, script_context)
+    if episode_script and script_context:
+        shots = prepare_first_pass(shots, episode_script, script_context)
     for shot in shots:
         shot["history"] = [_history_entry(shot)]
         Shot(**shot)
 
     _ensure_series_characters(series_bible, shots)
-    _ensure_series_assets(series_bible, shots)
+    _ensure_series_assets(series_bible, shots, sheets=sheets)
+    if sheets:
+        bind_looks(series_bible, shots)
     _link_shots_to_series_assets(series_bible, shots)
     data.clear()
     data.update(series_bible=series_bible, continuity_plan=continuity_plan, storyboard={"shots": shots})
@@ -1061,6 +1093,7 @@ def _normalize_series_characters(series_bible: dict[str, Any]) -> None:
             "id": character_id,
             "name": name,
             "role": role,
+            **({"aliases": _normalize_string_list(character["aliases"])} if character.get("aliases") else {}),
             "visual_lock": visual_lock or (
                 f"{name}, {role}; consistent face, age, body proportions, hairstyle, wardrobe, "
                 "accessories, and color palette across every shot; single full-body view, clean background"
@@ -1072,7 +1105,7 @@ def _normalize_series_characters(series_bible: dict[str, Any]) -> None:
     series_bible["characters"] = normalized
 
 
-def _normalize_series_assets(series_bible: dict[str, Any]) -> None:
+def _normalize_series_assets(series_bible: dict[str, Any], *, sheets=False) -> None:
     raw = series_bible.get("assets")
     if isinstance(raw, dict):
         if any(key in raw for key in ("kind", "type", "label", "id")):
@@ -1095,12 +1128,15 @@ def _normalize_series_assets(series_bible: dict[str, Any]) -> None:
         if not label:
             continue
         asset_id = _plan_id(asset.get("id") or asset.get("asset_id"), f"{kind}-{_slug(label)}")
+        look = _plan_text(asset.get("look_id") or asset.get("outfit_id") or asset.get("variant_id"))
+        if sheets and kind == "character" and look and asset_id in seen:
+            asset_id = f"{asset_id}-{_slug(look)}"
         if asset_id in seen:
             continue
         seen.add(asset_id)
         description = _plan_text(asset.get("description"))
         prompt = _plan_text(asset.get("prompt") or asset.get("image_prompt")) or description
-        if not prompt:
+        if not prompt and not (sheets and kind == "character"):
             if kind == "character":
                 continue  # Reuse the character's visual lock in _ensure_series_assets.
             prompt = (
@@ -1116,6 +1152,10 @@ def _normalize_series_assets(series_bible: dict[str, Any]) -> None:
             "description": description,
             "prompt": prompt,
             "reference_images": [],
+            **({
+                "character_id": _plan_id(asset.get("character_id")),
+                "look_id": look,
+            } if sheets and kind == "character" else {}),
             "review_prompt": _plan_text(asset.get("review_prompt")),
             "aliases": _normalize_string_list(asset.get("aliases")),
             "shot_ids": _plan_labels(asset.get("shot_ids"), "id", "shot_id"),
@@ -1124,7 +1164,7 @@ def _normalize_series_assets(series_bible: dict[str, Any]) -> None:
     series_bible["assets"] = normalized
 
 
-def _ensure_series_assets(series_bible: dict[str, Any], shots: list[dict[str, Any]]) -> None:
+def _ensure_series_assets(series_bible: dict[str, Any], shots: list[dict[str, Any]], *, sheets=False) -> None:
     assets = series_bible.setdefault("assets", [])
     known = {
         (str(asset.get("kind")), str(asset.get("label") or "").strip().casefold())
@@ -1142,12 +1182,13 @@ def _ensure_series_assets(series_bible: dict[str, Any], shots: list[dict[str, An
         if not character_id or not label:
             continue
         key = ("character", label.casefold())
-        if key in known:
+        if key in known or any(a.get("character_id") == character_id for a in assets):
             continue
         assets.append(
             {
                 "id": f"character-{character_id}",
                 "kind": "character",
+                **({"character_id": character_id, "aliases": character.get("aliases", [])} if sheets else {}),
                 "label": label,
                 "description": str(character.get("role") or "").strip(),
                 "prompt": str(character.get("visual_lock") or "").strip(),
@@ -1222,7 +1263,7 @@ def _link_shots_to_series_assets(
         for shot in shots:
             if (
                 shot["id"] in linked or asset["id"] in shot["asset_ids"]
-                or (kind == "character" and people.get(label) in shot["characters"])
+                or (kind == "character" and not asset.get("character_id") and people.get(label) in shot["characters"])
                 or (kind == "scene" and (shot["location"] or "").casefold() == label)
                 or (kind == "prop" and any(prop.casefold() == label for prop in shot["props"]))
             ):
@@ -1310,12 +1351,17 @@ def _reuse_visible_assets(bible, shots, shared):
                 break
     remap = {}
     used = {}
+    reserved = {a["id"] for a in bible["assets"]}
     for asset in bible["assets"]:
         original = asset["id"]
         candidates = [
             item for item in shared.get("assets", [])
             if item.get("id") and item.get("kind") == asset["kind"]
             and asset["label"] in [item.get("label"), *(item.get("aliases") or [])]
+            and asset.get("look_id") == item.get("look_id")
+            and asset.get("character_id") == item.get("character_id")
+            and (item["id"] == original or item["id"] not in reserved)
+            and item["id"] not in used
             and asset["version"] == item.get("version", 1)
         ]
         if len(candidates) == 1:

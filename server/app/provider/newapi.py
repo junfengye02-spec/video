@@ -29,6 +29,7 @@ _MAX_EXECUTION_RESPONSE_BYTES = 64 * 1024 * 1024
 _DEFAULT_TIMEOUT_SECONDS = 30.0
 _TEXT_EXECUTION_READ_TIMEOUT_SECONDS = 600.0
 _IMAGE_EXECUTION_READ_TIMEOUT_SECONDS = 180.0
+_VIDEO_EXECUTION_READ_TIMEOUT_SECONDS = 180.0
 _IMAGE_DOWNLOAD_REDIRECT_LIMIT = 3
 _IMAGE_DOWNLOAD_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _VIDEO_FALLBACK_STATUS_CODES = frozenset({500, 502, 503, 504})
@@ -69,6 +70,10 @@ class NewApiRateLimited(NewApiError):
 
 class NewApiCallError(NewApiError):
     pass
+
+
+class NewApiReadTimeout(NewApiCallError):
+    """A read timeout is not evidence that a video submission failed."""
 
 
 class CapabilityAliasUnavailable(NewApiCallError):
@@ -385,6 +390,19 @@ class VideoTaskStatus(_StrictNewApiModel):
         repr=False,
         exclude=True,
     )
+
+    @field_validator("progress", mode="before")
+    @classmethod
+    def optional_progress(cls, value: object) -> int | None:
+        # Progress is advisory. A malformed percentage must not hide a terminal status.
+        if isinstance(value, str):
+            raw = value.strip().removesuffix("%").strip()
+            if not raw.isascii() or not raw.replace(".", "", 1).isdigit():
+                return None
+            value = float(raw)
+        if type(value) in (int, float) and 0 <= value <= 100:
+            return int(value)
+        return None
 
     @field_validator("id", "task_id")
     @classmethod
@@ -929,6 +947,8 @@ class NewApiClient:
                 headers={"Authorization": f"Bearer {token.get_secret_value()}"},
             )
             response = self._client.send(provider_request, stream=True)
+        except httpx.TimeoutException:
+            raise NewApiReadTimeout("NewAPI read timed out") from None
         except httpx.TransportError:
             raise NewApiCallError("NewAPI read failed") from None
 
@@ -978,6 +998,8 @@ class NewApiClient:
                     progress_callback()
             except NewApiError:
                 raise
+            except httpx.TimeoutException:
+                raise NewApiReadTimeout("NewAPI read timed out") from None
             except httpx.TransportError:
                 raise NewApiCallError("NewAPI read failed") from None
             except OSError:
@@ -1050,6 +1072,8 @@ class NewApiClient:
                 headers={"Authorization": f"Bearer {token.get_secret_value()}"},
             )
             response = self._client.send(provider_request, stream=True)
+        except httpx.TimeoutException:
+            raise NewApiReadTimeout("NewAPI read timed out") from None
         except httpx.TransportError:
             raise NewApiCallError("NewAPI read failed") from None
 
@@ -1070,6 +1094,8 @@ class NewApiClient:
                     content.extend(chunk)
             except NewApiError:
                 raise
+            except httpx.TimeoutException:
+                raise NewApiReadTimeout("NewAPI read timed out") from None
             except httpx.TransportError:
                 raise NewApiCallError("NewAPI read failed") from None
             safe_headers = {
@@ -1112,12 +1138,12 @@ class NewApiClient:
         response: httpx.Response | None = None
         try:
             request_options: dict[str, Any] = {}
-            if kind in {"text", "image"} and "X-OneAPI-Usage-Quote" in control_headers:
-                read_timeout = (
-                    _TEXT_EXECUTION_READ_TIMEOUT_SECONDS
-                    if kind == "text"
-                    else _IMAGE_EXECUTION_READ_TIMEOUT_SECONDS
-                )
+            if "X-OneAPI-Usage-Quote" in control_headers:
+                read_timeout = {
+                    "text": _TEXT_EXECUTION_READ_TIMEOUT_SECONDS,
+                    "image": _IMAGE_EXECUTION_READ_TIMEOUT_SECONDS,
+                    "video": _VIDEO_EXECUTION_READ_TIMEOUT_SECONDS,
+                }[kind]
                 request_options["timeout"] = httpx.Timeout(
                     _DEFAULT_TIMEOUT_SECONDS,
                     read=read_timeout,

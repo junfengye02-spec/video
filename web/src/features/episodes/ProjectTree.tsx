@@ -7,7 +7,7 @@ import {
   Layers3,
 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { labels } from "./episodeBatch";
+import { labels, type EpisodeProgress } from "./episodeBatch";
 import styles from "./ProjectTree.module.css";
 
 function getStatusLabel(status: string): string {
@@ -172,6 +172,9 @@ export function ScriptProjectRow(props: {
 }
 
 export function ScriptEpisodeRow(props: {
+  providerWait?: EpisodeProgress["provider_wait"];
+  providerProgress?: EpisodeProgress["provider_progress"];
+  taskStatus?: EpisodeProgress["task_status"];
   title: string;
   number: number;
   status: string;
@@ -185,9 +188,20 @@ export function ScriptEpisodeRow(props: {
   const { title, number, status, completed, total, shots, seconds, error, children } = props;
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
-  const statusLabel = getStatusLabel(status);
-  const tone = error ? "error" : getStatusTone(status);
-  const percent = clampPercent(completed, total);
+  const videos = (status === "videos" || !!props.providerWait) && completed < total;
+  const readings = videos ? props.providerProgress ?? [] : [];
+  const partial = readings.reduce((sum, unit) => sum + unit.progress / 100, 0);
+  const statusLabel = props.providerWait === "unconfirmed" ? "未确认生成结果"
+    : props.providerWait === "checking" ? "生成结果核对中"
+    : readings.length === 1
+    ? `供应商 ${readings[0].progress}%`
+    : readings.length > 1 ? `${readings.length} 个单元生成中`
+    : videos && props.taskStatus === "waiting_provider" ? "等待供应商"
+    : videos && props.taskStatus === "waiting_dependency" ? "等待前序单元"
+    : videos && props.taskStatus === "queued" ? "视频排队中"
+    : getStatusLabel(status);
+  const tone = props.providerWait === "unconfirmed" ? "warn" : error ? "error" : getStatusTone(status);
+  const percent = clampPercent(completed + partial, total);
   const displayNumber = String(number).padStart(2, "0");
 
   return (
@@ -237,7 +251,7 @@ export function ScriptEpisodeRow(props: {
           </span>
         </span>
 
-        <span className={styles.episodeProgress} aria-label={total > 0 ? `进度 ${completed ?? 0} / ${total}` : undefined}>
+        <span className={styles.episodeProgress} aria-label={total > 0 ? `${videos ? "已完成视频单元" : "进度"} ${completed ?? 0} / ${total}` : undefined}>
           {total > 0 ? (
             <>
               <span className={styles.progressTrack} aria-hidden="true">
@@ -258,7 +272,13 @@ export function ScriptEpisodeRow(props: {
         </span>
       </button>
 
-      <TreePanel open={expanded} id={panelId} className={styles.episodeChildren}>{children}</TreePanel>
+      <TreePanel open={expanded} id={panelId} className={styles.episodeChildren}>
+        {readings.length > 0 && <div className={styles.providerReadings}>
+          <span>视频单元已完成 {completed}/{total}</span>
+          {readings.map(unit => <span key={unit.position}>单元 {unit.position + 1} · 供应商 {unit.progress}%</span>)}
+        </div>}
+        {children}
+      </TreePanel>
     </div>
   );
 }

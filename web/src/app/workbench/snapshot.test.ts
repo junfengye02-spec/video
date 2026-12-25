@@ -117,7 +117,7 @@ describe("emptyContinuityPlan", () => {
       },
       generation_preferences: {
         image_model: "gpt-image-2",
-        video_model: "Dreamina Seedance 2.6 flash",
+        video_model: "muse-video-2.0",
         image_size: "auto",
         image_quality: "standard",
         aspect_ratio: "16:9",

@@ -16,6 +16,9 @@ _MACHINE_REASONS = {
     "receipt_pending",
     "upstream_refund_pending",
 }
+VIDEO_UNCONFIRMED = "video_submission_unconfirmed"
+VIDEO_TASK_MISSING = "video_task_not_found"
+VIDEO_RECHECK_PREFIX = "video_recheck:"
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +27,7 @@ class FencedReconciliationClaim:
     job_id: str
     reason: str
     generation: int
+    video_wait: str | None = None
 
 
 class ReconciliationClaimLost(RuntimeError):
@@ -104,9 +108,12 @@ def claim_reconciliation(
             return None
         row.attempts += 1
         row.next_retry_at = now + timedelta(seconds=lease_seconds)
-        row.last_error = None
+        video_wait = (row.last_error or "").removeprefix(VIDEO_RECHECK_PREFIX)
+        if video_wait not in (VIDEO_UNCONFIRMED, VIDEO_TASK_MISSING):
+            video_wait = None
+        row.last_error = VIDEO_RECHECK_PREFIX + video_wait if video_wait else None
         claim = FencedReconciliationClaim(
-            row.id, row.job_id, row.reason, row.attempts
+            row.id, row.job_id, row.reason, row.attempts, video_wait
         )
         db.commit()
         return claim

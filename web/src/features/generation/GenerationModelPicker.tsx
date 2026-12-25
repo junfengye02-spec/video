@@ -16,7 +16,7 @@ export interface GenerationModelPickerStrings {
   unconfiguredDuration: string;
   fixedDuration: (seconds: number) => string;
   supportedDurations: (seconds: number[]) => string;
-  flexibleDuration: (minimum: number | null, maximum: number | null) => string;
+  flexibleDuration: (minimum: number | null, maximum: number | null, step?: number | null) => string;
   frameCapabilityBoth: string;
   frameCapabilityStart: string;
   frameCapabilityEnd: string;
@@ -33,6 +33,7 @@ export interface GenerationModelPickerProps {
   value: string;
   loadModels?: (capability: GenerationCapability) => Promise<GenerationModelsResponse>;
   onChange: (value: string) => void;
+  onProfileChange?: (profile: VideoModelProfile | null) => void;
   onAvailabilityChange?: (available: boolean | null) => void;
 }
 
@@ -51,6 +52,7 @@ export function GenerationModelPicker({
   loadModels = defaultLoadModels,
   onChange,
   onAvailabilityChange,
+  onProfileChange,
 }: GenerationModelPickerProps) {
   const statusId = useId();
   const [models, setModels] = useState<string[]>([]);
@@ -95,13 +97,11 @@ export function GenerationModelPicker({
     : null;
 
   useEffect(() => {
-    if (!onAvailabilityChange) return;
-    if (capability !== "video" || status !== "ready") {
-      onAvailabilityChange(null);
-      return;
-    }
-    onAvailabilityChange(configuredVideoProfile(value, profiles));
-  }, [capability, onAvailabilityChange, profiles, status, value]);
+    const ready = capability === "video" && status === "ready";
+    const available = ready ? configuredVideoProfile(value, profiles) : null;
+    onAvailabilityChange?.(available);
+    onProfileChange?.(available ? videoProfile(value, profiles) ?? null : null);
+  }, [capability, onAvailabilityChange, onProfileChange, profiles, status, value]);
 
   return (
     <div className={styles.root} data-compact={compact} data-status={status}>
@@ -149,9 +149,7 @@ function modelOptionLabel(
   profiles: VideoModelProfile[],
   strings: GenerationModelPickerStrings,
 ): string {
-  const textProfile = profiles.find((profile) => (
-    profile.model_id === model && profile.operation === "text_to_video"
-  ));
+  const textProfile = videoProfile(model, profiles);
   return `${model} · ${textProfile
     ? durationSummary(textProfile, strings)
     : strings.unconfiguredDuration}`;
@@ -181,10 +179,14 @@ function profileSummary(
   return `${durationSummary(textProfile, strings)} · ${frameCapability}`;
 }
 
-function configuredVideoProfile(model: string, profiles: VideoModelProfile[]): boolean {
-  const profile = profiles.find((candidate) => (
+function videoProfile(model: string, profiles: VideoModelProfile[]) {
+  return profiles.find((candidate) => (
     candidate.model_id === model && candidate.operation === "text_to_video"
   )) ?? profiles.find((candidate) => candidate.model_id === model);
+}
+
+function configuredVideoProfile(model: string, profiles: VideoModelProfile[]): boolean {
+  const profile = videoProfile(model, profiles);
   return Boolean(
     profile
     && profile.duration_configuration_status !== "unconfigured"
@@ -214,6 +216,7 @@ function durationSummary(
     return strings.flexibleDuration(
       profile.min_duration_seconds,
       profile.max_duration_seconds,
+      profile.step_duration_seconds,
     );
   }
   return strings.unconfiguredDuration;

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, ArrowLeft, ChevronDown, Clapperboard, Upload } from "lucide-react";
+import type { VideoModelProfile } from "../../domain/types";
 import { getStrings } from "../../i18n";
 import { Button, Dialog, SelectMenu, Surface } from "../../shared/ui";
 import { GenerationModelPicker } from "../generation/GenerationModelPicker";
@@ -50,6 +51,7 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
   const [auto, setAuto] = useState(true);
   const [reviewRequests, setReviewRequests] = useState(false);
   const [references, setReferences] = useState(true);
+  const [videoProfile, setVideoProfile] = useState<VideoModelProfile | null>(null);
   const [videoModel, setVideoModel] = useState(() => readModels().video);
   const [imageModel, setImageModel] = useState(() => readModels().image);
   const [policy, setPolicy] = useState("director");
@@ -380,6 +382,11 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
                   min={1} max={7200} disabled={busy} onChange={e => setSeconds(e.target.value)} />
               </label>}
             </div>
+            {videoProfile?.duration_mode === "flexible" && videoProfile.step_duration_seconds === 1 && (
+              <small className={createStyles.help}>
+                单次生成 {videoProfile.min_duration_seconds}–{videoProfile.max_duration_seconds} 秒，按内容时长向上取整到秒。成片可包含多段。
+              </small>
+            )}
           </div>
 
           <div className={createStyles.sideSection}>
@@ -436,7 +443,7 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
                   value={cleanup.model} onChange={model => { editedCleanup.current = true; setCleanup({ ...cleanup, model }); }} />}
                 <GenerationModelPicker {...picker} capability="text" label="导演与分镜" value={textModel} onChange={onTextModel} />
                 {references && <GenerationModelPicker {...picker} capability="image" label="资产参考图" value={imageModel} onChange={setImageModel} />}
-                <GenerationModelPicker {...picker} capability="video" label="分镜视频" value={videoModel} onChange={setVideoModel} onAvailabilityChange={setConfiguredVideo} />
+                <GenerationModelPicker {...picker} capability="video" label="分镜视频" value={videoModel} onChange={setVideoModel} onAvailabilityChange={setConfiguredVideo} onProfileChange={setVideoProfile} />
               </div>
 
               <label className={createStyles.checkRow}>

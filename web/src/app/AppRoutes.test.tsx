@@ -108,7 +108,7 @@ vi.mock("../features/generation/GenerationService", () => ({
         ? ["gpt-6.3-astra"]
         : capability === "image"
           ? ["gpt-image-2"]
-          : ["Dreamina Seedance 2.6 flash"],
+          : ["muse-video-2.0"],
     })),
     listAssets: vi.fn(async () => ({ assets: [], next_cursor: null })),
     generateImages: vi.fn(),

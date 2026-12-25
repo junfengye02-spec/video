@@ -278,11 +278,11 @@ def test_optimize_text_prompt_structured_mode_normalizes_fenced_array_response(m
     assert result["shot_language"]["color_temperature"] == "mixed"
 
 
-def test_primary_reference_uses_one_view():
+def test_primary_character_reference_uses_five_views():
     request = prepare_prompt_optimization_request(
         "林岚", "fake", {"target":"asset", "asset_kind":"character"}
     )
     system, user = json.loads(request.content)["messages"]
     assert "角色定妆与造型派生" in system["content"]
-    assert "single view" in user["content"]
+    assert "五视图" in user["content"] and "single view" not in user["content"]
     assert "turnaround" not in user["content"]

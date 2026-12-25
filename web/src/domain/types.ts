@@ -180,12 +180,13 @@ export interface VideoModelProfile {
   supported_duration_seconds: number[];
   min_duration_seconds: number | null;
   max_duration_seconds: number | null;
+  step_duration_seconds?: number | null;
   supports_start_frame: boolean;
   supports_end_frame: boolean;
   supports_extend: boolean;
   supports_sequential_beats?: boolean;
   supports_multi_shot_prompt: boolean;
-  max_narrative_beats_per_unit?: number;
+  max_narrative_beats_per_unit?: number | null;
   max_reference_images?: number | null;
   contract_source: "provider_catalog" | "verified_override" | "admin_configuration";
   profile_revision: string;

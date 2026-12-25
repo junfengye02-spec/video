@@ -1,4 +1,4 @@
-"""Video capabilities from the Yven /api/pricing catalog, 2026-12-24.
+"""Video planning defaults and the Yven /api/pricing catalog, 2026-12-24.
 
 The NewAPI video token still determines which model IDs are offered. These
 contracts supply per-call planning defaults only. Live quotes and receipts
@@ -7,14 +7,15 @@ remain authoritative for prices and charges.
 
 from typing import TypedDict
 
-DEFAULT_VIDEO_MODEL = "Dreamina Seedance 2.6 flash"
+MUSE_VIDEO_MODEL = "muse-video-2.0"
+DEFAULT_VIDEO_MODEL = MUSE_VIDEO_MODEL
 
 
 class VideoContract(TypedDict):
     video_default_seconds: int
     video_durations: list[int]
     video_modes: list[str]
-    video_image_limit: int
+    video_image_limit: int | None
     video_aspect_ratios: list[str]
 
 
@@ -149,6 +150,15 @@ VIDEO_CATALOG: dict[str, VideoContract] = {
         ],
         "video_image_limit": 9,
         "video_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "3:2", "2:3"],
+    },
+    # Application planning settings, not a provider verification or an alias
+    # for Muse 2 Video. No aspect-ratio list or image count was supplied.
+    MUSE_VIDEO_MODEL: {
+        "video_default_seconds": 4,
+        "video_durations": list(range(4, 16)),
+        "video_modes": ["image-to-video", "text-to-video"],
+        "video_image_limit": None,
+        "video_aspect_ratios": [],
     },
     "Muse 2 Video": {
         "video_default_seconds": 5,

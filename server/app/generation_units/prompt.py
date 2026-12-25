@@ -29,6 +29,12 @@ def compile_generation_unit_prompt(
             "below. Preserve their order and do not omit, duplicate, or summarize a beat."
         ),
     ]
+    if len(contract["source_shot_ids"]) > 1:
+        lines.append(
+            "Each shot has its own framing. Cut to the indicated angle at its beat time, "
+            "keeping the same action, screen direction and uninterrupted dialogue. "
+            "Only an explicitly unbroken take must stay on one camera."
+        )
     locks = contract["shared_locks"]
     if locks["style"]:
         lines.append(f"Shared style lock: {locks['style']}")
@@ -248,7 +254,11 @@ def generation_unit_prompt_contract(
                     ),
                 ),
                 "transition": transition,
-                "transition_semantics": _transition_semantics(transition, index),
+                "transition_semantics": _transition_semantics(
+                    transition, index, carry_cut=(
+                        frozen.get("segment_count", 1) == 1 and _transition(shot) == "continuous"
+                    ),
+                ),
                 "continuity_requirements": list(
                     frozen.get("continuity_requirements") or []
                 ),
@@ -351,10 +361,12 @@ def _transition(shot: Mapping[str, Any]) -> str:
     )
 
 
-def _transition_semantics(transition: str, index: int) -> str:
+def _transition_semantics(transition: str, index: int, *, carry_cut: bool = False) -> str:
     if index == 0:
         return "Open the clip in this beat's established state."
     if transition == "continuous":
+        if carry_cut:
+            return "Carry the action through the indicated change of angle. Do not restart it."
         return "Continue the same action and emotional state without a camera cut."
     if transition == "match_cut":
         return (

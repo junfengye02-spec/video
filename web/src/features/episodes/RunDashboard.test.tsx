@@ -1,9 +1,10 @@
+import { httpClient } from "../../platform/http/HttpClient";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { Run } from "./episodeBatch";
 import { RunDashboard } from "./RunDashboard";
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 it.each([
   ["complete", "已采用 AI 清洗标注"],
@@ -24,4 +25,130 @@ it.each([
   fireEvent.click(screen.getByRole("button", { name: /夜车/ }));
   if (label) expect(screen.getByText(label)).toBeVisible();
   else expect(screen.queryByText(/AI 清洗/)).toBeNull();
+});
+
+function videoRun(episode: Partial<Run["episodes"][number]>): Run {
+  return {
+    id: "r", status: "running", created_at: "2026-01-01", auto: true, video_model: "model",
+    budget_units: null, spent_units: 0, held_units: 0,
+    episodes: [{
+      title: "夜车", stage: "videos", project_id: "pid", completed: 0, total: 1,
+      task_id: "task", task_status: "waiting_provider", error: null, ...episode,
+    }],
+  };
+}
+
+it("keeps completed counts while showing actual provider progress before expansion", () => {
+  const initial = videoRun({provider_progress: [{position: 0, progress: 40}]});
+  render(<RunDashboard id={initial.id} initial={initial} />);
+  const row = screen.getByRole("button", {name: /夜车/});
+  expect(row).toHaveTextContent("供应商 40%");
+  expect(row).toHaveTextContent("0/1");
+  expect(screen.getByText(/已完成 0 \/ 1 集/)).toBeVisible();
+});
+
+it.each([["videos", "等待供应商"], ["rendering", "合成中"]])("does not invent progress in %s", (stage, label) => {
+  const initial = videoRun({stage, task_status: stage === "videos" ? "waiting_provider" : "running"});
+  render(<RunDashboard id={initial.id} initial={initial} />);
+  const row = screen.getByRole("button", {name: /夜车/});
+  expect(row).toHaveTextContent(label);
+  expect(row).not.toHaveTextContent("%");
+});
+
+it("keeps concurrent provider readings distinct from finished units", () => {
+  const initial = videoRun({completed: 1, total: 3, provider_progress: [
+    {position: 1, progress: 40}, {position: 2, progress: 80},
+  ]});
+  render(<RunDashboard id={initial.id} initial={initial} />);
+  const row = screen.getByRole("button", {name: /夜车/});
+  expect(row).toHaveTextContent("1/3");
+  fireEvent.click(row);
+  expect(screen.getByText(/单元 2.*40%/)).toBeVisible();
+  expect(screen.getByText(/单元 3.*80%/)).toBeVisible();
+});
+
+it("rechecks one unconfirmed episode once without re-submitting video and adopts the full run", async () => {
+  const initial = videoRun({project_id:"p/1", completed:1, total:2, provider_wait:"unconfirmed",
+    provider_wait_seconds:125, provider_progress:[{position:1,progress:40}]});
+  initial.status = "attention";
+  const post = vi.spyOn(httpClient, "json").mockResolvedValue(videoRun({stage:"rendering",task_status:"running"}));
+  render(<RunDashboard id={initial.id} initial={initial} />);
+  const row = screen.getByRole("button", { name:/夜车/ });
+  expect(row).toHaveTextContent("未确认生成结果");
+  expect(row).toHaveTextContent("1/2");
+  expect(screen.queryByText(/修复后继续|重试失败单元/)).toBeNull();
+  fireEvent.click(row);
+  expect(screen.getByText(/已等待 2 分 5 秒/)).toBeVisible();
+  expect(screen.getByText(/不会重新生成/)).toBeVisible();
+  const button = screen.getByRole("button", {name:"重新查询"});
+  fireEvent.click(button);
+  expect(button).toBeDisabled();
+  fireEvent.click(button);
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(post).toHaveBeenCalledWith("/api/episode-runs/r/episodes/p%2F1/recheck", {method:"POST"});
+  await screen.findByText("合成中");
+  expect(screen.getByText("暂停制作")).toBeVisible();
+  expect(screen.queryByText("重新查询")).toBeNull();
+});
+
+it("distinguishes a provider check from failure, even when the last reported progress is available", () => {
+  const initial = videoRun({provider_wait:"checking", provider_progress:[{position:0,progress:50}]});
+  render(<RunDashboard id={initial.id} initial={initial} />);
+  const row = screen.getByRole("button", {name:/夜车/});
+  expect(row).toHaveTextContent("核对中");
+  fireEvent.click(row);
+  expect(screen.getByText(/单元 1.*50%/)).toBeVisible();
+  expect(screen.queryByText(/等待供应商|重试失败单元|重新查询/)).toBeNull();
+});
+
+it.each(["running", "paused", "attention"])("only retries a confirmed failure for the affected episode, current status %s", async status => {
+  const initial = videoRun({task_status:"failed", retryable_video:true, video_retry_key:"key-1", error:"生成失败"});
+  initial.status = status;
+  const control = vi.spyOn(httpClient, "json").mockResolvedValue(videoRun({}));
+  render(<RunDashboard id={initial.id} initial={initial} />);
+  fireEvent.click(screen.getByRole("button", {name:/夜车/}));
+  if (status === "paused") {
+    expect(screen.getByText(/先恢复制作/)).toBeVisible();
+    expect(screen.queryByText("重试失败单元")).toBeNull();
+    return;
+  }
+  const button = screen.getByRole("button", {name:"重试失败单元"});
+  fireEvent.click(button);
+  fireEvent.click(button);
+  expect(control).toHaveBeenCalledTimes(1);
+  expect(control).toHaveBeenCalledWith("/api/episode-runs/r/episodes/pid/retry-video", {method:"POST",body:{retry_key:"key-1"}});
+  await screen.findByText("等待供应商");
+});
+
+it("does not offer video retry for a non-retryable failure", () => {
+  const initial = videoRun({task_status:"failed", error:"生成失败", retryable_video:false});
+  initial.status = "attention";
+  render(<RunDashboard id={initial.id} initial={initial} />);
+  fireEvent.click(screen.getByRole("button", {name:/夜车/}));
+  expect(screen.queryByText("重试失败单元")).toBeNull();
+});
+
+it.each([
+  {error:"视频失败", retryable_video:true},
+  {error:null, retryable_video:true, video_retry_key:"k"},
+  {error:"原任务尚待核对", provider_wait:"unconfirmed" as const, retryable_video:true, video_retry_key:"k"},
+])("requires a confirmed error and retry key, with no unresolved query: %o", episode => {
+  const initial = videoRun(episode);
+  initial.status = "attention";
+  render(<RunDashboard id={initial.id} initial={initial} />);
+  fireEvent.click(screen.getByRole("button", {name:/夜车/}));
+  expect(screen.queryByRole("button", {name:"重试失败单元"})).toBeNull();
+});
+
+it("leaves an unconfirmed episode available for manual lookup after an error", async () => {
+  const initial = videoRun({provider_wait:"unconfirmed"});
+  const post = vi.spyOn(httpClient, "json").mockRejectedValue(new Error("暂时无法查询"));
+  render(<RunDashboard id={initial.id} initial={initial} />);
+  fireEvent.click(screen.getByRole("button", {name:/夜车/}));
+  const button = screen.getByRole("button", {name:"重新查询"});
+  fireEvent.click(button);
+  await screen.findByText("暂时无法查询");
+  expect(button).toBeEnabled();
+  expect(screen.getByText("未确认生成结果")).toBeVisible();
+  expect(post).toHaveBeenCalledTimes(1);
 });

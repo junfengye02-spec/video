@@ -25,7 +25,7 @@ const roleNames: Record<string, string> = {
 type Preview = {
   model?: string; size?: string;
   unit_id: string; prompt: string; seconds: string; operation: string; status: string; error?: string;
-  images: { image_index: number; role: string; asset_id?: string | null; media_url?: string; label?: string; sha256?: string }[];
+  images: { image_index: number; role: string; view?: "face" | "full_body"; asset_id?: string | null; media_url?: string; label?: string; sha256?: string }[];
 };
 
 export function EpisodeRow({ episode: e, editable, busy, regroup }: {
@@ -38,6 +38,13 @@ export function EpisodeRow({ episode: e, editable, busy, regroup }: {
   const [url, setUrl] = useState<string | null>(null);
   const pid = e.project_id;
   const units = e.units ?? [];
+  const finished = e.stage === "complete" || e.stage === "rendering";
+  function requestStatus(p: Preview) {
+    if (finished) return "已生成";
+    if (p.status === "blocked") return "受阻";
+    if (e.stage === "videos") return p.status === "ready" ? "独立生成" : "尾帧接力";
+    return p.status === "ready" ? "可提交" : "等待接力";
+  }
 
   async function inspect() {
     if (!pid || !e.plan_id) return;
@@ -134,12 +141,12 @@ export function EpisodeRow({ episode: e, editable, busy, regroup }: {
     {regroup && <EpisodeBoundaries episode={e} busy={busy} apply={regroup} />}
     {preview && <div className={runStyles.jobs}>
       <div className={runStyles.jobsHead}>
-        <span className={styles.fieldLabelMuted}>待提交请求与附件 · {preview.length}</span>
+        <span className={styles.fieldLabelMuted}>生成请求与附件 · {preview.length}</span>
         <Button variant="ghost" onClick={() => setPreview(undefined)}>收起请求</Button>
       </div>
       {preview.map((p, i) => <details className={runStyles.jobCard} key={p.unit_id}>
         <summary>
-          单元 {i + 1} · {p.seconds} 秒 · {modeNames[p.operation] ?? p.operation} · {p.status === "ready" ? "可提交" : p.status === "blocked" ? "受阻" : "等待接力"}
+          单元 {i + 1} · {p.seconds} 秒 · {modeNames[p.operation] ?? p.operation} · {requestStatus(p)}
         </summary>
         <div className={runStyles.jobBody}>
           {p.model && <small className={styles.helpText}>{[p.model, p.size].filter(Boolean).join(" · ")}</small>}
@@ -147,10 +154,11 @@ export function EpisodeRow({ episode: e, editable, busy, regroup }: {
           {!!p.images?.length && <div className={runStyles.imageTags}>
             {p.images.map(image => {
               const role = roleNames[image.role] ?? image.role;
-              const name = image.label || image.asset_id || (image.role === "start_frame" ? "等待前序尾帧" : "待绑定");
+              const relay = finished || e.stage === "videos" ? "前序单元尾帧" : "等待前序尾帧";
+              const name = image.label || image.asset_id || (image.role === "start_frame" ? relay : "待绑定");
               const src = mediaUrl(image.media_url, pid);
               return <span className={runStyles.imageTag} key={image.image_index}>
-                {src && <a href={src} target="_blank" rel="noreferrer">
+                {src && <a href={src} target="_blank" rel="noreferrer" data-view={image.view}>
                   <img loading="lazy" width={64} height={64} alt={role + " · " + name}
                     src={src + "?v=" + encodeURIComponent(image.sha256 ?? "")} />
                 </a>}

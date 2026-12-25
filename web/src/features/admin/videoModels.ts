@@ -17,7 +17,7 @@ export interface DurationRule {
 export interface OperationRule extends DurationRule {
   call_duration_seconds: number;
   verification_status: "pending" | "verified" | "unsupported";
-  max_narrative_beats_per_unit: number;
+  max_narrative_beats_per_unit: number | null;
   max_reference_images?: number | null;
   supports_multi_shot_prompt: boolean;
   supports_start_frame: boolean;

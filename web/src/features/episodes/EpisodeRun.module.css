@@ -530,6 +530,31 @@
   border-radius: var(--radius-1);
 }
 
+/* The original sheet remains available on click. The thumbnail shows
+   the relevant panel of its 3:2 layout. */
+.imageTag a[data-view] {
+  display: block;
+  overflow: hidden;
+  border-radius: var(--radius-1);
+  flex: 0 0 64px;
+  height: 64px;
+}
+
+.imageTag a[data-view] img {
+  max-width: none;
+  width: auto;
+  border-radius: 0;
+}
+
+.imageTag a[data-view="face"] img {
+  height: 128px;
+  transform: translateX(-66.6667%);
+}
+
+.imageTag a[data-view="full_body"] {
+  flex-basis: 24px;
+}
+
 .prompt {
   margin: 0;
   padding: 12px 14px;

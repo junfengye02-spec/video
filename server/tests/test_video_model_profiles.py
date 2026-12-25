@@ -139,8 +139,9 @@ def test_unknown_catalog_model_is_returned_as_unknown_instead_of_guessed(duratio
     assert len(profiles) == 1
     assert profiles[0].model_id == "provider-added-model"
     assert profiles[0].duration_mode == "unknown"
-    assert profiles[0].supports_sequential_beats is False
-    assert profiles[0].max_narrative_beats_per_unit == 1
+    assert profiles[0].duration_configuration_status == "unconfigured"
+    assert profiles[0].supports_sequential_beats is True
+    assert profiles[0].max_narrative_beats_per_unit is None
 
 
 def test_fixed_model_plan_keeps_complete_native_duration_and_requires_confirmation():

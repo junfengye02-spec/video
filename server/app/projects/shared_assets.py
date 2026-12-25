@@ -137,7 +137,8 @@ def reuse_references(db, store, run_id, project_id, *, waiting=None):
                 or record.get("needs_review")
                 or record.get("reference_purpose", "primary") != "primary"
                 or any(
-                    record.get(k) != target.get(k) for k in ("kind", "label", "prompt")
+                    record.get(k) != target.get(k)
+                    for k in ("kind", "label", "prompt", "character_id", "look_id")
                 )
             ):
                 continue

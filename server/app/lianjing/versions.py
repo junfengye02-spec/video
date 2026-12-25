@@ -44,9 +44,11 @@ def using_templates(db, frozen=None):
     wanted = [
         (int(number), int(version[2:]))
         for number, version in versions.items()
-        if version != "1.0"
+        if version not in ("1.0", builtin(int(number))["version"])
     ]
-    overrides = {}
+    overrides = (
+        {6: builtin(6, original=True)} if versions.get("06", "1.0") == "1.0" else {}
+    )
     if wanted:
         query = select(TemplateRevision).where(
             tuple_(TemplateRevision.number, TemplateRevision.revision).in_(wanted)

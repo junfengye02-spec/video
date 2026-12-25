@@ -63,16 +63,17 @@ function initialDraft(item: AdminVideoModelDurationItem, scope: Scope = "base"):
     minimum: String(rule.min_duration_seconds ?? ""), maximum: String(rule.max_duration_seconds ?? ""),
     step: String(rule.step_duration_seconds ?? 1),
     verification: operation?.verification_status ?? "pending",
-    shots: String(operation?.max_narrative_beats_per_unit ?? 1), refs: String(operation?.max_reference_images ?? ""),
-    startFrame: !!operation?.supports_start_frame, endFrame: !!operation?.supports_end_frame,
-    multi: !!operation?.supports_multi_shot_prompt,
+    shots: String(operation?.max_narrative_beats_per_unit ?? ""), refs: String(operation?.max_reference_images ?? ""),
+    startFrame: operation?.supports_start_frame ?? (item.model_id === "muse-video-2.0" && scope === "image_to_video"),
+    endFrame: !!operation?.supports_end_frame,
+    multi: operation?.supports_multi_shot_prompt ?? true,
   };
 }
 
 function parsedRule(draft: Draft): ParsedRule | null {
   const { mode, minimum, maximum, step, values } = draft;
-  if (draft.scope !== "base" && (!Number.isInteger(+draft.shots) || +draft.shots < 1 ||
-      (draft.refs && (!Number.isInteger(+draft.refs) || +draft.refs < 1)))) return null;
+  if (draft.scope !== "base" && [draft.shots, draft.refs].some(value =>
+      value && (!Number.isInteger(+value) || +value < 1))) return null;
   if (mode === "flexible") {
     if (![minimum, maximum, step].every(durationFromText) || +minimum > +maximum) return null;
     return { duration_mode: mode, min_duration_seconds: +minimum, max_duration_seconds: +maximum,
@@ -175,7 +176,7 @@ export function VideoModelAdminPage() {
       if (draft.scope !== "base") {
         operations[draft.scope] = {
           ...rule, verification_status: draft.verification,
-          max_narrative_beats_per_unit: +draft.shots, max_reference_images: +draft.refs || null,
+          max_narrative_beats_per_unit: +draft.shots || null, max_reference_images: +draft.refs || null,
           supports_start_frame: draft.startFrame, supports_end_frame: draft.endFrame,
           supports_multi_shot_prompt: draft.multi,
         };
@@ -399,7 +400,7 @@ export function VideoModelAdminPage() {
                             </select>
                           </label>
                           {(["shots","refs"] as const).map((key) => <label key={key}>{copy[key]}
-                            <input type="number" min="1" value={draft[key]} onChange={(e) => change({ [key]: e.target.value })}/>
+                            <input type="number" min="1" placeholder={key === "shots" ? copy.unlimited : undefined} value={draft[key]} onChange={(e) => change({ [key]: e.target.value })}/>
                           </label>)}
                           {(["multi","startFrame","endFrame"] as const).map((key) => <label key={key}>
                             <input type="checkbox" checked={draft[key]} onChange={(e) => change({ [key]: e.target.checked })}/>{copy[key]}
@@ -490,7 +491,7 @@ export function VideoModelAdminPage() {
               describe(confirmation.rule, copy),
             )}</p>
             {confirmation.draft.scope !== "base" && <p>
-              {copy[confirmation.draft.scope]} · {copy[confirmation.draft.verification]} · {copy.shots} {confirmation.draft.shots}
+              {copy[confirmation.draft.scope]} · {copy[confirmation.draft.verification]} · {copy.shots} {confirmation.draft.shots || copy.unlimited}
               {confirmation.draft.refs && ` · ${copy.refs} ${confirmation.draft.refs}`}
               {(["multi","startFrame","endFrame"] as const).filter((key) => confirmation.draft[key]).map((key) => ` · ${copy[key]}`)}
             </p>}

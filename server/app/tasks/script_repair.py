@@ -5,7 +5,7 @@ import json
 from collections import Counter, defaultdict
 from copy import deepcopy
 
-from server.app.consistency import review_script
+from server.app.consistency import review_board_script, review_script
 from server.app.lianjing import template_versions
 from server.app.script_dialogue import analyze_script, speaker_identity
 from server.app.storyboard_generator import _history_entry
@@ -37,6 +37,7 @@ def blocking(issue):
     return issue["severity"] == "error" or issue["code"] in (
         "missing_dialogue",
         "unmapped_paragraph",
+        "unit_duration",
     )
 
 
@@ -60,8 +61,26 @@ def _targets(script, shots, issues):
             return {}
         if code == "duration_out_of_range":
             targets[sid]["duration"] = True
-        elif code == "dialogue_time":
-            targets[sid]["timing"] = True
+        elif code in {
+            "dialogue_time",
+            "dialogue_speed",
+            "dialogue_overlap",
+            "dialogue_order",
+        }:
+            if shot.get("measured_dialogue_seconds"):
+                return {}
+            number = issue.get("line_number")
+            if number is None and code == "dialogue_time":
+                # Legacy interval errors have no line number. Recheck each interval on apply.
+                targets[sid]["timing"] = True
+            elif type(number) is int and 1 <= number <= len(shot["dialogue"]):
+                timing = targets[sid].setdefault("timing", [])
+                if timing is True:
+                    return {}
+                if number not in timing:
+                    timing.append(number)
+            else:
+                return {}
         elif code == "dialogue_mismatch":
             # Only a whole speaker-labelled paragraph with one potential recipient.
             indices = shot.get("source_paragraphs", [])
@@ -116,7 +135,7 @@ def submission(store, row, board, workflow, text_model):
     if store.read_artifact(pid, "series_bible.json").get("project_brief") != script:
         return None
     shots = board["shots"]
-    issues = review_script(script, shots)
+    issues = review_board_script(script, board)
     targets = _targets(script, shots, issues)
     if not targets or len(targets) > 60:
         return None
@@ -139,9 +158,15 @@ def submission(store, row, board, workflow, text_model):
             if s["id"] in targets
         ],
     }
+    timing_rule = (
+        "timing 为镜内从 1 起的对白序号列表，只改指定句的起止秒。每句起止秒完整、正向且不越镜，"
+        "除明确叠声外保持原顺序且不重叠，普通长句每秒 2.8 至 6 字。"
+        if board.get("pacing_version") == 1
+        else "timing 只调整 dialogue 中起止时间，"
+    )
     prompt = (
         "只返回所列问题镜头，保留原镜号。duration 只调整 recommended_duration_seconds 到原范围内，"
-        "timing 只调整 dialogue 中起止时间，exact 仅将该句 text 还原为指定原文。"
+        f"{timing_rule}exact 仅将该句 text 还原为指定原文。"
         "禁止增删对白、改变人物或画面。\n" + json.dumps(context, ensure_ascii=False)
     )
     payload = {
@@ -179,33 +204,41 @@ def _apply(shot, proposed, allowed):
     duration = proposed.get("recommended_duration_seconds")
     if allowed.get("duration") and duration:
         lo, hi = shot["duration_range_seconds"]
-        if lo <= duration <= hi:
+        if lo <= duration <= hi and duration >= (
+            shot.get("measured_dialogue_seconds") or 0
+        ):
             shot["recommended_duration_seconds"] = duration
     lines = shot.get("dialogue", [])
     replacements = proposed.get("dialogue", [])
     if len(lines) != len(replacements):
         return
-    for line, replacement in zip(lines, replacements, strict=True):
+    for number, (line, replacement) in enumerate(
+        zip(lines, replacements, strict=True), 1
+    ):
         if line["speaker"] != replacement["speaker"]:
             continue
         if replacement["text"] == allowed.get("exact"):
             line["text"] = allowed["exact"]
-        if allowed.get("timing") and replacement["text"] == line["text"]:
+        timing = allowed.get("timing")
+        if timing and replacement["text"] == line["text"]:
             start, end = (
                 replacement.get("start_seconds"),
                 replacement.get("end_seconds"),
             )
             original_end = line.get("end_seconds")
             limit = shot.get("recommended_duration_seconds")
-            if (
-                original_end is not None
-                and (
+            if timing is True:
+                if original_end is None or not (
                     original_end <= (line.get("start_seconds") or 0)
                     or (limit and original_end > limit)
-                )
-                and start is not None
+                ):
+                    continue
+            elif number not in timing:
+                continue
+            if (
+                start is not None
                 and end is not None
-                and start < end
+                and 0 <= start < end
                 and (not limit or end <= limit)
             ):
                 line.update(start_seconds=start, end_seconds=end)
@@ -213,13 +246,14 @@ def _apply(shot, proposed, allowed):
 
 def improve(script, board, generated, targets):
     shots = board["shots"]
-    before = review_script(script, shots)
+    before = review_board_script(script, board)
     if targets != _targets(script, shots, before):
         return None
     proposals = {s["id"]: s for s in generated["shots"]}
     if len(proposals) != len(generated["shots"]):
         return None
     updated = deepcopy(board)
+    retimed = set()
     for shot in updated["shots"]:
         sid = shot["id"]
         if sid not in targets or sid not in proposals:
@@ -227,6 +261,17 @@ def improve(script, board, generated, targets):
         original = deepcopy(shot)
         _apply(shot, proposals[sid], targets[sid])
         if original != shot:
+            for number, (old, new) in enumerate(
+                zip(
+                    original.get("dialogue", []), shot.get("dialogue", []), strict=True
+                ),
+                1,
+            ):
+                if any(
+                    old.get(key) != new.get(key)
+                    for key in ("start_seconds", "end_seconds")
+                ):
+                    retimed.add((sid, number))
             shot["version"] += 1
             shot["history"].append(
                 {
@@ -235,7 +280,10 @@ def improve(script, board, generated, targets):
                     "source": "prompt_edit",
                 }
             )
-    after = review_script(script, updated["shots"])
+    after = review_board_script(script, updated)
+    # Resolving one sentence cannot hide a still-invalid change to another.
+    if any((i["shot_id"], i.get("line_number")) in retimed for i in after):
+        return None
 
     def counts(issues):
         return Counter((i["shot_id"], i["code"], i["message"]) for i in issues)

@@ -16,6 +16,8 @@ from server.app.billing.models import (
     GenerationJob,
 )
 from server.app.billing.lease import (
+    VIDEO_TASK_MISSING,
+    VIDEO_UNCONFIRMED,
     FencedReconciliationClaim,
     ReconciliationClaimLost,
     claim_reconciliation,
@@ -29,6 +31,8 @@ from server.app.provider.newapi import (
     CapabilityAliasUnavailable,
     NewApiClient,
     NewApiError,
+    NewApiReadTimeout,
+    ProviderTaskNotFound,
     ReceiptNotFound,
     UsageReceipt,
 )
@@ -56,6 +60,10 @@ _CLAIM_LEASE_SECONDS = 300
 _SECRET_PATTERN = re.compile(
     r"(?i)(?:bearer|token|key|secret|authorization)(?:\s+|\s*[:=]\s*)[^\s,;]+"
 )
+
+
+class _VideoWaiting(Exception):
+    """Only the original submission may be queried until its outcome is known."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +151,8 @@ def recover_provider_reference(
             snapshot.quote_id,
         )
     except CapabilityAliasUnavailable as exc:
+        if claim and claim.video_wait:
+            raise _VideoWaiting(claim.video_wait) from None
         if _aware(now) > snapshot.reference_deadline:
             BillingService(db, settings, _unavailable_artifact).fail_unsubmitted(
                 snapshot.id,
@@ -152,7 +162,11 @@ def recover_provider_reference(
             )
             return "terminal"
         raise
-    except NewApiError:
+    except NewApiError as exc:
+        if snapshot.capability == "video" and (
+            isinstance(exc, NewApiReadTimeout) or (claim and claim.video_wait)
+        ):
+            raise _VideoWaiting(VIDEO_UNCONFIRMED) from None
         if _aware(now) > snapshot.reference_deadline:
             BillingService(db, settings, _unavailable_artifact).fail_unsubmitted(
                 snapshot.id,
@@ -171,13 +185,21 @@ def recover_provider_reference(
             quote_status.status == "quoted"
             and _aware(now).timestamp() < quote_status.expires_at
         ):
+            if claim and claim.video_wait:
+                raise _VideoWaiting(VIDEO_UNCONFIRMED)
             return "pending"
         service.fail_unsubmitted(
             snapshot.id, "provider_not_submitted_no_charge", claim=claim
         )
         return "terminal"
     if quote_status.status == "failed":
+        if claim and claim.video_wait and not quote_status.reference_id and quote_status.consumed_at:
+            raise _VideoWaiting(VIDEO_UNCONFIRMED)
         if reference != (None, None):
+            if snapshot.capability == "video" and claim and claim.video_wait:
+                service.bind_provider_reference(snapshot.id, *reference, claim=claim)
+                service.mark_receipt_pending(snapshot.id, claim=claim)
+                return "recovered"
             if _aware(now) > snapshot.reference_deadline:
                 service.fail_unsubmitted(
                     snapshot.id,
@@ -240,6 +262,33 @@ def _receipt_for(client: NewApiClient, snapshot: JobSnapshot) -> UsageReceipt:
             snapshot.provider_reference_id,
         )
     raise InvalidBillingState("receipt polling requires a provider reference")
+
+
+def _check_failed_video(db, client, snapshot, settings, claim, *, missing):
+    # A task can be absent even while the gateway is still consuming its quote.
+    # Only settle an explicit rejection corroborated by the original task's receipt.
+    signal = VIDEO_TASK_MISSING if missing else VIDEO_UNCONFIRMED
+    try:
+        if missing:
+            quote = client.get_quote_status("video", snapshot.token_alias, snapshot.quote_id)
+            if (
+                quote.quote_id != snapshot.quote_id
+                or quote.status != "failed"
+                or quote.reference_id not in (None, snapshot.provider_reference_id)
+            ):
+                raise _VideoWaiting(signal)
+        receipt = _receipt_for(client, snapshot)
+        if (
+            receipt.status not in {"refunded", "not_chargeable"}
+            or receipt.cost_amount_micro != 0
+            or (receipt.status == "refunded" and receipt.refunded_quota != receipt.quota)
+        ):
+            raise _VideoWaiting(signal)
+        BillingService(db, settings, _unavailable_artifact).settle_job(
+            snapshot.id, receipt, claim=claim
+        )
+    except (NewApiError, InvalidBillingState):
+        raise _VideoWaiting(signal) from None
 
 
 def _validate_delayed_refund(snapshot: JobSnapshot, receipt: UsageReceipt) -> None:
@@ -327,7 +376,14 @@ def reconcile_job_now(
                 settings=settings,
                 claim=claim,
             )
+        except ProviderTaskNotFound:
+            _check_failed_video(db, client, snapshot, settings, claim, missing=True)
+            return "completed"
+        except NewApiReadTimeout:
+            raise _VideoWaiting((claim and claim.video_wait) or VIDEO_UNCONFIRMED) from None
         except CapabilityAliasUnavailable as exc:
+            if claim and claim.video_wait:
+                raise _VideoWaiting(claim.video_wait) from None
             if _aware(now) > snapshot.receipt_deadline:
                 BillingService(
                     db, settings, media_store.inspect_staged_artifact
@@ -339,6 +395,8 @@ def reconcile_job_now(
                 return "completed"
             raise
         except (NewApiError, InvalidVideoArtifact, OSError, ValueError):
+            if claim and claim.video_wait:
+                raise _VideoWaiting(claim.video_wait) from None
             if _aware(now) > snapshot.receipt_deadline:
                 BillingService(
                     db, settings, media_store.inspect_staged_artifact
@@ -347,6 +405,9 @@ def reconcile_job_now(
             raise
         if task_outcome == "pending":
             return "pending"
+        if task_outcome == "failed" and claim and claim.video_wait:
+            _check_failed_video(db, client, snapshot, settings, claim, missing=False)
+            return "completed"
         snapshot = _snapshot_job(db, job_id)
 
     try:
@@ -368,7 +429,11 @@ def reconcile_job_now(
                 )
             return "completed"
         raise
-    except (ReceiptNotFound, NewApiError, ValueError):
+    except (ReceiptNotFound, NewApiError, ValueError) as exc:
+        if snapshot.capability == "video" and (
+            isinstance(exc, NewApiReadTimeout) or (claim and claim.video_wait)
+        ):
+            raise _VideoWaiting((claim and claim.video_wait) or VIDEO_UNCONFIRMED) from None
         if recovered_sync_accounting:
             raise
         if _aware(now) > snapshot.receipt_deadline:
@@ -574,6 +639,7 @@ def resume_reconcile_publish_job(
     )
     if claim is None:
         return "pending"
+    video_wait = None
     try:
         outcome = reconcile_job_now(
             db,
@@ -584,6 +650,9 @@ def resume_reconcile_publish_job(
             media_store=media_store,
             claim=claim,
         )
+    except _VideoWaiting as exc:
+        outcome = "pending"
+        video_wait = str(exc)
     except Exception as exc:
         reschedule_claim(
             db,
@@ -603,7 +672,12 @@ def resume_reconcile_publish_job(
     updated = (
         resolve_claim(db, claim)
         if outcome == "completed"
-        else reschedule_claim(db, claim, delay_seconds=retry_delay)
+        else reschedule_claim(
+            db,
+            claim,
+            delay_seconds=min(retry_delay, _VIDEO_POLL_INTERVAL_SECONDS) if video_wait else retry_delay,
+            last_error=video_wait,
+        )
     )
     if not updated:
         raise ReconciliationClaimLost(

@@ -303,7 +303,7 @@
         "supports_extend": { "type": "boolean" },
         "supports_sequential_beats": { "type": "boolean" },
         "supports_multi_shot_prompt": { "type": "boolean" },
-        "max_narrative_beats_per_unit": { "type": "integer", "minimum": 1 },
+        "max_narrative_beats_per_unit": { "type": ["integer", "null"], "minimum": 1 },
         "max_reference_images": { "type": ["integer", "null"], "minimum": 1 },
         "contract_source": {
           "type": "string",

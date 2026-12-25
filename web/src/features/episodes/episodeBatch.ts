@@ -11,6 +11,12 @@ export interface Unit {
 }
 export interface Grouping { force_cut_after: string[]; force_merge_after: string[] }
 export interface EpisodeProgress {
+  task_status?: string | null;
+  provider_wait?: "checking" | "unconfirmed";
+  provider_wait_seconds?: number;
+  retryable_video?: boolean;
+  video_retry_key?: string;
+  provider_progress?: { position: number; progress: number }[];
   cleanup_status?: "complete" | "fallback" | "pending" | "awaiting_payment";
   reused_assets?: string[]; waiting_assets?: string[];
   repair_attempts?: number; priority?: boolean; manual_groups?: Grouping;
@@ -46,6 +52,12 @@ export const batches = {
   regroup: (id: string, index: number, plan: string, rules: Grouping) =>
     httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + index + "/regroup",
       {method:"POST", body:{plan_id:plan, ...rules}}),
+  recheck: (id: string, project: string) =>
+    httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/recheck",
+      { method: "POST" }),
+  retryVideo: (id: string, project: string, key: string) =>
+    httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/retry-video",
+      { method: "POST", body: { retry_key: key } }),
   prioritize: (id: string, index: number) =>
     httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + index + "/prioritize", {method:"POST"}),
   continueEpisodes: (id: string, positions: number[]) =>

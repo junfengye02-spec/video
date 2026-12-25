@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from lib.shot_prompt_builder import build_shot_prompt
+from server.app.character_views import character_views
 from server.app.billing.execution import (
     PaymentRequiredQuote,
     ProviderGenerationFailed,
@@ -59,7 +60,7 @@ from server.app.rendering import (
     generation_unit_timeline_assets,
 )
 from server.app.rendering.probe import probe_media
-from server.app.video_catalog import DEFAULT_VIDEO_MODEL, VIDEO_CATALOG
+from server.app.video_catalog import DEFAULT_VIDEO_MODEL, MUSE_VIDEO_MODEL, VIDEO_CATALOG
 from server.app.video_model_profiles import (
     operation_for_shot,
     request_duration_seconds,
@@ -859,7 +860,14 @@ def prepare_video_generation_request(
 ) -> PreparedNewApiRequest:
     body: dict[str, object] = {"model": model, "prompt": prompt}
     contract = VIDEO_CATALOG.get(model)
-    if contract is None:
+    if contract and seconds not in contract["video_durations"]:
+        raise VideoModelInputError(
+            "video_duration_unsupported",
+            f"{model} 不支持当前单次时长，请在模型管理中调整时长后重新规划。",
+        )
+    # Keep the existing NewAPI wire format for this exact model ID. Its
+    # planning defaults do not establish an alternative provider protocol.
+    if contract is None or model == MUSE_VIDEO_MODEL:
         body["size"] = size
         body["seconds"] = f"{seconds:g}"
         if images:
@@ -879,11 +887,6 @@ def prepare_video_generation_request(
         )
     body["aspect_ratio"] = aspect
     durations = contract["video_durations"]
-    if seconds not in durations:
-        raise VideoModelInputError(
-            "video_duration_unsupported",
-            f"{model} 不支持当前单次时长，请在模型管理中调整时长后重新规划。",
-        )
     # The two fixed H3 models encode their duration in the model ID.
     fixed = len(durations) == 1
     if not fixed:
@@ -1515,6 +1518,15 @@ def _unit_request_inputs(
         for aid in resolve_shot_asset_ids(source, assets):
             if aid not in shot["asset_ids"]:
                 shot["asset_ids"].append(aid)
+    # Muse uses a single ordered images array. Reserve the first slot for the
+    # actual start frame, then one view per actor before secondary references.
+    # Sorting here also covers reverse links from later shots in a merged unit.
+    muse = model == MUSE_VIDEO_MODEL
+    limit = _provider_reference_image_limit(providers)
+    if muse and (generation_unit.get("predecessor_unit_id") or limit):
+        shot["asset_ids"].sort(
+            key=lambda aid: assets.get(str(aid), {}).get("kind") != "character"
+        )
     predecessor = generation_unit.get("predecessor_unit_id")
     inherited = bool(
         predecessor and not shot["continuity"].get("explicit_user_first_frame_asset_id")
@@ -1536,8 +1548,13 @@ def _unit_request_inputs(
         pending_first_frame=preview and inherited,
         bind_extra_references=(
             (model not in VIDEO_CATALOG or generation_unit["operation"] != "first_last_frame_to_video")
-            and profile.get("verification_status") == "verified"
-            and (profile.get("max_reference_images") or 0) > 1
+            and (
+                (muse and profile.get("verification_status") in {None, "verified"})
+                or (
+                    profile.get("verification_status") == "verified"
+                    and (profile.get("max_reference_images") or 0) > 1
+                )
+            )
         ),
     )
     operation = selector["operation"]
@@ -1570,6 +1587,17 @@ def _unit_request_inputs(
     }
     image_rows = []
     encoded = []
+    additional = []
+
+    def attach(row, data, mime):
+        row["image_index"] = len(image_rows) + 1
+        row["sha256"] = hashlib.sha256(data).hexdigest() if data is not None else None
+        image_rows.append(row)
+        if not preview:
+            encoded.append(
+                f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+            )
+
     for index, path in enumerate(paths):
         role = roles.get(index + 1)
         if role:
@@ -1580,27 +1608,39 @@ def _unit_request_inputs(
             purpose = "end_frame" if index else "start_frame"
         deferred = inherited and index == 0
         data = None if preview and deferred else Path(path).read_bytes()
-        if not preview:
-            mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
-            encoded.append(
-                f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
-            )
-        image_rows.append(
-            {
-                "image_index": index + 1,
-                "role": purpose,
-                "asset_id": None if deferred else asset_id,
-                "sha256": None if deferred else hashlib.sha256(data).hexdigest(),
-            }
-        )
+        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        row = {"role": purpose, "asset_id": None if deferred else asset_id}
+        if muse and purpose == "character" and data:
+            views = character_views(assets[asset_id], data)
+            if views:
+                row["source_sha256"] = hashlib.sha256(data).hexdigest()
+                row["view"] = "face"
+                data, body = views
+                mime = "image/png"
+                additional.append((role, body, {**row, "view": "full_body"}))
+        attach(row, data, mime)
+        if deferred:
+            row["sha256"] = None  # The previous clip only exists at dispatch.
+    # Preserve all existing image numbers, including the relay frame. Use
+    # only spare slots for clothing references, never displacing a face.
+    for role, body, row in additional:
+        if limit and len(image_rows) >= limit:
+            break
+        roles[len(image_rows) + 1] = role
+        attach(row, body, "image/png")
     selector["encoded_images"] = encoded
     if operation == "first_last_frame_to_video" and len(paths) < 2:
         error = "frame_reference_missing"
     if "predecessor_unit_id" in generation_unit:
         for asset_id in shot.get("asset_ids") or []:
             asset = assets.get(str(asset_id)) or {}
+            # Never silently drop an available actor sheet because a start
+            # frame consumed the final attachment slot (including manual runs).
+            character_ref = (
+                muse and asset.get("kind") == "character" and asset.get("reference_images")
+            )
             if (
-                asset.get("required")
+                (asset.get("required") or character_ref)
                 and asset_id not in selector.get("referenced_asset_ids", [])
             ) or (
                 asset.get("reference_images")
@@ -1609,7 +1649,7 @@ def _unit_request_inputs(
                     for ref in asset["reference_images"]
                 )
             ):
-                error = "reference_image_missing"
+                error = error or "reference_image_missing"
         if operation == "first_last_frame_to_video" and any(
             segment.get("transition") == "cut"
             for segment in (generation_unit.get("prompt_segments") or [])[1:]
@@ -1628,8 +1668,24 @@ def _unit_request_inputs(
                     if row["image_index"] in roles
                     else ""
                 )
+                + {"face": " — face identity", "full_body": " — current outfit and build"}.get(
+                    row.get("view"), ""
+                )
                 for row in image_rows
             ]
+            if any(row["role"] == "character" for row in image_rows):
+                if image_rows[0]["role"] == "start_frame":
+                    bindings.append(
+                        "Start from Image 1 for camera, pose, lighting and movement. "
+                        "For anyone obscured or offscreen at the cut, use their named "
+                        "character reference when they return, including reverse angles."
+                    )
+                bindings.append(
+                    "All views with the same character name depict ONE person. Match that person's "
+                    "face, hair, collar, layers, accessories and clothing in every shot. "
+                    "Do not add or transfer clothing between actors. Never show the sheets, "
+                    "panels, duplicate people or reference backgrounds in the footage."
+                )
             selector["prompt"] = "\n".join([*bindings, compiled_prompt])
     elif selector.get("frame_reference_roles") and not error:
         selector["prompt"] = _reference_guided_frame_prompt(compiled_prompt, selector)

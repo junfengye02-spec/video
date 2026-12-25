@@ -1,11 +1,22 @@
 """Build the director's context independently of the immutable episode body."""
 
 
-def director_context(visible: dict, opts: dict, position: int, context: str | None) -> dict:
+def director_context(
+    visible: dict,
+    opts: dict,
+    position: int,
+    context: str | None,
+    max_unit_seconds: float | None = None,
+) -> dict:
     return {
-        **visible, "style_lock": opts["style"], "episode": position + 1,
-        "duration_policy": opts["duration_policy"], "duration_seconds": opts["duration_seconds"],
+        **visible,
+        "style_lock": opts["style"],
+        "episode": position + 1,
+        "duration_policy": opts["duration_policy"],
+        "duration_seconds": opts["duration_seconds"],
         "source_guide": True,
+        "pacing_version": 1,
+        **({"max_unit_seconds": max_unit_seconds} if max_unit_seconds else {}),
         **({"script_info": opts["script_info"]} if opts.get("script_info") else {}),
         **({"episode_context": context} if context else {}),
     }
@@ -40,7 +51,11 @@ location、props 与资产 label 对应。首镜或换场 cut/false，同场接�
 
 def fit_dialogue_tail(shots: list[dict], context: dict | None) -> None:
     """Cover a small speech overrun only within the director's own timing choice."""
-    if not context or not context.get("source_guide") or context.get("duration_policy") != "director":
+    if (
+        not context
+        or not context.get("source_guide")
+        or context.get("duration_policy") != "director"
+    ):
         return
     for shot in shots:
         length = shot.get("recommended_duration_seconds")
@@ -48,7 +63,10 @@ def fit_dialogue_tail(shots: list[dict], context: dict | None) -> None:
         lines = shot.get("dialogue") or []
         if not length or not bounds or not lines or shot.get("locked"):
             continue
-        if any((line.get("end_seconds") or 0) <= (line.get("start_seconds") or 0) for line in lines):
+        if any(
+            (line.get("end_seconds") or 0) <= (line.get("start_seconds") or 0)
+            for line in lines
+        ):
             continue
         end = max(line["end_seconds"] for line in lines)
         if bounds[0] <= length < end <= min(length + 1, bounds[1]):

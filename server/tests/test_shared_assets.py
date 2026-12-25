@@ -77,6 +77,17 @@ def test_reuse_prior_episode_locks_and_verified_media(tmp_path):
         assert reuse_references(db, store, "f" * 32, second) == []
         source = store.read_asset_library(first)
         asset = next(a for a in source if a["id"] == target["id"])
+        # Matching names, prompts and local resource IDs cannot override a
+        # different role or costume in another episode.
+        for key in ("character_id", "look_id"):
+            original_key = asset.get(key)
+            asset[key] = "another-id"
+            store.write_asset_library(first, source)
+            assert reuse_references(db, store, run.id, second) == []
+            if original_key is None:
+                del asset[key]
+            else:
+                asset[key] = original_key
         asset["version"] += 1
         store.write_asset_library(first, source)
         assert reuse_references(db, store, run.id, second) == []

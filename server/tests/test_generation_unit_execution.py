@@ -945,8 +945,8 @@ def test_predecessor_slot_with_an_explicit_end_frame_is_not_last_frame_only(tmp_
     ]
 
 
-def test_dreamina_automatic_episode_plans_real_start_frame_relay(tmp_path, monkeypatch):
-    from server.app.video_catalog import DEFAULT_VIDEO_MODEL
+@pytest.mark.parametrize("model", ["Dreamina Seedance 2.6 flash", "muse-video-2.0"])
+def test_automatic_episode_plans_start_frame_relay(tmp_path, monkeypatch, model):
     from server.tests import test_api
     from server.tests.test_episode_runs import payload, wait_run
 
@@ -973,7 +973,7 @@ def test_dreamina_automatic_episode_plans_real_start_frame_relay(tmp_path, monke
                 auto=True,
                 references=False,
                 review_requests=True,
-                video_model=DEFAULT_VIDEO_MODEL,
+                video_model=model,
             ),
         )
         assert start.status_code == 202, start.text
@@ -992,3 +992,124 @@ def test_dreamina_automatic_episode_plans_real_start_frame_relay(tmp_path, monke
         assert not any(
             call[0] == "video" for call in app.state.fake_newapi.execute_calls
         )
+
+
+def test_muse_relay_keeps_the_actor_sheet_across_reverse_angles(tmp_path):
+    import base64
+
+    from server.app.openmontage_runner import (
+        _unit_request_inputs,
+        preview_generation_unit_request,
+    )
+
+    for index, name in enumerate(("actor", "hall", "tail", "unrelated")):
+        Image.new("RGB", (8, 8), (index * 50, 30, 10)).save(tmp_path / f"{name}.png")
+
+    unit = {
+        "id": "next",
+        "revision": 1,
+        "model_id": "muse-video-2.0",
+        "operation": "image_to_video",
+        "requested_duration_seconds": 8,
+        "predecessor_unit_id": "prior",
+        "profile": {"supports_start_frame": True, "verification_status": None},
+    }
+    shots = [{"id": "s3", "asset_ids": ["hall"]}, {"id": "s4"}]
+    args = dict(
+        project_dir=tmp_path,
+        generation_unit=unit,
+        source_shots=shots,
+        compiled_prompt="切反打，南絮抱臂。",
+        series_bible={"assets": [
+            {"id": "hall", "kind": "scene", "reference_images": ["hall.png"]},
+            {"id": "actor", "kind": "character", "label": "南絮",
+             "shot_ids": ["s4"], "reference_images": ["actor.png"]},
+            {"id": "unrelated", "kind": "character", "shot_ids": ["s5"],
+             "reference_images": ["unrelated.png"]},
+            {"id": "tail", "kind": "scene", "reference_images": ["tail.png"]},
+        ]},
+        project_aspect_ratio="9:16",
+    )
+    preview = preview_generation_unit_request(**args)
+    assert preview["status"] == "waiting_dependency"
+    assert [i["asset_id"] for i in preview["images"]] == [None, "actor", "hall"]
+    assert "Image 2: character (南絮)" in preview["prompt"]
+    assert "reverse angles" in preview["prompt"]
+    shots[0]["continuity"] = {
+        "mode": "carry", "inherit_previous_tail": True,
+        "inherited_first_frame_asset_id": "tail",
+        "first_frame": {"asset_id": "tail", "status": "ready", "source": "inherited"},
+    }
+    selector, dispatched = _unit_request_inputs(**args)
+    assert dispatched == preview
+    assert [base64.b64decode(x.split(",", 1)[1]) for x in selector["encoded_images"]] == [
+        (tmp_path / f"{name}.png").read_bytes() for name in ("tail", "actor", "hall")
+    ]
+
+    unit["profile"].update(verification_status="verified", max_reference_images=1)
+    blocked = preview_generation_unit_request(**args)
+    assert blocked["status"] == "blocked"
+    assert blocked["error"] == "reference_image_missing"
+    unit["profile"]["verification_status"] = "unsupported"
+    assert preview_generation_unit_request(**args)["status"] == "blocked"
+
+
+def test_muse_sends_separate_face_and_costume_only_for_recognized_sheets(tmp_path):
+    import base64
+    import io
+
+    from PIL import ImageDraw
+
+    from server.app.character_planning import SHEET_RULE
+    from server.app.openmontage_runner import _unit_request_inputs
+    from server.app.projects.request_images import preview_images
+
+    directory = tmp_path / "assets" / "images"
+    directory.mkdir(parents=True)
+    path = directory / "actor.png"
+    sheet = Image.new("RGB", (900, 600), "lightgrey")
+    draw = ImageDraw.Draw(sheet)
+    for x in (120, 315, 492):
+        draw.rectangle((x - 43, 28, x + 43, 561), "red")
+        draw.rectangle((x - 15, 102, x + 15, 359), "white")
+    for y, color in ((150, "blue"), (450, "green")):
+        draw.ellipse((634, y - 120, 866, y + 120), color)
+        draw.rectangle((735, y - 10, 765, y + 10), "black")
+    sheet.save(path)
+    actor = {
+        "id": "actor", "label": "南絮", "kind": "character",
+        "prompt": SHEET_RULE + "\n南絮，红衣", "reference_images": ["assets/images/actor.png"],
+    }
+    unit = {
+        "id": "next", "revision": 1, "model_id": "muse-video-2.0",
+        "operation": "reference_to_video", "requested_duration_seconds": 8,
+        "predecessor_unit_id": None,
+        "profile": {"supports_start_frame": True, "verification_status": "verified"},
+    }
+    args = dict(
+        project_dir=tmp_path, generation_unit=unit,
+        source_shots=[{"id": "s1", "asset_ids": ["actor"]}],
+        compiled_prompt="南絮抱臂。", series_bible={"assets": [actor]},
+        project_aspect_ratio="9:16",
+    )
+    summary = _unit_request_inputs(**args, preview=True)[1]
+    selector, dispatched = _unit_request_inputs(**args)
+    assert dispatched == summary
+    assert [im["view"] for im in summary["images"]] == ["face", "full_body"]
+    attachments = [base64.b64decode(x.split(",", 1)[1]) for x in selector["encoded_images"]]
+    for data, row in zip(attachments, summary["images"], strict=True):
+        assert hashlib.sha256(data).hexdigest() == row["sha256"]
+    face, body = (Image.open(io.BytesIO(data)) for data in attachments)
+    assert face.getpixel((150, 100)) == (0, 0, 255)
+    assert body.getpixel((90, 300)) == (255, 0, 0)
+    preview_images("pid", tmp_path, [actor], [summary])
+    assert [row["label"] for row in summary["images"]] == ["南絮 · 正脸", "南絮 · 全身"]
+    unit["profile"]["max_reference_images"] = 1
+    limited = _unit_request_inputs(**args)[1]
+    assert [im["view"] for im in limited["images"]] == ["face"]
+    actor["prompt"] = "用户上传的定妆照"
+    original = _unit_request_inputs(**args)[1]
+    assert original["images"][0]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    actor["prompt"] = SHEET_RULE
+    Image.new("RGB", (900, 600), "white").save(path)
+    assert "view" not in _unit_request_inputs(**args)[1]["images"][0]
