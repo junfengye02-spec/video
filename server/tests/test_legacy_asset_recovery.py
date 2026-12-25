@@ -509,7 +509,7 @@ def test_audit_rejects_symbolic_link_escape(recovery_db, tmp_path):
     try:
         report = audit_legacy_assets(recovery_db, sqlite_path, projects_root)
     finally:
-        if linked.parent.is_junction():
+        if getattr(linked.parent, "is_junction", lambda: False)():
             linked.parent.rmdir()
 
     assert report["assets"]["deduplicated_resource_count"] == 0

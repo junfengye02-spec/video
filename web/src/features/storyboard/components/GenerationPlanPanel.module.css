@@ -56,8 +56,8 @@
 }
 
 .summary span {
-  color: var(--color-ink-faint);
-  font-size: .6875rem;
+  color: var(--color-ink-muted);
+  font-size: .75rem;
 }
 
 .summary dl {
@@ -71,7 +71,7 @@
   display: grid;
   min-width: 0;
   gap: 2px;
-  padding: 5px 6px;
+  padding: 6px 7px;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-1);
   background: var(--color-surface);
@@ -83,14 +83,15 @@
 }
 
 .summary dt {
-  color: var(--color-ink-faint);
-  font-size: .625rem;
+  color: var(--color-ink-muted);
+  font-size: .75rem;
 }
 
 .summary dd {
   color: var(--color-ink-secondary);
-  font-size: .6875rem;
-  font-weight: 650;
+  font-size: .75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
 
@@ -101,12 +102,13 @@
 .issues {
   display: grid;
   gap: 4px;
-  padding: 8px 9px;
+  padding: 8px 10px;
   border-left: 3px solid var(--color-warning);
-  background: var(--color-warning-soft, #fff8df);
+  border-radius: 0 var(--radius-1) var(--radius-1) 0;
+  background: var(--color-warning-soft);
   color: var(--color-ink-secondary);
-  font-size: .6875rem;
-  line-height: 1.4;
+  font-size: .75rem;
+  line-height: 1.45;
 }
 
 .issues p,
@@ -125,9 +127,9 @@
 .decisions > button {
   width: 100%;
   min-width: 0;
-  min-height: 32px;
+  min-height: 34px;
   justify-content: flex-start;
-  font-size: .6875rem;
+  font-size: .75rem;
 }
 
 .unitList {
@@ -169,27 +171,28 @@
   flex: 0 0 auto;
   color: var(--color-ink);
   font-family: var(--font-mono);
-  font-size: .6875rem;
-  font-weight: 700;
+  font-size: .75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .badges {
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 3px;
+  gap: 4px;
 }
 
 .badges > span {
   display: inline-flex;
-  min-height: 20px;
+  min-height: 22px;
   align-items: center;
   gap: 3px;
-  padding: 2px 5px;
+  padding: 2px 7px;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-pill);
   background: var(--color-canvas);
   color: var(--color-ink-muted);
-  font-size: .625rem;
+  font-size: .75rem;
   white-space: nowrap;
 }
 
@@ -198,7 +201,8 @@
   flex-wrap: wrap;
   gap: 8px;
   color: var(--color-ink-muted);
-  font-size: .6875rem;
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .unitMeta span {
@@ -229,39 +233,39 @@
 }
 
 .sourceList li > span {
-  color: var(--color-ink-faint);
-  font-size: .625rem;
+  color: var(--color-ink-muted);
+  font-size: .75rem;
 }
 
 .sourceList strong {
   min-width: 0;
   color: var(--color-ink-secondary);
-  font-size: .6875rem;
+  font-size: .75rem;
   font-weight: 600;
   overflow-wrap: anywhere;
 }
 
 .sourceList small {
   grid-column: 2;
-  color: var(--color-ink-faint);
+  color: var(--color-ink-muted);
   font-family: var(--font-mono);
-  font-size: .5625rem;
+  font-size: .75rem;
   overflow-wrap: anywhere;
 }
 
 .capabilities {
   display: grid;
   gap: 2px;
-  color: var(--color-ink-faint);
-  font-size: .625rem;
-  line-height: 1.35;
+  color: var(--color-ink-muted);
+  font-size: .75rem;
+  line-height: 1.4;
 }
 
 .assetPath {
   margin: 0;
-  color: var(--color-ink-faint);
+  color: var(--color-ink-muted);
   font-family: var(--font-mono);
-  font-size: .5625rem;
+  font-size: .75rem;
   overflow-wrap: anywhere;
 }
 
@@ -270,27 +274,27 @@
 }
 
 .retainedNote {
-  padding: 5px 6px;
+  padding: 5px 7px;
   border-left: 2px solid var(--color-accent);
   color: var(--color-accent-strong);
-  font-size: .625rem;
+  font-size: .75rem;
 }
 
 .regenerateAction,
 .retryAction {
   display: inline-flex;
-  min-height: 28px;
+  min-height: 30px;
   align-items: center;
   justify-content: center;
   gap: 5px;
-  padding: 4px 7px;
+  padding: 4px 8px;
   border: 1px solid var(--color-line-strong);
   border-radius: var(--radius-1);
   background: var(--color-surface-raised);
   color: var(--color-ink-secondary);
   font: inherit;
-  font-size: .6875rem;
-  font-weight: 650;
+  font-size: .75rem;
+  font-weight: 600;
   cursor: pointer;
 }
 

@@ -228,7 +228,7 @@ class FakeNewApi:
                         for _ in range(body["n"])
                     ]
                 }
-            elif str(body["messages"][0]["content"]).startswith("You are the creative producer"):
+            elif "You are the creative producer" in str(body["messages"][0]["content"]):
                 content = {
                     "choices": [{"message": {"content": json.dumps({
                         "reply": "The direction is clear. Confirm when you want the full plan.",
@@ -249,7 +249,7 @@ class FakeNewApi:
                         },
                     })}}]
                 }
-            elif str(body["messages"][0]["content"]).startswith("Create a production-ready"):
+            elif "Create a production-ready" in str(body["messages"][0]["content"]):
                 content = {
                     "choices": [{"message": {"content": json.dumps(_fake_storyboard_result())}}]
                 }
@@ -2490,17 +2490,21 @@ def test_restart_restores_final_composition_after_db_commit(tmp_path, monkeypatc
             "outputs": [],
         }
 
+    # AnyIO turns SystemExit into cancellation of the HTTP portal itself.
+    class ProcessDeath(BaseException):
+        pass
+
     def process_dies_after_db_commit(journal):
         if journal.operation == "render" and not crashed["value"]:
             crashed["value"] = True
-            raise SystemExit("simulated process death after db commit")
+            raise ProcessDeath("simulated process death after db commit")
         return original_complete(journal)
 
     monkeypatch.setattr("server.app.main.render_short_drama_project", render)
     monkeypatch.setattr(ProjectMutationJournal, "complete", process_dies_after_db_commit)
     app.state.fake_newapi.video_status = "completed"
 
-    with pytest.raises(SystemExit, match="after db commit"):
+    with pytest.raises(ProcessDeath, match="after db commit"):
         client.post(f"/api/projects/{project_id}/render", json={})
 
     final_path = app.state.store.project_dir(project_id) / "renders" / "final.mp4"
@@ -3483,6 +3487,7 @@ def test_optimize_asset_prompt_route_forwards_asset_kind(tmp_path, monkeypatch):
         "target_id": "image-generation-draft",
         "mode": "text",
         "asset_kind": "prop",
+        "reference_purpose": "primary",
     }
 
 

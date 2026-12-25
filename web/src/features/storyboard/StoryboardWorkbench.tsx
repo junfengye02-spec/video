@@ -1,4 +1,4 @@
-import { ArrowRight, Sparkles } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, Sparkles } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -34,6 +34,7 @@ import {
   type ReferenceImageUploadResponse,
   type Shot,
   type ShotSaveRequest,
+  type ShortDramaProjectResponse,
   type TaskBatch,
   type TaskItem,
   type TaskListResponse,
@@ -49,12 +50,18 @@ import { ShotList } from "./components/ShotList";
 import { useStoryboardController } from "./model/useStoryboardController";
 import {
   outdatedGenerationUnitIdsForShots,
+  unitDurationLabel,
   type ShotGenerationUnitMedia,
 } from "./model/generationUnitMedia";
 import { generationUnitPreviewItems } from "./model/generationUnitPreview";
+import { EpisodeShotOverview } from "../episodes/EpisodeShotOverview";
+import { overviewUnits } from "./model/overviewUnits";
+import board from "./BoardView.module.css";
 import styles from "./StoryboardWorkbench.module.css";
 
 export interface StoryboardWorkbenchProps {
+  snapshot?: ShortDramaProjectResponse;
+  initialShot?: string;
   projectId: string;
   assets: AssetRecord[];
   characters: Character[];
@@ -154,7 +161,11 @@ function useCompactViewport(): boolean {
 export function StoryboardWorkbench(props: StoryboardWorkbenchProps) {
   const strings = getStrings("zh");
   const compact = useCompactViewport();
-  const [activeView, setActiveView] = useState<StoryboardView>("preview");
+  const [activeView, setActiveView] = useState<StoryboardView>(compact && props.initialShot ? "inspector" : "preview");
+  const [editing, setEditing] = useState(Boolean(props.initialShot));
+  const [showControls, setShowControls] = useState(false);
+  const overviewRef = useRef<HTMLDivElement>(null);
+  const savedPosition = useRef({ top: 0, focused: null as HTMLElement | null });
   const defaultVideoModel = props.generationPreferences?.video_model || "omni_flash-10s";
   const [videoModel, setVideoModel] = useState(defaultVideoModel);
   const [shotTasks, setShotTasks] = useState<TaskBatch[]>([]);
@@ -252,8 +263,7 @@ export function StoryboardWorkbench(props: StoryboardWorkbenchProps) {
     ?? previewGenerationUnits.find((item) => (
       controller.selectedShot && item.unit.source_shot_ids.includes(controller.selectedShot.id)
     ))
-    ?? previewGenerationUnits[0]
-    ?? null
+    ?? (controller.selectedShot ? null : previewGenerationUnits[0] ?? null)
   ), [controller.selectedShot, previewGenerationUnits, selectedGenerationUnitKey]);
 
   useEffect(() => {
@@ -265,7 +275,7 @@ export function StoryboardWorkbench(props: StoryboardWorkbenchProps) {
       ) return current;
       return previewGenerationUnits.find((item) => (
         controller.selectedShot && item.unit.source_shot_ids.includes(controller.selectedShot.id)
-      ))?.key ?? previewGenerationUnits[0]?.key ?? null;
+      ))?.key ?? null;
     });
   }, [controller.selectedShot, previewGenerationUnits]);
   const latestShotItems = useMemo(() => {
@@ -423,6 +433,16 @@ export function StoryboardWorkbench(props: StoryboardWorkbenchProps) {
     root.scrollLeft = 0;
   }, [compact]);
 
+  const canBrowse = !!props.snapshot && scopedShots.length > 0;
+  const browsing = canBrowse && !editing;
+  const groupedUnits = useMemo(() => overviewUnits(scopedShots, props.generationExecution,
+    previewingPlan ? null : generationPlan), [scopedShots, props.generationExecution, previewingPlan, generationPlan]);
+  useLayoutEffect(() => {
+    if (!browsing || !overviewRef.current) return;
+    overviewRef.current.scrollTop = savedPosition.current.top;
+    savedPosition.current.focused?.focus({ preventScroll: true });
+  }, [browsing]);
+
   if (controller.shots.length === 0 && props.onPlanStoryboard) {
     return <EmptyStoryboardPlanner {...props} />;
   }
@@ -452,11 +472,9 @@ export function StoryboardWorkbench(props: StoryboardWorkbenchProps) {
   function selectGenerationUnit(key: string) {
     const item = previewGenerationUnits.find((candidate) => candidate.key === key);
     if (!item) return;
-    setSelectedGenerationUnitKey(key);
     const sourceShot = item.sourceShots[0];
-    if (sourceShot && sourceShot.id !== controller.selectedShot?.id) {
-      controller.selectShot(sourceShot.id);
-    }
+    if (sourceShot && sourceShot.id !== controller.selectedShot?.id && !controller.selectShot(sourceShot.id)) return;
+    setSelectedGenerationUnitKey(key);
   }
 
   async function reviseStoryboard() {
@@ -630,9 +648,7 @@ export function StoryboardWorkbench(props: StoryboardWorkbenchProps) {
   const selectedUnitDescription = selectedGenerationUnit
     ? [
       selectedUnitSourceLabel,
-      selectedGenerationUnit.unit.requested_duration_seconds
-        ? `${selectedGenerationUnit.unit.requested_duration_seconds} 秒`
-        : null,
+      unitDurationLabel(selectedGenerationUnit.unit),
       selectedGenerationUnit.unit.model_id,
     ].filter(Boolean).join(" · ")
     : undefined;
@@ -644,7 +660,40 @@ export function StoryboardWorkbench(props: StoryboardWorkbenchProps) {
     )),
   );
 
-  return (
+  const shotList = (
+        <ShotList
+          active={!browsing && (!compact || activeView === "list")}
+          controlsOnly={browsing}
+          hideGenerationControls={canBrowse && !browsing}
+          shots={controller.shots}
+          selectedShotId={controller.selectedShot?.id ?? null}
+          resolveShotMedia={resolvePreviewMedia}
+          onSelect={selectFromList}
+          episodeOptions={episodeOptions}
+          selectedEpisodeNumber={selectedEpisodeNumber}
+          switchingEpisode={switchingEpisode}
+          onEpisodeChange={(value) => { void selectEpisode(value); }}
+          generationItems={latestShotItems}
+          generationUnitItems={latestGenerationUnitItems}
+          generationError={generationError ?? episodeError}
+          generationExecution={props.generationExecution}
+          generationPlan={generationPlan}
+          previewingGenerationPlan={previewingPlan}
+          confirmingGenerationPlan={confirmingPlan}
+          revisingStoryboard={revisingStoryboard}
+          regenerateUnitIds={effectiveRegenerateUnitIds}
+          submittingGeneration={submittingUnits}
+          videoModel={videoModel}
+          onVideoModelChange={setVideoModel}
+          onAcceptLongerDuration={() => void acceptLongerDuration()}
+          onGeneratePendingUnits={() => void generatePendingUnits()}
+          onRegenerateUnit={requestUnitRegeneration}
+          onReviseStoryboard={() => void reviseStoryboard()}
+          retryingItemId={retryingItemId}
+          onRetryItem={(batchId, itemId) => void retryShotItem(batchId, itemId)}
+        />
+  );
+  const editor = (
     <section ref={rootRef} className={styles.root} aria-label="分镜工作台">
       {props.plannedShotCount ? (
         <div className={styles.plannedStatus} role="status">
@@ -684,35 +733,7 @@ export function StoryboardWorkbench(props: StoryboardWorkbenchProps) {
         data-active={activeView === "list" ? "true" : "false"}
         onFocusCapture={(event) => rememberFocus("list", event)}
       >
-        <ShotList
-          active={!compact || activeView === "list"}
-          shots={controller.shots}
-          selectedShotId={controller.selectedShot?.id ?? null}
-          resolveShotMedia={resolvePreviewMedia}
-          onSelect={selectFromList}
-          episodeOptions={episodeOptions}
-          selectedEpisodeNumber={selectedEpisodeNumber}
-          switchingEpisode={switchingEpisode}
-          onEpisodeChange={(value) => { void selectEpisode(value); }}
-          generationItems={latestShotItems}
-          generationUnitItems={latestGenerationUnitItems}
-          generationError={generationError ?? episodeError}
-          generationExecution={props.generationExecution}
-          generationPlan={generationPlan}
-          previewingGenerationPlan={previewingPlan}
-          confirmingGenerationPlan={confirmingPlan}
-          revisingStoryboard={revisingStoryboard}
-          regenerateUnitIds={effectiveRegenerateUnitIds}
-          submittingGeneration={submittingUnits}
-          videoModel={videoModel}
-          onVideoModelChange={setVideoModel}
-          onAcceptLongerDuration={() => void acceptLongerDuration()}
-          onGeneratePendingUnits={() => void generatePendingUnits()}
-          onRegenerateUnit={requestUnitRegeneration}
-          onReviseStoryboard={() => void reviseStoryboard()}
-          retryingItemId={retryingItemId}
-          onRetryItem={(batchId, itemId) => void retryShotItem(batchId, itemId)}
-        />
+        {shotList}
       </div>
 
       <div
@@ -786,6 +807,40 @@ export function StoryboardWorkbench(props: StoryboardWorkbenchProps) {
       </div>
     </section>
   );
+  if (!canBrowse || !props.snapshot) return editor;
+  function openShot(id: string) {
+    if (id !== controller.selectedShot?.id && !controller.selectShot(id)) return;
+    savedPosition.current = { top: overviewRef.current?.scrollTop ?? 0, focused: document.activeElement as HTMLElement };
+    setShowControls(false);
+    setEditing(true);
+    setActiveView(compact ? "inspector" : "preview");
+  }
+  return <div className={board.frame}>
+    <div className={board.bar}>
+      {browsing ? <>
+        {controller.dirty && controller.selectedShot ?
+          <Button variant="ghost" onClick={() => setEditing(true)}>继续未保存的修改</Button> : <strong>分镜工作台</strong>}
+        <Button variant="ghost" disabled={controller.dirty} aria-expanded={showControls} aria-controls="board-generation"
+          icon={showControls ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+          onClick={() => setShowControls(value => !value)}>视频生成</Button>
+      </> : <>
+        <Button variant="ghost" icon={<ArrowLeft size={15}/>} onClick={() => setEditing(false)}>返回整集总览</Button>
+        {controller.dirty && <small>本镜有未保存修改</small>}
+      </>}
+    </div>
+    <div ref={overviewRef} className={board.overview} hidden={!browsing}>
+      {browsing && allScopedShotsReusable && props.productionUrl && (
+        <Link className="primary-button" to={props.productionUrl}>
+          {strings.storyboardPage.continueToCompositionAction}
+          <ArrowRight aria-hidden="true" size={15} />
+        </Link>
+      )}
+      <div id="board-generation" hidden={!showControls}>{browsing && showControls && !controller.dirty && shotList}</div>
+      <EpisodeShotOverview key={selectedEpisodeNumber} project={{...props.snapshot,
+        storyboard: { ...props.snapshot.storyboard, shots: scopedShots }}} units={groupedUnits} onEdit={openShot} />
+    </div>
+    {!browsing && editor}
+  </div>;
 }
 
 function generationUnitIdempotencyKey(): string {

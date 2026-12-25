@@ -1,0 +1,8 @@
+.detail { display: grid; gap: 18px; padding: 8px 0; color: var(--color-ink); font-size: 14px; overflow-wrap: anywhere; }
+.detail :is(p,h3,h4,blockquote) { margin: 0; }
+.detail h3 { font-size: 18px; font-weight: 500; }
+.detail h4 { font-size: 13px; font-weight: 500; margin-bottom: 6px; }
+.detail p { white-space: pre-wrap; color: var(--color-ink-secondary); line-height: 1.75; }
+.detail blockquote { border-inline-start: 2px solid var(--color-accent); padding: 6px 14px; }
+.detail a { color: var(--color-accent); justify-self: start; }
+.detail footer { display: flex; align-items: center; justify-content: space-between; border-top: 1px solid var(--color-line); padding-top: 14px; font-variant-numeric: tabular-nums; }

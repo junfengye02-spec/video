@@ -13,7 +13,7 @@ from server.app.rendering import compile_render_plan
 from server.app.video_model_settings.service import VideoModelDurationService
 from server.tests.test_api import TEST_USER, _wait_project_task
 from server.tests.test_generation_unit_execution import _fake_tail_extractor
-from server.tests.test_generation_units import _project, _v2_app
+from server.tests.test_generation_units import _fake_native_video_provider, _project, _v2_app
 
 
 def _adaptation_result(request):
@@ -71,6 +71,7 @@ def test_admin_catalog_to_adaptation_execution_publication_and_timeline(
         fake_adaptation,
     )
 
+    _fake_native_video_provider(monkeypatch)
     app = _v2_app(tmp_path)
     app.state.task_worker.max_concurrency = 1
     app.state.task_worker.retry_base_seconds = 0.01
@@ -275,12 +276,12 @@ def test_admin_catalog_to_adaptation_execution_publication_and_timeline(
         )
         assert [clip.generation_unit_id for clip in render_plan.clips] == unit_ids
         assert [clip.timeline_duration_seconds for clip in render_plan.clips] == [
-            10.005,
-            10.005,
+            unit["timeline_duration_seconds"] for unit in plan["generation_units"]
         ]
+        assert render_plan.total_duration_seconds <= 10
         assert all(
             clip.source_in_seconds == 0
-            and clip.source_out_seconds == 10.005
+            and clip.source_out_seconds == clip.timeline_duration_seconds
             and clip.playback_rate == 1
             for clip in render_plan.clips
         )

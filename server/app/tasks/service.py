@@ -9,12 +9,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
 from server.app.billing.models import GenerationJob
+from server.app.core.config import VideoConcurrencyLimits
 from server.app.events import EventBus
+from server.app.projects.models import EpisodeItem, EpisodeRun
 from server.app.tasks.models import TaskBatch, TaskDependency, TaskItem
 from server.app.tasks.schemas import (
     TaskBatchResponse,
@@ -220,6 +222,15 @@ class TaskService:
                     )
                 )
         try:
+            if request.task_type == GENERATION_UNIT_VIDEO_TASK_TYPE and (
+                request.snapshot.get("purpose") == "generation_unit_video_generation"
+            ):
+                from server.app.generation_units.service import GenerationUnitService
+
+                GenerationUnitService(self.db).attach_task_items(
+                    project_id=project_id,
+                    task_items=self._items(batch.id),
+                )
             self.db.commit()
         except IntegrityError:
             self.db.rollback()
@@ -357,7 +368,8 @@ class TaskService:
             raise TaskNotFound
         external_dependency_retry = (
             item.status == "waiting_dependency"
-            and item.error_code == PREVIOUS_SHOT_MISSING_CODE
+            and item.error_code
+            in {PREVIOUS_SHOT_MISSING_CODE, PREVIOUS_GENERATION_UNIT_MISSING_CODE}
         )
         if item.status not in {"failed", "awaiting_payment"} and not external_dependency_retry:
             raise TaskStateError(
@@ -667,12 +679,45 @@ class TaskService:
                 self._emit_dependency_changes(batch, "Task dependencies updated")
         return len(batch_ids)
 
+    def cancel_pending_episode_tasks(self, run_id: str) -> int:
+        pending = list(
+            self.db.scalars(
+                select(TaskItem)
+                .join(TaskBatch, TaskBatch.id == TaskItem.batch_id)
+                .join(EpisodeItem, EpisodeItem.task_id == TaskBatch.id)
+                .where(
+                    EpisodeItem.run_id == run_id,
+                    EpisodeItem.project_id == TaskBatch.project_id,
+                    TaskItem.status.in_(
+                        ("queued", "waiting_dependency", "awaiting_payment")
+                    ),
+                    TaskItem.billing_job_id.is_(None),
+                    ~select(GenerationJob.id)
+                    .where(GenerationJob.id == TaskItem.settlement_key)
+                    .exists(),
+                )
+                .with_for_update(of=TaskItem)
+            )
+        )
+        for item in pending:
+            item.status = "cancelled"
+            item.retryable = False
+            item.completed_at = _now()
+            item.next_attempt_at = None
+            item.error_code = "episode_cancelled"
+            item.error_message = "Episode run cancelled before dispatch"
+        for batch_id in sorted({item.batch_id for item in pending}):
+            self._refresh_batch_fields(self.db.get(TaskBatch, batch_id))
+        return len(pending)
+
     def claim_next(
         self,
         *,
         worker_id: str,
         supported_task_types: set[str],
         lease_seconds: float,
+        video_concurrency: int = 4,
+        video_limits: VideoConcurrencyLimits | None = None,
     ) -> TaskClaim | None:
         if not supported_task_types:
             return None
@@ -682,14 +727,130 @@ class TaskService:
             self._resolve_dependencies_in_transaction() | recovered_batch_ids
         )
         candidate = aliased(TaskItem, name="candidate_task_item")
-        candidate_id = (
-            select(candidate.id)
+        stopped_batches = (
+            select(TaskBatch.id)
+            .join(EpisodeItem, EpisodeItem.task_id == TaskBatch.id)
+            .join(EpisodeRun, EpisodeRun.id == EpisodeItem.run_id)
             .where(
+                EpisodeItem.project_id == TaskBatch.project_id,
+                EpisodeRun.status.in_(("paused", "cancelled")),
+            )
+        )
+        existing_job = (
+            select(GenerationJob.id)
+            .where(GenerationJob.id == candidate.settlement_key)
+            .exists()
+        )
+        queue = select(candidate.id).where(
+            or_(
+                candidate.batch_id.not_in(stopped_batches),
+                candidate.billing_job_id.is_not(None),
+                existing_job,
+            )
+        )
+        if supported_task_types & VIDEO_TASK_TYPES:
+            # Serialize admission across PostgreSQL workers. SQLite serializes
+            # the count and claim within the same UPDATE statement below.
+            if self.db.get_bind().dialect.name == "postgresql":
+                self.db.execute(select(func.pg_advisory_xact_lock(732101)))
+            limits = video_limits or VideoConcurrencyLimits()
+            active = aliased(TaskItem)
+            occupied = (
+                select(func.count(active.id))
+                .outerjoin(
+                    GenerationJob,
+                    GenerationJob.id
+                    == func.coalesce(active.billing_job_id, active.settlement_key),
+                )
+                .where(
+                    active.task_type.in_(VIDEO_TASK_TYPES),
+                    active.status.in_(("running", "waiting_provider")),
+                    or_(GenerationJob.id.is_(None), GenerationJob.status != "billed"),
+                )
+            )
+            # All video jobs share the NewAPI channel. Only add correlated
+            # subqueries for narrower limits explicitly configured by an operator.
+            capacity = min(video_concurrency, limits.provider or video_concurrency)
+            available = [occupied.scalar_subquery() < capacity]
+            if limits.batch:
+                available.append(
+                    occupied.where(
+                        active.batch_id == candidate.batch_id
+                    ).scalar_subquery()
+                    < limits.batch
+                )
+            if limits.models:
+                model_limits = {k: v for k, v in limits.models.items() if k != "*"}
+                model_limit = limits.models.get("*", capacity)
+                if model_limits:
+                    model_limit = case(
+                        model_limits, value=candidate.model, else_=model_limit
+                    )
+                available.append(
+                    occupied.where(
+                        active.model.is_not_distinct_from(candidate.model)
+                    ).scalar_subquery()
+                    < model_limit
+                )
+            # Rotate by last dispatch, without storing a process-local cursor.
+            last = func.max(TaskItem.started_at)
+            turns = (
+                select(
+                    TaskBatch.id,
+                    TaskBatch.owner_user_id,
+                    func.max(last)
+                    .over(partition_by=TaskBatch.owner_user_id)
+                    .label("owner"),
+                    func.max(last)
+                    .over(partition_by=TaskBatch.project_id)
+                    .label("project"),
+                    last.label("batch"),
+                )
+                .join(TaskItem, TaskItem.batch_id == TaskBatch.id)
+                .where(TaskBatch.status.in_(ACTIVE_GENERATION_ITEM_STATUSES))
+                .group_by(TaskBatch.id, TaskBatch.owner_user_id, TaskBatch.project_id)
+                .subquery()
+            )
+            if limits.user:
+                owner = aliased(TaskBatch)
+                available.append(
+                    occupied.join(owner, owner.id == active.batch_id)
+                    .where(owner.owner_user_id == turns.c.owner_user_id)
+                    .scalar_subquery()
+                    < limits.user
+                )
+            queue = (
+                queue.outerjoin(turns, turns.c.id == candidate.batch_id)
+                .where(
+                    or_(
+                        candidate.task_type.not_in(VIDEO_TASK_TYPES),
+                        and_(*available),
+                        select(GenerationJob.id)
+                        .where(
+                            GenerationJob.id
+                            == func.coalesce(
+                                candidate.billing_job_id, candidate.settlement_key
+                            ),
+                            GenerationJob.status == "billed",
+                        )
+                        .exists(),
+                    )
+                )
+                .order_by(
+                    *(
+                        turns.c[name].asc().nulls_first()
+                        for name in ("owner", "project", "batch")
+                    )
+                )
+            )
+        candidate_id = (
+            queue.where(
                 candidate.status == "queued",
                 candidate.task_type.in_(supported_task_types),
                 candidate.attempt_count < candidate.max_attempts,
                 or_(
-                    candidate.next_attempt_at.is_(None), candidate.next_attempt_at <= now
+                    candidate.next_attempt_at.is_(None),
+                    candidate.next_attempt_at <= now,
                 ),
             )
             .order_by(candidate.created_at, candidate.position, candidate.id)
@@ -737,6 +898,10 @@ class TaskService:
         batch = self.db.get(TaskBatch, item.batch_id)
         if batch is None:
             raise TaskNotFound
+        for batch_id in changed_batch_ids - {batch.id}:
+            changed_batch = self.db.get(TaskBatch, batch_id)
+            if changed_batch is not None:
+                self._refresh_batch_fields(changed_batch)
         self._refresh_batch_fields(batch)
         self.db.commit()
         for changed_batch_id in changed_batch_ids:
@@ -1082,7 +1247,7 @@ class TaskService:
         )
         payment_can_precede_reservation = (
             effective_billing_job_id is None
-            and item.task_type in {"resource_image.generate", *VIDEO_TASK_TYPES}
+            and item.task_type in {"resource_image.generate", "storyboard.plan", *VIDEO_TASK_TYPES}
         )
         if billing_job is None and not payment_can_precede_reservation:
             self.db.rollback()
@@ -1460,7 +1625,11 @@ class TaskService:
                 item.error_code = None
                 item.error_message = None
                 item.completed_at = None
-                if job.status == "billed" and job.result_visible:
+                if job.status in {"payment_required", "payment_required_quote"}:
+                    item.status = "awaiting_payment"
+                    item.retryable = True
+                    item.provider_next_poll_at = None
+                elif job.status == "billed" and job.result_visible:
                     item.status = "queued"
                     item.attempt_count = max(0, item.attempt_count - 1)
                     item.retryable = True
@@ -1527,8 +1696,10 @@ class TaskService:
                     item.completed_at = _now()
                     changed_batches.add(item.batch_id)
                     changed = True
-                elif dependencies and all(
-                    status == "complete" for _, status in dependencies
+                elif (
+                    dependencies
+                    and item.error_code != PREVIOUS_GENERATION_UNIT_MISSING_CODE
+                    and all(status == "complete" for _, status in dependencies)
                 ):
                     item.status = "queued"
                     item.error_code = None
@@ -1556,6 +1727,11 @@ class TaskService:
         )
 
     def _refresh_batch_fields(self, batch: TaskBatch) -> None:
+        # Concurrent scenes can finish together. Refresh the aggregate only
+        # after obtaining the batch lock, so the final completion is visible.
+        self.db.flush()
+        if self.db.get_bind().dialect.name == "postgresql":
+            self.db.refresh(batch, with_for_update=True)
         items = self._items(batch.id)
         if not items:
             return

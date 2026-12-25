@@ -17,9 +17,9 @@
 }
 
 .pageHeading > div:first-child { min-width: 0; max-width: 780px; }
-.pageHeading > div:first-child > span { color: var(--color-ink-muted); font-size: .6875rem; font-weight: 700; }
-.pageHeading h1 { margin: 7px 0 0; color: var(--color-ink); font-size: 1.5rem; font-weight: 680; line-height: 1.2; }
-.pageHeading p { margin: 7px 0 0; color: var(--color-ink-muted); font-size: .8125rem; line-height: 1.55; }
+.pageHeading > div:first-child > span { color: var(--color-ink-muted); font-size: .75rem; font-weight: 500; }
+.pageHeading h1 { margin: 6px 0 0; color: var(--color-ink); font-size: 1.375rem; font-weight: 600; line-height: 1.28; }
+.pageHeading p { margin: 6px 0 0; color: var(--color-ink-muted); font-size: .875rem; line-height: 1.6; }
 
 .headingActions {
   display: flex;
@@ -38,9 +38,9 @@
   color: var(--color-ink-muted);
 }
 
-.progress strong { color: var(--color-ink); font-size: .875rem; }
-.progress > span { font-size: .6875rem; }
-.progress > div { height: 3px; grid-column: 1 / -1; overflow: hidden; border-radius: var(--radius-pill); background: var(--color-line-strong); }
+.progress strong { color: var(--color-ink); font-size: .875rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.progress > span { font-size: .75rem; }
+.progress > div { height: 4px; grid-column: 1 / -1; overflow: hidden; border-radius: var(--radius-pill); background: var(--color-line-strong); }
 .progress i { display: block; height: 100%; border-radius: inherit; background: var(--color-accent); transition: width var(--duration-ui) var(--ease-standard); }
 
 .mobileTabs { display: none; }
@@ -53,7 +53,7 @@
   overflow: hidden;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-3);
-  background: var(--color-surface);
+  background: var(--color-surface-raised);
   box-shadow: var(--shadow-panel);
 }
 
@@ -67,9 +67,9 @@
 }
 
 .directory > header { padding: 20px 18px 14px; }
-.directory > header > span { color: var(--color-ink-faint); font-size: .6875rem; font-weight: 700; }
-.directory h2 { margin: 6px 0 0; color: var(--color-ink); font-size: .9375rem; font-weight: 680; }
-.directory > header p { margin: 6px 0 0; color: var(--color-ink-muted); font-size: .6875rem; line-height: 1.5; }
+.directory > header > span { color: var(--color-ink-muted); font-size: .75rem; font-weight: 500; }
+.directory h2 { margin: 6px 0 0; color: var(--color-ink); font-size: .9375rem; font-weight: 600; }
+.directory > header p { margin: 6px 0 0; color: var(--color-ink-muted); font-size: .75rem; line-height: 1.5; }
 
 .runSummary {
   display: flex;
@@ -79,13 +79,13 @@
   padding: 10px 11px;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-2);
-  background: var(--color-canvas);
-  color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
 }
 
 .runSummary > span { display: grid; min-width: 0; gap: 2px; }
-.runSummary strong { color: var(--color-ink-secondary); font-size: .75rem; }
-.runSummary small { color: var(--color-ink-muted); font-size: .625rem; }
+.runSummary strong { color: var(--color-ink); font-size: .75rem; font-weight: 600; }
+.runSummary small { color: var(--color-ink-secondary); font-size: .75rem; }
 
 .directoryList {
   display: grid;
@@ -116,8 +116,8 @@
     color var(--duration-fast) var(--ease-standard);
 }
 
-.directoryList > button:hover { background: var(--color-canvas); color: var(--color-ink); }
-.directoryList > button[data-active="true"] { border-color: var(--color-line); background: var(--color-selection); color: var(--color-ink); }
+.directoryList > button:hover { background: var(--color-selection); color: var(--color-ink); }
+.directoryList > button[data-active="true"] { border-color: color-mix(in srgb, var(--color-accent) 20%, transparent); background: var(--color-accent-soft); color: var(--color-accent-strong); }
 
 .directoryIcon {
   display: grid;
@@ -130,9 +130,9 @@
 }
 
 .directoryCopy { display: grid; min-width: 0; gap: 4px; }
-.directoryCopy strong { overflow: hidden; color: inherit; font-size: .75rem; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
-.directoryCopy small { display: flex; min-width: 0; align-items: center; gap: 4px; color: var(--color-ink-muted); font-size: .625rem; }
-.directoryCopy small[data-status="approved"] { color: var(--color-accent); }
+.directoryCopy strong { overflow: hidden; color: inherit; font-size: .8125rem; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.directoryCopy small { display: flex; min-width: 0; align-items: center; gap: 4px; color: var(--color-ink-muted); font-size: .75rem; }
+.directoryCopy small[data-status="approved"] { color: var(--color-success); }
 .directoryCopy small[data-status="changes_requested"] { color: var(--color-warning); }
 
 .documentPane {
@@ -160,17 +160,17 @@
 .documentIdentity > span[data-status="approved"] { background: var(--color-accent); }
 .documentIdentity strong,
 .documentIdentity small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.documentIdentity strong { color: var(--color-ink); font-size: .75rem; }
-.documentIdentity small { color: var(--color-ink-muted); font-size: .625rem; }
+.documentIdentity strong { color: var(--color-ink); font-size: .8125rem; font-weight: 600; }
+.documentIdentity small { color: var(--color-ink-muted); font-size: .75rem; }
 .endFrameStatus { display: flex; min-width: 0; flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; gap: 5px 12px; }
-.endFrameItem { display: inline-flex; min-height: 24px; align-items: center; gap: 5px; color: var(--color-ink-muted); font-size: .6875rem; white-space: nowrap; }
-.endFrameItem[data-status="complete"] { color: var(--color-accent); }
+.endFrameItem { display: inline-flex; min-height: 24px; align-items: center; gap: 5px; color: var(--color-ink-muted); font-size: .75rem; white-space: nowrap; }
+.endFrameItem[data-status="complete"] { color: var(--color-success); }
 .endFrameItem[data-status="awaiting_payment"],
 .endFrameItem[data-status="failed"],
 .endFrameItem[data-status="cancelled"] { color: var(--color-warning); }
 .endFrameItem > button { display: grid; width: 24px; height: 24px; place-items: center; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; }
 .endFrameItem > button:disabled { cursor: not-allowed; opacity: .5; }
-.endFrameStatus > small { width: 100%; color: var(--color-warning); font-size: .625rem; text-align: right; }
+.endFrameStatus > small { width: 100%; color: var(--color-warning); font-size: .75rem; text-align: right; }
 .endFrameSpinner { animation: end-frame-spin 1s linear infinite; }
 @keyframes end-frame-spin { to { transform: rotate(360deg); } }
 .documentActions { display: flex; flex: 0 0 auto; gap: var(--space-2); }
@@ -199,8 +199,8 @@
 
 .commandSummary { display: flex; min-width: 0; align-items: center; gap: 10px; color: var(--color-ink-muted); }
 .commandSummary p { display: grid; min-width: 0; gap: 2px; margin: 0; }
-.commandSummary strong { color: var(--color-ink-secondary); font-size: .75rem; }
-.commandSummary span { color: var(--color-ink-muted); font-size: .625rem; line-height: 1.45; }
+.commandSummary strong { color: var(--color-ink); font-size: .8125rem; font-weight: 600; }
+.commandSummary span { color: var(--color-ink-muted); font-size: .75rem; line-height: 1.45; }
 .commandMessages { min-width: 0; max-height: 72px; overflow-y: auto; }
 .commandMessages :global(.command-error) { margin: 0; }
 .commandMessages > p { margin: 0; color: var(--color-accent); font-size: .75rem; }

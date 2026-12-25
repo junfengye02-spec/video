@@ -19,6 +19,7 @@ import type {
 } from "../../../domain/types";
 import type { UIStrings } from "../../../i18n";
 import { Button, Dialog } from "../../../shared/ui";
+import { adoptedSeconds } from "../model/generationUnitMedia";
 import styles from "./GenerationPlanPanel.module.css";
 
 type UnitRecord = GenerationUnit | GenerationExecutionUnit;
@@ -77,13 +78,13 @@ export function GenerationPlanPanel({
   const executionStatuses = new Map(
     (execution?.generation_units ?? []).map((unit) => [`${unit.id}:${unit.revision}`, unit.status]),
   );
-  const pendingUnitIds = generationPlan?.generation_units
-    .filter((unit) => (
-      unit.status === "planned"
-      && !generationItems.has(unit.id)
-      && !executionStatuses.has(`${unit.id}:${unit.revision}`)
-    ))
-    .map((unit) => unit.id) ?? [];
+  const planned = generationPlan?.generation_units.filter(unit => unit.status === "planned") ?? [];
+  const pendingCount = planned.filter(unit =>
+    !generationItems.has(unit.id) && !executionStatuses.has(`${unit.id}:${unit.revision}`),
+  ).length;
+  // The server requires the entire planned set. A partial selection would
+  // either resubmit persisted jobs or be rejected as a stale plan.
+  const partiallySubmitted = pendingCount > 0 && pendingCount < planned.length;
   const requiresDecision = Boolean(
     generationPlan && (!generationPlan.can_generate || generationPlan.requires_confirmation),
   );
@@ -91,7 +92,10 @@ export function GenerationPlanPanel({
     ? totalRecommendedContentDuration(generationPlan.generation_units)
     : null;
   const requestedDurationTotal = generationPlan
-    ? totalRequestedDuration(generationPlan.generation_units)
+    ? (totalRequestedDuration(generationPlan.generation_units) ?? generationPlan.native_total_duration_seconds)
+    : null;
+  const timelineDurationTotal = generationPlan
+    ? (generationPlan.timeline_total_duration_seconds ?? totalTimelineDuration(generationPlan.generation_units))
     : null;
 
   function openRegeneration(unit: UnitRecord, opener: HTMLButtonElement) {
@@ -119,22 +123,22 @@ export function GenerationPlanPanel({
               <strong>{strings.generationPlanCounts(
                 generationPlan.storyboard_shot_count,
                 generationPlan.generation_unit_count,
-                generationPlan.native_total_duration_seconds,
+                timelineDurationTotal,
               )}</strong>
               <span>{strings.generationPlanModel(generationPlan.provider, generationPlan.model_id)}</span>
             </div>
             <dl aria-label={strings.durationComparisonLabel}>
               <Metric
-                label={strings.recommendedContentDurationLabel}
-                value={strings.durationValue(recommendedContentDuration)}
+                label="成片采用时长"
+                value={strings.durationValue(timelineDurationTotal)}
               />
               <Metric
                 label={strings.requestedDurationTotalLabel}
                 value={strings.durationValue(requestedDurationTotal)}
               />
               <Metric
-                label={strings.nativeDurationLabel}
-                value={strings.durationValue(generationPlan.native_total_duration_seconds)}
+                label={strings.recommendedContentDurationLabel}
+                value={strings.durationValue(recommendedContentDuration)}
               />
               <Metric
                 label={strings.targetDurationLabel}
@@ -203,6 +207,7 @@ export function GenerationPlanPanel({
                 && !regenerateUnitIds.has(row.unit.id);
               const profile = unitProfile(row.unit);
               const unitContentDuration = recommendedContentDurationForUnit(row.unit);
+              const unitTimelineDuration = adoptedSeconds(row.unit);
               return (
                 <article
                   key={`${row.unit.id}:${row.unit.revision}:${row.source}`}
@@ -223,7 +228,9 @@ export function GenerationPlanPanel({
                     </span>
                   </header>
                   <div className={styles.unitMeta}>
-                    <span>{strings.recommendedContentDurationValue(unitContentDuration)}</span>
+                    <span>{unitTimelineDuration !== null
+                      ? `采用 ${unitTimelineDuration} 秒`
+                      : strings.recommendedContentDurationValue(unitContentDuration)}</span>
                     <span aria-hidden="true">→</span>
                     <span>{strings.requestedDurationValue(row.unit.requested_duration_seconds)}</span>
                     <span>{strings.providerModelValue(row.unit.provider, row.unit.model_id)}</span>
@@ -287,12 +294,16 @@ export function GenerationPlanPanel({
             })}
           </div>
 
+          {partiallySubmitted && (
+            <p className={styles.issues} role="status">部分单元已有任务，请刷新页面更新生成计划后再提交。</p>
+          )}
           <Button
             variant="primary"
             icon={<Video size={15} />}
             loading={submitting}
             disabled={
-              !pendingUnitIds.length
+              !pendingCount
+              || partiallySubmitted
               || submitting
               || confirmingPlan
               || generationPlan.requires_confirmation
@@ -303,7 +314,7 @@ export function GenerationPlanPanel({
           >
             {submitting
               ? strings.submittingUnitsAction
-              : strings.generatePendingUnitsAction(pendingUnitIds.length)}
+              : strings.generatePendingUnitsAction(pendingCount)}
           </Button>
         </>
       ) : (
@@ -461,6 +472,16 @@ function totalRequestedDuration(units: UnitRecord[]): number | null {
   return durations.length
     ? durations.reduce((total, duration) => total + duration, 0)
     : null;
+}
+
+function totalTimelineDuration(units: UnitRecord[]): number | null {
+  let total = 0;
+  for (const unit of units) {
+    const seconds = adoptedSeconds(unit);
+    if (seconds === null) return null;
+    total += seconds;
+  }
+  return units.length ? Number(total.toFixed(6)) : null;
 }
 
 function boundaryText(

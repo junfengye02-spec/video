@@ -32,8 +32,10 @@ from server.app.main import (
     get_newapi_client,
 )
 from server.app.projects.models import ProjectRecord
+from server.app.video_model_settings.service import VideoModelDurationService
 from server.app.tasks.models import TaskBatch, TaskItem
 from server.app.video_model_profiles import (
+    DurationOptions,
     VideoModelDurationConfiguration,
     video_model_profile,
 )
@@ -362,6 +364,7 @@ def test_generation_units_postgres_backfill_dual_read_and_submission_gates(tmp_p
     v2_storyboard = _storyboard(
         f"v2-{run_id[:8]}", output_paths=[None, None, None, None]
     )
+    v2_storyboard["duration_policy"] = "director"
     _seed_project(
         session_factory,
         app,
@@ -491,19 +494,42 @@ def test_generation_units_postgres_backfill_dual_read_and_submission_gates(tmp_p
             v1_to_v2.json()["detail"]["code"] == "generation_submission_mode_conflict"
         )
 
-        v2_plan_response = _preview(client, v2_project_id, v2_storyboard)
+        # Same-scene carry requires an explicitly verified start-frame contract.
+        # Keep the legacy channel and its duration settings untouched.
+        video_model = f"acceptance-relay-{run_id}"
+        with session_factory() as db:
+            rule = dict(
+                call_duration_seconds=10, verification_status="verified",
+                supports_multi_shot_prompt=True, max_narrative_beats_per_unit=2,
+                max_reference_images=4,
+            )
+            VideoModelDurationService(db).update(
+                provider="newapi", model_id=video_model, call_duration_seconds=10,
+                options=DurationOptions(operation_rules={
+                    "text_to_video": rule,
+                    "image_to_video": dict(**rule, supports_start_frame=True),
+                }),
+                expected_version=0, updated_by=user_id, reason="Isolated relay fixture",
+            )
+            db.commit()
+        v2_plan_response = _preview(
+            client, v2_project_id, v2_storyboard, video_model=video_model, operation=None
+        )
         assert v2_plan_response.status_code == 200, v2_plan_response.text
         v2_plan = v2_plan_response.json()
         assert [
             len(unit["source_shot_ids"]) for unit in v2_plan["generation_units"]
         ] == [2, 2]
+        assert [u["operation"] for u in v2_plan["generation_units"]] == [
+            "text_to_video", "image_to_video"
+        ]
         v2_unit_ids = [unit["id"] for unit in v2_plan["generation_units"]]
 
         legacy_adapter = client.post(
             f"/api/projects/{v2_project_id}/shots/generate",
             json={
                 "shot_ids": [shot["id"] for shot in v2_storyboard["shots"]],
-                "video_model": "omni_flash-10s",
+                "video_model": video_model,
                 "generation_plan_id": v2_plan["id"],
                 "idempotency_key": f"v2-through-v1-{run_id}",
             },
@@ -595,7 +621,7 @@ def test_generation_units_postgres_backfill_dual_read_and_submission_gates(tmp_p
             f"/api/projects/{v2_project_id}/shots/generate",
             json={
                 "shot_ids": [v2_storyboard["shots"][0]["id"]],
-                "video_model": "omni_flash-10s",
+                "video_model": video_model,
                 "idempotency_key": f"v2-to-v1-{run_id}",
             },
         )

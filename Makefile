@@ -1,6 +1,6 @@
 PYTHON ?= python3
 
-.PHONY: setup install install-dev install-gpu test test-contracts lint clean preflight demo demo-list hyperframes-doctor hyperframes-warm
+.PHONY: setup install install-dev install-gpu test test-server test-contracts lint clean preflight demo demo-list hyperframes-doctor hyperframes-warm
 
 # ---- One-command setup ----
 
@@ -44,6 +44,9 @@ install-gpu:
 
 test:
 	$(PYTHON) -m pytest tests/ -v
+
+test-server:
+	AUTH_HMAC_SECRET=$$($(PYTHON) -c 'import secrets; print(secrets.token_hex(32))') $(PYTHON) -m pytest server/tests/ -q
 
 test-contracts:
 	$(PYTHON) -m pytest tests/contracts/ -v

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -23,7 +24,7 @@ from server.app.generation_units.service import execution_key
 from server.app.provider.newapi import UsageReceipt, VideoTaskStatus
 from server.app.tasks.models import TaskDependency, TaskItem
 from server.tests.test_api import _wait_project_task
-from server.tests.test_generation_units import _project, _v2_app
+from server.tests.test_generation_units import _fake_native_video_provider, _project, _v2_app
 
 
 def test_prompt_contract_preserves_every_ordered_beat_and_shared_lock():
@@ -113,7 +114,7 @@ def _six_mergeable_shots(app, project_id: str, storyboard: dict) -> dict:
         shot["beat_id"] = f"beat-{index}"
         shot["beat"] = f"Beat {index}"
         shot["prompt"] = f"Frozen prompt segment {index}."
-        shot["scene_id"] = "shared-scene"
+        shot["scene_id"] = "other" if index in {3, 4} else "shared-scene"
         shot["location"] = "shared location"
         shot["recommended_duration_seconds"] = 5
         shot["duration_range_seconds"] = [4, 6]
@@ -154,7 +155,7 @@ def _fake_tail_extractor(**kwargs) -> TailFrameExtraction:
         shot_id=shot_id,
         video_version=revision,
         video_sha256=digest,
-        sample_time_seconds=9.9,
+        sample_time_seconds=float(kwargs.get("out_point_seconds") or 10.0) - 0.1,
         duration_seconds=10.0,
         fps=30.0,
         width=720,
@@ -234,6 +235,7 @@ def test_six_shots_execute_as_three_units_with_one_job_request_and_asset_each(
         "server.app.generation_units.publication.extract_tail_frame",
         _fake_tail_extractor,
     )
+    _fake_native_video_provider(monkeypatch)
     app = _v2_app(tmp_path)
     app.state.task_worker.max_concurrency = 1
     app.state.task_worker.retry_base_seconds = 0.01
@@ -258,6 +260,27 @@ def test_six_shots_execute_as_three_units_with_one_job_request_and_asset_each(
         ]
         unit_ids = [unit["id"] for unit in plan["generation_units"]]
 
+        endpoint = f"/api/projects/{project_id}/generation-plan/{plan['id']}/requests"
+        previews = client.get(endpoint)
+        assert previews.status_code == 200, previews.text
+        frozen = previews.json()["requests"]
+        assert [row["unit_id"] for row in frozen] == unit_ids
+        assert [row["status"] for row in frozen] == [
+            "ready",
+            "ready",
+            "waiting_dependency",
+        ]
+        assert frozen[2]["images"][0]["role"] == "start_frame"
+        assert "base64" not in previews.text and str(tmp_path) not in previews.text
+        sent = []
+        original = app.state.fake_newapi.execute_quoted
+
+        def capture(kind, token_alias, request, quote_id):
+            if kind == "video":
+                sent.append(json.loads(request.content))
+            return original(kind, token_alias, request, quote_id)
+
+        app.state.fake_newapi.execute_quoted = capture
         submitted = client.post(
             f"/api/projects/{project_id}/generation-units/generate",
             json={
@@ -288,6 +311,11 @@ def test_six_shots_execute_as_three_units_with_one_job_request_and_asset_each(
             ) from exc
 
         assert len(completed["items"]) == 3
+        for row, body in zip(frozen, sent, strict=True):
+            assert all(
+                row[key] == body[key] for key in ("model", "size", "seconds", "prompt")
+            )
+            assert len(row["images"]) == len(body.get("images", []))
         assert len(
             [call for call in app.state.fake_newapi.execute_calls if call[0] == "video"]
         ) == 3
@@ -330,16 +358,15 @@ def test_six_shots_execute_as_three_units_with_one_job_request_and_asset_each(
             (dependency.depends_on_item_id, dependency.task_item_id)
             for dependency in dependencies
         } == {
-            (item_by_unit[unit_ids[index - 1]].id, item_by_unit[unit_ids[index]].id)
-            for index in range(1, len(unit_ids))
+            (item_by_unit[unit_ids[0]].id, item_by_unit[unit_ids[2]].id)
         }
-        assert item_by_unit[unit_ids[0]].input_snapshot["dependency"] is None
-        for index in range(1, len(unit_ids)):
-            assert item_by_unit[unit_ids[index]].input_snapshot["dependency"] == {
-                "previous_generation_unit_id": unit_ids[index - 1],
-                "previous_generation_unit_revision": 1,
-                "inherit_previous_tail": False,
-            }
+        for unit_id in unit_ids[:2]:
+            assert item_by_unit[unit_id].input_snapshot["dependency"] is None
+        assert item_by_unit[unit_ids[2]].input_snapshot["dependency"] == {
+            "previous_generation_unit_id": unit_ids[0],
+            "previous_generation_unit_revision": 1,
+            "inherit_previous_tail": True,
+        }
         jobs = {
             job.id: job
             for job in app.state.test_db.scalars(
@@ -439,6 +466,7 @@ def test_failed_replacement_keeps_old_active_and_retry_reuses_billed_job(
         "server.app.main._generation_unit_task_request",
         one_attempt_request,
     )
+    _fake_native_video_provider(monkeypatch)
     app = _v2_app(tmp_path)
     app.state.task_worker.max_concurrency = 1
     app.state.task_worker.retry_base_seconds = 0.01
@@ -606,6 +634,13 @@ def test_failed_replacement_keeps_old_active_and_retry_reuses_billed_job(
         assert old is not None and old.active is False and old.output_path == old_path
         assert current is not None and current.active and current.status == "complete"
         assert current.billing_job_id == billed_job_id
+        from server.app.generation_units.publication import publish_generation_unit_video_result
+
+        assert publish_generation_unit_video_result(
+            app.state.test_db, old.billing_job_id, app.state.store
+        )
+        app.state.test_db.expire_all()
+        assert not old.active and current.active
         assert completed["items"][0]["billing_job_id"] == billed_job_id
         assert len(
             [call for call in app.state.fake_newapi.execute_calls if call[0] == "video"]
@@ -627,6 +662,7 @@ def test_refunded_generation_unit_retry_starts_a_fresh_provider_execution(
         "server.app.generation_units.publication.extract_tail_frame",
         _fake_tail_extractor,
     )
+    _fake_native_video_provider(monkeypatch)
     app = _v2_app(tmp_path)
     app.state.task_worker.max_concurrency = 1
     app.state.task_worker.retry_base_seconds = 0.01
@@ -770,3 +806,140 @@ def test_refunded_generation_unit_retry_starts_a_fresh_provider_execution(
         ] == old_job_id
         new_job = app.state.test_db.get(GenerationJob, current_item.billing_job_id)
         assert new_job is not None and new_job.status == "billed"
+
+
+def test_reference_only_channel_blocks_inherited_frame_before_charge(
+    tmp_path, monkeypatch
+):
+    from server.app.auth.dependencies import CurrentUser, require_user
+
+    monkeypatch.setattr(
+        "server.app.openmontage_runner._newapi_provider_contracts",
+        lambda model: [{"supports": {"reference_to_video": True}}],
+    )
+    app = _v2_app(tmp_path)
+    with TestClient(app) as client:
+        project_id, storyboard = _project(app, client, mergeable=True)
+        storyboard = _six_mergeable_shots(app, project_id, storyboard)
+        prefix = f"/api/projects/{project_id}"
+        plan = client.post(
+            f"{prefix}/generation-plan/preview",
+            json={
+                "video_model": "omni_flash-10s",
+                "operation": "text_to_video",
+                "shot_ids": [shot["id"] for shot in storyboard["shots"]],
+            },
+        ).json()
+        endpoint = f"{prefix}/generation-plan/{plan['id']}/requests"
+        requests = client.get(endpoint).json()["requests"]
+        assert requests[-1]["error"] == "video_frame_contract_unsupported"
+        denied = client.post(
+            f"{prefix}/generation-units/generate",
+            json={
+                "generation_plan_id": plan["id"],
+                "generation_unit_ids": [
+                    unit["id"] for unit in plan["generation_units"]
+                ],
+                "idempotency_key": "cannot-downgrade",
+            },
+        )
+        assert denied.status_code == 409
+        assert not [c for c in app.state.fake_newapi.execute_calls if c[0] == "video"]
+        app.dependency_overrides[require_user] = lambda: CurrentUser(
+            id="f" * 32,
+            email="other@example.org",
+            role="user",
+        )
+        assert client.get(endpoint).status_code == 404
+
+
+def test_verified_frame_and_prop_references_have_explicit_order_and_missing_guard(
+    tmp_path,
+):
+    from server.app.openmontage_runner import preview_generation_unit_request
+
+    path = tmp_path / "prop.png"
+    Image.new("RGB", (8, 8), (210, 35, 10)).save(path)
+    arguments = dict(
+        project_dir=tmp_path,
+        generation_unit={
+            "id": "C",
+            "revision": 1,
+            "model_id": "fake-verified",
+            "operation": "image_to_video",
+            "requested_duration_seconds": 10,
+            "predecessor_unit_id": "B",
+            "profile": {
+                "verification_status": "verified",
+                "supports_start_frame": True,
+                "max_reference_images": 2,
+            },
+        },
+        source_shots=[{"id": "s1", "asset_ids": ["box"]}],
+        compiled_prompt="保留图2的铁盒外观。",
+        series_bible={
+            "assets": [
+                {
+                    "id": "box",
+                    "kind": "prop",
+                    "required": True,
+                    "label": "铁盒",
+                    "reference_images": [path.name],
+                },
+            ]
+        },
+        project_aspect_ratio="16:9",
+    )
+    preview = preview_generation_unit_request(**arguments)
+    assert preview["status"] == "waiting_dependency"
+    assert [image["role"] for image in preview["images"]] == ["start_frame", "prop"]
+    assert preview["images"][1]["asset_id"] == "box"
+    assert (
+        preview["images"][1]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    assert preview["prompt"].count(arguments["compiled_prompt"]) == 1
+    assert preview["size"] == "1280x720"
+    arguments["compiled_prompt"] = "保留图3的铁盒外观。"
+    assert (
+        preview_generation_unit_request(**arguments)["error"]
+        == "reference_image_index_invalid"
+    )
+    arguments["compiled_prompt"] = "保留铁盒外观。"
+    path.unlink()
+    assert (
+        preview_generation_unit_request(**arguments)["error"]
+        == "reference_image_missing"
+    )
+
+
+def test_predecessor_slot_with_an_explicit_end_frame_is_not_last_frame_only(tmp_path):
+    from server.app.openmontage_runner import preview_generation_unit_request
+
+    path = tmp_path / "end.png"
+    Image.new("RGB", (8, 8), (160, 125, 45)).save(path)
+    summary = preview_generation_unit_request(
+        project_dir=tmp_path,
+        generation_unit={
+            "id": "C",
+            "revision": 1,
+            "model_id": "fake-verified",
+            "operation": "first_last_frame_to_video",
+            "requested_duration_seconds": 10,
+            "predecessor_unit_id": "B",
+            "profile": {
+                "verification_status": "verified",
+                "supports_start_frame": True,
+                "supports_end_frame": True,
+                "max_reference_images": 2,
+            },
+        },
+        source_shots=[{"id": "s1", "continuity": {"last_frame_asset_id": "end"}}],
+        compiled_prompt="Continue the movement.",
+        series_bible={"assets": [{"id": "end", "reference_images": [path.name]}]},
+        project_aspect_ratio="16:9",
+    )
+    assert summary["status"] == "waiting_dependency"
+    assert [image["role"] for image in summary["images"]] == [
+        "start_frame",
+        "end_frame",
+    ]

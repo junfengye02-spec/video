@@ -1474,6 +1474,7 @@ def test_video_billing_job_binding_validates_identity_and_route(task_store):
             service = TaskService(db)
             claim = service.claim_next(
                 worker_id=f"invalid-worker-{index}",
+                video_concurrency=len(invalid_jobs),
                 supported_task_types={"shot_video.generate"},
                 lease_seconds=30,
             )
@@ -1698,3 +1699,325 @@ def test_task_api_202_queries_retry_ownership_and_sse_contract(task_store, tmp_p
         assert (
             client.get(f"/api/projects/{PROJECT_ID}/tasks/{task_id}").status_code == 404
         )
+
+
+def test_video_dispatch_30_episodes_shared_slots_and_failure_isolation(task_store):
+    kind = "generation_unit_video.generate"
+    episodes = []
+    for episode in range(30):
+        request = _request(
+            key=f"episode-{episode}",
+            task_type=kind,
+            items=[
+                {
+                    "idempotency_key": str(index),
+                    "input": {"episode": episode, "index": index},
+                    "depends_on": [str(index - 2)] if index >= 2 else [],
+                    "settlement_key": f"{episode * 10 + index:032x}",
+                }
+                for index in range(10)
+            ],
+        )
+        batch, _ = _submit(task_store, request)
+        assert _submit(task_store, request) == (batch, True)
+        episodes.append(batch)
+
+    def claim(worker):
+        with task_store() as db:
+            return TaskService(db).claim_next(
+                worker_id=worker,
+                supported_task_types={kind},
+                lease_seconds=60,
+                video_concurrency=3,
+            )
+
+    running = [claim(f"worker-{number}") for number in range(3)]
+    assert len({item.batch_id for item in running}) == 3
+    assert claim("overflow") is None
+    with task_store() as db:
+        waiting = db.get(TaskItem, running[0].item_id)
+        waiting.status = "waiting_provider"
+        db.commit()
+        assert claim("restart") is None
+        waiting.status = "running"
+        db.commit()
+
+    completed = set()
+    charged = set()
+    while running:
+        item = running.pop(0)
+        episode = item.input_snapshot["episode"]
+        index = item.input_snapshot["index"]
+        assert item.batch_id == episodes[episode]
+        assert index < 2 or (episode, index - 2) in completed
+        assert item.settlement_key not in charged
+        charged.add(item.settlement_key)
+        with task_store() as db:
+            service = TaskService(db)
+            if (episode, index) == (0, 0):
+                assert service.fail_claim(
+                    item.item_id,
+                    item.claimed_by,
+                    item.attempt_count,
+                    error_code="invalid",
+                    error_message="invalid",
+                    retryable=False,
+                    retry_delay_seconds=0,
+                )
+            else:
+                assert service.complete_claim(
+                    item.item_id, item.claimed_by, item.attempt_count, {}
+                )
+                completed.add((episode, index))
+        replacement = claim(item.claimed_by)
+        if replacement:
+            running.append(replacement)
+    assert len(completed) == 295
+    assert len(charged) == 296
+    assert [item.status for item in _items(task_store, episodes[0])] == [
+        "failed",
+        "complete",
+    ] * 5
+
+
+def test_paused_episode_defers_new_dispatch_until_resume(task_store):
+    from server.app.projects.models import EpisodeItem, EpisodeRun
+
+    with task_store() as db:
+        db.add(
+            EpisodeRun(
+                id="a" * 32,
+                owner_user_id=ALICE.id,
+                idempotency_key="paused",
+                fingerprint="f" * 64,
+                options={},
+                status="paused",
+            )
+        )
+        db.flush()
+        db.add(
+            EpisodeItem(
+                project_id=PROJECT_ID,
+                run_id="a" * 32,
+                position=0,
+                title="Episode",
+                script="Script",
+                stage="videos",
+            )
+        )
+        db.commit()
+    episode_batch, _ = _submit(
+        task_store,
+        _request(
+            task_type="generation_unit_video.generate",
+            items=[
+                {"idempotency_key": "first"},
+                {"idempotency_key": "second"},
+                {"idempotency_key": "third", "depends_on": ["second"]},
+            ],
+        ),
+    )
+    with task_store() as db:
+        db.get(EpisodeItem, PROJECT_ID).task_id = episode_batch
+        db.commit()
+
+        def claim():
+            return TaskService(db).claim_next(
+                worker_id="worker",
+                supported_task_types={"generation_unit_video.generate"},
+                lease_seconds=15,
+            )
+
+        assert claim() is None
+        db.get(EpisodeRun, "a" * 32).status = "running"
+        db.commit()
+        assert claim().batch_id == episode_batch
+        manual, _ = _submit(
+            task_store,
+            _request(
+                key="manual",
+                task_type="generation_unit_video.generate",
+            ),
+        )
+        db.get(EpisodeRun, "a" * 32).status = "cancelled"
+        assert TaskService(db).cancel_pending_episode_tasks("a" * 32) == 2
+        db.commit()
+        assert [item.status for item in _items(task_store, episode_batch)] == [
+            "running",
+            "cancelled",
+            "cancelled",
+        ]
+        assert claim().batch_id == manual
+
+
+def test_billed_tail_check_releases_provider_slot_before_local_publication(task_store):
+    kind = "generation_unit_video.generate"
+    job_id = "8" * 32
+    _submit(
+        task_store,
+        _request(
+            task_type=kind,
+            items=[
+                {"idempotency_key": "a", "settlement_key": job_id},
+                {"idempotency_key": "b"},
+            ],
+        ),
+    )
+    check = threading.Event()
+    release = threading.Event()
+    started = threading.Event()
+
+    def generate(context):
+        if context.settlement_key == job_id:
+            _add_video_billing_job(task_store, job_id=job_id, shot_id="s1")
+            with task_store() as db:
+                db.get(GenerationJob, job_id).status = "billed"
+                db.commit()
+            check.set()
+            release.wait(5)
+        else:
+            started.set()
+        return {}
+
+    worker = TaskWorker(
+        task_store, EventBus(), max_concurrency=1, poll_interval_seconds=0.02
+    )
+    worker.register(kind, generate)
+    worker.start()
+    try:
+        assert check.wait(3)
+        assert started.wait(2)
+    finally:
+        release.set()
+        worker.stop()
+
+
+def test_video_scoped_limits_include_provider_waits_and_skip_saturated_queues(
+    task_store,
+):
+    from server.app.core.config import VideoConcurrencyLimits
+
+    kind = "generation_unit_video.generate"
+    first, _ = _submit(
+        task_store,
+        _request(
+            key="first",
+            task_type=kind,
+            items=[
+                {"idempotency_key": "a1", "model": "slow"},
+                {"idempotency_key": "a2", "model": "fast"},
+            ],
+        ),
+    )
+    second, _ = _submit(
+        task_store,
+        _request(
+            key="second",
+            task_type=kind,
+            items=[
+                {"idempotency_key": "b1", "model": "slow"},
+                {"idempotency_key": "b2", "model": "fast"},
+            ],
+        ),
+    )
+    with task_store() as db:
+
+        def claim(**limits):
+            return TaskService(db).claim_next(
+                worker_id="worker",
+                supported_task_types={kind},
+                lease_seconds=30,
+                video_limits=VideoConcurrencyLimits(**limits),
+            )
+
+        active = claim()
+        assert active.batch_id == first and active.model == "slow"
+        db.get(TaskItem, active.item_id).status = "waiting_provider"
+        db.commit()
+        assert not claim(provider=1)
+        assert not claim(user=1)
+        next_item = claim(models={"slow": 1}, batch=1)
+        assert next_item.model == "fast" and next_item.batch_id == second
+        assert not claim(batch=1)
+        assert not claim(models={"*": 1})
+        assert claim(models={"slow": 1, "fast": 2}).model == "fast"
+
+
+def test_runtime_gets_limits_from_settings_override_and_environment(
+    tmp_path, monkeypatch
+):
+    from server.app.core.config import AppSettings, get_settings
+    from server.tests.test_generation_units import _v2_app
+
+    monkeypatch.setenv("TASK_MAX_CONCURRENCY", "6")
+    monkeypatch.setenv(
+        "VIDEO_CONCURRENCY_LIMITS_JSON", '{"provider":5,"user":2,"models":{"slow":1}}'
+    )
+    settings = AppSettings(auth_hmac_secret="x" * 32, _env_file=None)
+    app = _v2_app(tmp_path)
+    app.dependency_overrides[get_settings] = lambda: settings
+    with TestClient(app):
+        assert app.state.task_worker.max_concurrency == 6
+        assert app.state.task_worker.video_limits.models == {"slow": 1}
+        assert app.state.task_worker.video_limits.provider == 5
+        assert app.state.task_worker.video_limits.user == 2
+    monkeypatch.setenv("VIDEO_CONCURRENCY_LIMITS_JSON", '{"user":0}')
+    with pytest.raises(ValueError):
+        AppSettings(auth_hmac_secret="x" * 32, _env_file=None)
+
+
+@pytest.mark.parametrize(
+    ("billing_status", "expected"),
+    [
+        ("submitted_ambiguous", "waiting_provider"),
+        ("result_pending", "waiting_provider"),
+        ("payment_required_quote", "awaiting_payment"),
+    ],
+)
+def test_lease_recovery_reuses_unbound_settlement_without_resubmission(
+    task_store,
+    billing_status,
+    expected,
+):
+    key = "6" * 32
+    kind = "generation_unit_video.generate"
+    batch, _ = _submit(
+        task_store,
+        _request(
+            task_type=kind,
+            items=[
+                {
+                    "idempotency_key": "unit",
+                    "settlement_key": key,
+                    "target_entity_type": "generation_unit",
+                    "target_entity_id": "unit-1",
+                    "target_entity_version": 1,
+                    "model": "video-model",
+                }
+            ],
+        ),
+    )
+    with task_store() as db:
+        assert TaskService(db).claim_next(
+            worker_id="crashed",
+            supported_task_types={kind},
+            lease_seconds=0,
+        )
+    _add_video_billing_job(
+        task_store, job_id=key, shot_id="unused", operation="generation_unit:unit-1:v1"
+    )
+    with task_store() as db:
+        db.get(GenerationJob, key).status = billing_status
+        db.commit()
+        assert (
+            TaskService(db).claim_next(
+                worker_id="restarted",
+                supported_task_types={kind},
+                lease_seconds=60,
+            )
+            is None
+        )
+    (item,) = _items(task_store, batch)
+    assert item.status == expected
+    assert item.billing_job_id == item.settlement_key == key
+    assert item.attempt_count == 1

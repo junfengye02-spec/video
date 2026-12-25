@@ -5,6 +5,7 @@ import json
 import math
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from itertools import pairwise
 from typing import Any, Literal
 
 from server.app.video_generation_adaptation import (
@@ -14,23 +15,28 @@ from server.app.video_generation_adaptation import (
     validate_adaptation_result,
 )
 from server.app.video_model_profiles import (
-    GenerationSegment,
     GenerationPlan,
     GenerationPlanIssue,
+    GenerationSegment,
     GenerationUnit,
     VideoModelProfile,
     VideoOperation,
+    maximum_duration_seconds,
     operation_for_shot,
+    request_duration_seconds,
     video_model_profile,
 )
-
 
 ConfirmedStrategy = Literal["accept_model_duration", "accept_longer_duration"]
 ProfileResolver = Callable[[str, VideoOperation, str], VideoModelProfile]
 _PROTECTED_STATUSES = {"queued", "running", "waiting_provider", "complete"}
 _BLOCKING_ISSUES = {
     "beat_cannot_split",
+    "invalid_predecessor",
+    "strict_duration_conflict",
+    "operation_unverified",
     "generation_partition_impossible",
+    "generation_boundary_conflict",
     "video_generation_adaptation_required",
     "video_model_contract_unknown",
 }
@@ -49,6 +55,8 @@ def build_generation_plan(
     profile_resolver: ProfileResolver | None = None,
     protected_units: Sequence[GenerationUnit | Mapping[str, Any]] = (),
     requested_regeneration_unit_ids: Sequence[str] = (),
+    force_cut_after: Sequence[str] = (),
+    force_merge_after: Sequence[str] = (),
     confirmed_strategy: ConfirmedStrategy | None = None,
     confirmed_beats: Sequence[Mapping[str, Any]] | None = None,
     series_bible: Mapping[str, Any] | None = None,
@@ -58,6 +66,8 @@ def build_generation_plan(
     shots = _select_shots(ordered, shot_ids)
     requested_ids = [str(shot["id"]) for shot in shots]
     target = _positive_number(target_duration_seconds)
+    policy = storyboard.get("duration_policy")
+    director = policy in {"strict", "target", "director"}
     storyboard_revision = _storyboard_revision(storyboard)
     requested_regeneration_ids = sorted(
         {str(unit_id) for unit_id in requested_regeneration_unit_ids}
@@ -93,20 +103,72 @@ def build_generation_plan(
         shot for shot in shots if str(shot["id"]) not in fully_protected_shot_ids
     ]
     pending_ids = [str(shot["id"]) for shot in pending]
+    original_positions = {str(shot["id"]): i for i, shot in enumerate(ordered)}
+    cuts, merges = set(force_cut_after), set(force_merge_after)
+    if cuts or merges:
+        if len(cuts) != len(force_cut_after) or len(merges) != len(force_merge_after):
+            raise ValueError("手动分界不能重复指定同一镜头。")
+        boundary_issues = _validate_manual_boundaries(
+            shots,
+            original_positions,
+            set(protected_segments_by_shot),
+            cuts,
+            merges,
+        )
+        issues.extend(boundary_issues)
+        if boundary_issues:
+            # A blocked preview must not spend money on long-shot adaptation.
+            adaptation_planner = None
+    active_merges = merges if not issues else set()
 
-    protected_native_duration = sum(
-        unit.requested_duration_seconds or 0 for unit in protected
+    protected_timeline_duration = sum(
+        unit.timeline_duration_seconds or unit.requested_duration_seconds or 0
+        for unit in protected
     )
     pending_target = (
-        max(target - protected_native_duration, 0) if target is not None else None
+        max(target - protected_timeline_duration, 0) if target is not None else None
     )
+    if director and pending_target is not None:
+        # Partially retained long shots are expanded as whole shots before we
+        # remove their frozen segments. Restore those segments' original share
+        # only for this step, so timing and adaptation IDs remain reproducible.
+        retained_content = sum(
+            segment.recommended_content_duration_seconds or 0
+            for unit in protected
+            for segment in unit.prompt_segments
+            if segment.source_shot_id not in fully_protected_shot_ids
+        )
+        pending = _adjust_to_target(pending, pending_target + retained_content)
     pending_recommendation = sum(_recommended_duration(shot) or 0 for shot in pending)
     planned: list[GenerationUnit] = []
     planned_segments: list[GenerationSegment] = []
     next_sequence = 1
-    for run in _pending_runs(pending, positions):
+    relay_starts = set()
+    seen_scenes = set()
+    for shot in shots:
+        key = (shot.get("episode_number"), shot.get("scene_id"))
+        if key in seen_scenes or shot.get("predecessor_shot_id"):
+            relay_starts.add(str(shot["id"]))
+        seen_scenes.add(key)
+    runs = _pending_runs(pending, original_positions)
+    # A frozen interval is a hard grouping boundary, not a separate time
+    # budget. Carry one reachable duration across every unlocked interval.
+    boundaries: dict[str, str] = {
+        requested_ids[positions[shot_id] + 1]: "按手动分界在此切分"
+        for shot_id in cuts
+        if not issues
+    }
+    if policy == "strict" and len(runs) > 1:
+        for left, right in pairwise(runs):
+            before, after = left[-1], right[0]
+            reason = "分集边界不能合拍"
+            if before.get("episode_number") == after.get("episode_number"):
+                reason = "保留中间已冻结或未选中的镜头，不能跨段合拍"
+            boundaries[str(after["id"])] = reason
+        runs = [pending]
+    for run in runs:
         run_recommendation = sum(_recommended_duration(shot) or 0 for shot in run)
-        run_target = run_recommendation or None
+        run_target = None
         if pending_target is not None:
             if pending_recommendation > 0:
                 run_target = (
@@ -122,6 +184,11 @@ def build_generation_plan(
             model_profile=model_profile,
             profile_resolver=profile_resolver,
             target_hint=run_target,
+            director=director,
+            relay_starts=relay_starts,
+            boundaries=boundaries,
+            merge_after=active_merges,
+            strict=policy == "strict",
             storyboard_revision=storyboard_revision,
             sequence_start=next_sequence,
             confirmed_beats=confirmed_beats,
@@ -165,10 +232,12 @@ def build_generation_plan(
         [*protected, *planned],
         key=lambda unit: (
             positions[unit.source_shot_ids[0]],
+            unit.prompt_segments[0].segment_index,
             min(segment.sequence for segment in unit.prompt_segments),
             unit.id,
         ),
     )
+    issues.extend(_link_predecessors(units, shots_by_id, director=director))
     generation_segments = sorted(
         [
             *(segment for unit in protected for segment in unit.prompt_segments),
@@ -176,6 +245,7 @@ def build_generation_plan(
         ],
         key=lambda segment: (
             positions[segment.source_shot_id],
+            segment.segment_index,
             segment.sequence,
             segment.id,
         ),
@@ -185,7 +255,9 @@ def build_generation_plan(
         units,
     )
     for unit in planned:
-        issues.extend(_profile_issues(unit))
+        issues.extend(_profile_issues(unit, director=director))
+        if active_merges.intersection(unit.source_shot_ids[:-1]):
+            unit.group_reason = "按手动分界合拍。" + unit.group_reason
 
     durations = [unit.requested_duration_seconds for unit in units]
     complete_duration_plan = bool(durations) and all(
@@ -196,23 +268,63 @@ def build_generation_plan(
         if complete_duration_plan
         else None
     )
+    timeline_total = (
+        round(
+            sum(
+                unit.timeline_duration_seconds or unit.requested_duration_seconds or 0
+                for unit in units
+            ),
+            6,
+        )
+        if complete_duration_plan
+        else None
+    )
     compatible = bool(
         complete_duration_plan
-        and (target is None or math.isclose(native_total or 0, target, abs_tol=0.05))
+        and (
+            target is None
+            or math.isclose(
+                timeline_total or 0,
+                target,
+                abs_tol=1e-6 if policy == "strict" else 0.05,
+            )
+        )
     )
     duration_difference = (
-        round((native_total or 0) - target, 3)
+        round((timeline_total or 0) - target, 3)
         if native_total is not None and target is not None
         else None
     )
     mismatch = bool(target is not None and complete_duration_plan and not compatible)
     if mismatch:
+        detail = ""
+        if policy == "strict":
+            if timeline_total > target:
+                protected_lines = [
+                    str(line["text"])
+                    for shot in pending
+                    for line in shot.get("dialogue") or []
+                    if isinstance(line, Mapping)
+                    and line.get("text")
+                    and _dialogue_end(shot)
+                ]
+                detail = "已保留对白、受保护动作和采用区间的最低时长。"
+                if protected_lines:
+                    detail += "受保护台词含“" + protected_lines[0] + "”。"
+            else:
+                detail = "已达到当前可调范围或模型时长上限，无法继续延长。"
         issues.append(
             GenerationPlanIssue(
-                code="target_duration_incompatible",
+                code="strict_duration_conflict"
+                if policy == "strict"
+                else "target_duration_incompatible",
                 message=(
-                    f"所选分镜按模型原生时长预计生成 {native_total:g} 秒，"
-                    f"与 {target:g} 秒的创意目标不一致。"
+                    (
+                        f"当前镜组预计采用 {timeline_total:g} 秒，"
+                        if director
+                        else f"所选分镜按模型原生时长预计生成 {native_total:g} 秒，"
+                    )
+                    + f"与 {target:g} 秒的创意目标不一致。{detail}"
                 ),
             )
         )
@@ -227,7 +339,11 @@ def build_generation_plan(
     # creative target.  There is no provider call left to confirm in that
     # case, so a duration mismatch must not block reuse of the existing media.
     requires_confirmation = bool(
-        mismatch and not accepted_mismatch and has_pending_generation
+        mismatch
+        and policy != "strict"
+        and not ((cuts or merges) and has_blocker)
+        and not accepted_mismatch
+        and has_pending_generation
     )
     can_generate = bool(
         not has_blocker
@@ -250,6 +366,9 @@ def build_generation_plan(
         requested_regeneration_ids=requested_regeneration_ids,
         confirmed_strategy=confirmed_strategy,
     )
+    if cuts or merges:
+        canonical["force_cut_after"] = sorted(cuts)
+        canonical["force_merge_after"] = sorted(merges)
     plan_id = _hash(canonical)
     covered_shot_ids = [
         shot_id
@@ -270,7 +389,7 @@ def build_generation_plan(
         covered_segment_ids=[segment.id for segment in generation_segments],
         target_duration_seconds=target,
         native_total_duration_seconds=native_total,
-        timeline_total_duration_seconds=native_total,
+        timeline_total_duration_seconds=timeline_total,
         duration_difference_seconds=duration_difference,
         compatible_with_target=compatible,
         requires_confirmation=requires_confirmation,
@@ -286,7 +405,7 @@ def build_generation_plan(
 def _ordered_shots(storyboard: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     raw_shots = storyboard.get("shots", [])
     if not isinstance(raw_shots, list):
-        raise ValueError("storyboard shots must be an array")
+        raise ValueError("storyboard shots must be an array")  # noqa: TRY004 - API maps malformed plans to 422
     ordered = sorted(
         (shot for shot in raw_shots if isinstance(shot, Mapping) and shot.get("id")),
         key=lambda shot: (
@@ -317,6 +436,56 @@ def _select_shots(
     if not selected:
         raise ValueError("generation plan requires at least one shot")
     return selected
+
+
+def _validate_manual_boundaries(
+    shots: Sequence[Mapping[str, Any]],
+    original_positions: Mapping[str, int],
+    protected: set[str],
+    cuts: set[str],
+    merges: set[str],
+) -> list[GenerationPlanIssue]:
+    adjacent = {
+        str(left["id"]): (left, right)
+        for left, right in pairwise(shots)
+        if original_positions[str(right["id"])]
+        == original_positions[str(left["id"])] + 1
+    }
+    if (cuts | merges) - adjacent.keys():
+        raise ValueError("手动分界必须指定选中范围内的镜头，且同时选中紧随其后的镜头。")
+    issues = []
+    for shot_id in sorted(cuts | merges, key=original_positions.__getitem__):
+        left, right = adjacent[shot_id]
+        if shot_id in cuts and shot_id in merges:
+            reason = "不能同时切分和合拍"
+        elif shot_id in protected or str(right["id"]) in protected:
+            reason = "涉及已冻结单元，不能移动分界"
+        elif left.get("locked") or right.get("locked"):
+            reason = "涉及锁定镜头，不能移动分界"
+        elif shot_id in cuts and left.get("can_end_unit") is False:
+            reason = "此处为禁切点，必须保留完整动作或台词"
+        elif shot_id in merges and left.get("episode_number") != right.get(
+            "episode_number"
+        ):
+            reason = "不能跨集合拍"
+        elif shot_id in merges and left.get("scene_id") != right.get("scene_id"):
+            reason = "不能跨场次合拍"
+        elif shot_id in merges and (
+            right.get("predecessor_shot_id")
+            or _continuity_value(right, "first_frame")
+            or _continuity_value(left, "last_frame")
+        ):
+            reason = "相邻镜头有独立的首尾帧或指定前序，不能合拍"
+        else:
+            continue
+        issues.append(
+            GenerationPlanIssue(
+                code="generation_boundary_conflict",
+                shot_id=shot_id,
+                message=f"镜头 {shot_id} 后{reason}。",
+            )
+        )
+    return issues
 
 
 def _validate_profile_override(
@@ -412,6 +581,7 @@ def _normalize_protected_units(
                 ),
                 source_segment_ids=source_segment_ids,
                 prompt_segments=prompt_segments,
+                group_reason=str(raw.get("group_reason") or "保留已冻结的单元范围。"),
                 provider=unit_provider,
                 model_id=unit_model,
                 operation=unit_operation,
@@ -436,6 +606,7 @@ def _normalize_protected_units(
         result,
         key=lambda unit: (
             positions[unit.source_shot_ids[0]],
+            unit.prompt_segments[0].segment_index,
             min(segment.sequence for segment in unit.prompt_segments),
             unit.id,
         ),
@@ -537,9 +708,7 @@ def _replacement_source_keys(raw: Mapping[str, Any]) -> list[tuple[str, ...]]:
             if not isinstance(segment, Mapping):
                 coverage = []
                 break
-            shot_id = str(
-                segment.get("source_shot_id") or segment.get("shot_id") or ""
-            )
+            shot_id = str(segment.get("source_shot_id") or segment.get("shot_id") or "")
             segment_index = _safe_int(segment.get("segment_index"), 0)
             segment_count = _safe_int(segment.get("segment_count"), 0)
             if not shot_id or segment_index <= 0 or segment_count <= 0:
@@ -556,6 +725,54 @@ def _replacement_source_keys(raw: Mapping[str, Any]) -> list[tuple[str, ...]]:
     if shot_ids:
         keys.append(("shots", *shot_ids))
     return keys
+
+
+def _link_predecessors(
+    units: Sequence[GenerationUnit],
+    shots_by_id: Mapping[str, Mapping[str, Any]],
+    *,
+    director: bool,
+) -> list[GenerationPlanIssue]:
+    """Resolve dependencies independently of playback and internal camera cuts."""
+    issues: list[GenerationPlanIssue] = []
+    by_scene: dict[tuple[int | None, str | None], str] = {}
+    by_shot: dict[tuple[int | None, str], str] = {}
+    for index, unit in enumerate(units):
+        shot = shots_by_id[unit.source_shot_ids[0]]
+        episode = shot.get("episode_number")
+        unit.scene_id = _optional_string(shot.get("scene_id"))
+        key = (episode, unit.scene_id)
+        predecessor = by_scene.get(key)
+        explicit = shot.get("predecessor_shot_id")
+        if unit.prompt_segments[0].segment_index == 1:
+            if explicit:
+                predecessor = by_shot.get((episode, str(explicit)))
+                if not predecessor:
+                    issues.append(
+                        GenerationPlanIssue(
+                            code="invalid_predecessor",
+                            shot_id=str(shot["id"]),
+                            message="指定前序缺失、跨集或不在本镜之前。",
+                        )
+                    )
+            elif (
+                not director
+                and index
+                and _continuity_value(shot, "mode") == "carry"
+                and _continuity_value(shot, "inherit_previous_tail")
+                and not predecessor
+            ):
+                previous = units[index - 1]
+                if shots_by_id[previous.shot_ids[0]].get("episode_number") == episode:
+                    predecessor = previous.id
+        unit.predecessor_unit_id = predecessor
+        if predecessor and unit.group_reason and unit.status == "planned":
+            unit.group_reason = "承接前序采用尾帧。" + unit.group_reason
+        by_scene[key] = unit.id
+        for shot_id in unit.source_shot_ids:
+            by_shot[episode, shot_id] = unit.id
+
+    return issues
 
 
 def _pending_runs(
@@ -585,6 +802,11 @@ def _plan_run(
     model_profile: VideoModelProfile | None,
     profile_resolver: ProfileResolver | None,
     target_hint: float | None,
+    director: bool,
+    relay_starts: set[str],
+    boundaries: Mapping[str, str],
+    merge_after: set[str],
+    strict: bool,
     storyboard_revision: str,
     sequence_start: int,
     confirmed_beats: Sequence[Mapping[str, Any]] | None,
@@ -593,17 +815,41 @@ def _plan_run(
     protected_segments_by_shot: Mapping[str, set[str]],
 ) -> tuple[list[GenerationUnit], list[GenerationSegment], list[GenerationPlanIssue]]:
     issues: list[GenerationPlanIssue] = []
-    operations = [_shot_operation(shot, operation) for shot in shots]
-    profiles = [
-        _profile_for_operation(
+
+    def start_operation(shot: Mapping[str, Any]) -> VideoOperation:
+        if not director or operation:
+            return _shot_operation(shot, operation)
+        if model_profile is not None:
+            return model_profile.operation
+        continuity = shot.get("continuity") or {}
+        # A transition within a request does not need its own first-frame input.
+        native = operation_for_shot(
+            {**shot, "continuity": {**continuity, "inherit_previous_tail": False}}
+        )
+        if native == "text_to_video" and str(shot["id"]) in relay_starts:
+            return "image_to_video"
+        return native
+
+    operations = [start_operation(shot) for shot in shots]
+    profiles_by_operation = {
+        op: _profile_for_operation(
             model_profile,
             provider=provider,
             model_id=model_id,
-            operation=shot_operation,
+            operation=op,
             profile_resolver=profile_resolver,
         )
-        for shot_operation in operations
-    ]
+        for op in dict.fromkeys(operations)
+    }
+    profiles = [profiles_by_operation[op] for op in operations]
+    relay_profile = None
+    if director and not operation and not model_profile:
+        relay_profile = profiles_by_operation.get("image_to_video") or _resolve_profile(
+            profile_resolver,
+            model_id=model_id,
+            operation="image_to_video",
+            provider=provider,
+        )
     segments: list[GenerationSegment] = []
     segment_shots: list[Mapping[str, Any]] = []
     segment_operations: list[VideoOperation] = []
@@ -614,6 +860,8 @@ def _plan_run(
             shot,
             all_shots=shots,
             profile=profiles[index],
+            relay_profile=relay_profile,
+            director=director,
             storyboard_revision=storyboard_revision,
             sequence_start=next_sequence,
             confirmed_beats=confirmed_beats,
@@ -623,8 +871,14 @@ def _plan_run(
         issues.extend(segment_issues)
         segments.extend(created)
         segment_shots.extend([shot] * len(created))
-        segment_operations.extend([operations[index]] * len(created))
-        segment_profiles.extend([profiles[index]] * len(created))
+        for segment in created:
+            active = (
+                relay_profile
+                if relay_profile and segment.segment_index > 1
+                else profiles[index]
+            )
+            segment_operations.append(active.operation)
+            segment_profiles.append(active)
         next_sequence += len(created)
     protected_segment_ids = set().union(
         *(protected_segments_by_shot.get(str(shot["id"]), set()) for shot in shots)
@@ -647,32 +901,6 @@ def _plan_run(
         segment_profiles = [segment_profiles[index] for index in keep]
     if not segments:
         return [], [], issues
-    if (
-        segment_profiles
-        and all(profile.duration_mode == "fixed" for profile in segment_profiles)
-        and len({profile.profile_revision for profile in segment_profiles}) == 1
-    ):
-        groups = _fixed_partition(
-            segments,
-            shots=segment_shots,
-            operations=segment_operations,
-            profiles=segment_profiles,
-        )
-    else:
-        groups = _singleton_partition(segments)
-        if not _segment_partition_respects_no_split(segment_shots, segments, groups):
-            groups = None
-    if groups is None:
-        issues.append(
-            GenerationPlanIssue(
-                code="generation_partition_impossible",
-                message=(
-                    "当前模型能力无法在不拆开受保护动作或情绪的前提下覆盖全部分镜。"
-                ),
-            )
-        )
-        groups = _singleton_partition(segments)
-
     desired_by_shot = dict(
         zip(
             (str(shot["id"]) for shot in shots),
@@ -680,21 +908,65 @@ def _plan_run(
             strict=True,
         )
     )
+    # A missing recommendation must not count as a zero-second beat during packing.
+    for index, segment in enumerate(segments):
+        if segment.recommended_content_duration_seconds is None:
+            shot = segment_shots[index]
+            desired = desired_by_shot[segment.source_shot_id]
+            minimum = _duration_minimum(shot)
+            profile = segment_profiles[index]
+            cap = maximum_duration_seconds(profile)
+            if cap:
+                seconds = max(
+                    minimum,
+                    min(
+                        cap,
+                        desired
+                        or minimum
+                        or request_duration_seconds(profile, None)
+                        or cap,
+                    ),
+                )
+                segments[index] = segment.model_copy(
+                    update={"recommended_content_duration_seconds": round(seconds, 6)}
+                )
+    groups, conflict = _partition(
+        segments,
+        shots=segment_shots,
+        operations=segment_operations,
+        profiles=segment_profiles,
+        target=target_hint,
+        director=director,
+        strict=strict,
+        boundaries=boundaries,
+        merge_after=merge_after,
+    )
+    if groups is None:
+        issues.append(
+            GenerationPlanIssue(
+                code="generation_partition_impossible",
+                message=conflict,
+            )
+        )
+        groups = _singleton_partition(segments)
+    elif strict and target_hint:
+        _redistribute_strict(
+            groups, segments, segment_shots, segment_profiles, target_hint
+        )
+
     units: list[GenerationUnit] = []
     for start, end in groups:
         group_segments = list(segments[start:end])
         group_shots = list(segment_shots[start:end])
         group_operation = segment_operations[start]
         profile = segment_profiles[start]
-        recommended = (
-            sum(
-                (desired_by_shot.get(segment.source_shot_id) or 0)
-                / segment.segment_count
-                for segment in group_segments
-            )
-            or None
+        recommended = sum(
+            seg.recommended_content_duration_seconds or 0 for seg in group_segments
         )
-        duration = _duration_for_profile(profile, recommended)
+        duration = request_duration_seconds(profile, recommended)
+        if duration:
+            group_segments = _fit_clip(group_segments, group_shots, duration)
+            segments[start:end] = group_segments
         units.append(
             _new_unit(
                 group_segments,
@@ -706,47 +978,292 @@ def _plan_run(
                 requested_duration_seconds=duration,
             )
         )
+        if director or profile.duration_mode != "fixed":
+            units[-1].timeline_duration_seconds = (
+                round(
+                    sum(
+                        seg.recommended_content_duration_seconds or 0
+                        for seg in group_segments
+                    ),
+                    6,
+                )
+                or None
+            )
+        boundary = "当前连续段结束"
+        if end < len(segments):
+            rejection = _group_rejection(
+                segments,
+                shots=segment_shots,
+                start=start,
+                end=end + 1,
+                operations=segment_operations,
+                profiles=segment_profiles,
+                director=director,
+                boundaries=boundaries,
+                merge_after=merge_after,
+            )
+            next_seconds = segments[end].recommended_content_duration_seconds or 0
+            cap = maximum_duration_seconds(profile)
+            if rejection:
+                boundary = rejection
+            elif _shot_transition(segment_shots[end]) == "continuous":
+                boundary = "下一镜沿用当前构图，在此接力可避免起帧切换机位"
+            elif cap and recommended + next_seconds > cap + 1e-8:
+                boundary = (
+                    f"再并一镜需 {recommended + next_seconds:g} 秒，超过 {cap:g} 秒上限"
+                )
+            else:
+                boundary = "此处分组可为后段保留完整动作，减少整段请求余量"
+        if any(shot.get("can_end_unit") is False for shot in group_shots[:-1]):
+            boundary = "禁切镜头合拍，" + boundary
+        units[-1].group_reason = conflict or _group_reason(units[-1], boundary)
     return units, segments, issues
 
 
-def _fixed_partition(
+def _group_reason(unit: GenerationUnit, boundary: str) -> str:
+    profile = unit.profile
+    duration = unit.requested_duration_seconds
+    if duration is None:
+        return "当前模式尚未配置合法请求时长。"
+    if profile.duration_mode == "fixed":
+        mode = "固定档"
+    elif profile.duration_mode == "supported_values":
+        mode = "离散档"
+    elif profile.step_duration_seconds:
+        mode = f"按 {profile.step_duration_seconds:g} 秒步长"
+    else:
+        mode = "按内容时长"
+    adopted = unit.timeline_duration_seconds or duration
+    padding = duration - adopted
+    timing = f"{mode}请求 {duration:g} 秒"
+    if padding > 1e-6:
+        timing += f"，计划采用 {adopted:g} 秒，尾部 {padding:g} 秒可裁"
+    return f"{boundary}。{timing}。"
+
+
+def _partition(
     segments: Sequence[GenerationSegment],
     *,
     shots: Sequence[Mapping[str, Any]],
     operations: Sequence[VideoOperation],
     profiles: Sequence[VideoModelProfile],
-) -> tuple[tuple[int, int], ...] | None:
-    candidates: dict[int, tuple[tuple[int, int], ...]] = {0: ()}
+    target: float | None,
+    director: bool,
+    strict: bool,
+    boundaries: Mapping[str, str],
+    merge_after: set[str],
+) -> tuple[tuple[tuple[int, int], ...] | None, str]:
+    # Compare complete prefixes. Keep call-count alternatives for legacy fixed
+    # targets, which include all padding in their requested runtime.
     count = len(segments)
+    legacy_fixed = not director and all(p.duration_mode == "fixed" for p in profiles)
+    desired = [seg.recommended_content_duration_seconds or 0 for seg in segments]
+    floors = [
+        min(seconds, _duration_minimum(shot) or seconds)
+        if (target or not legacy_fixed) and segment.segment_count == 1
+        else seconds
+        for shot, segment, seconds in zip(shots, segments, desired, strict=True)
+    ]
+    fixed = profiles[0].fixed_duration_seconds
+    budget = math.ceil(target / fixed) if target and fixed else 0
+
+    def score(n: int, state: tuple[float, float, int, tuple[int, ...]]) -> tuple:
+        compression, seconds, cuts, endpoints = state
+        if legacy_fixed:
+            return max(0, n - budget), compression, n, cuts, endpoints
+        # A permitted small adjustment can avoid rounding two calls up.
+        return round(seconds + compression, 6), n, cuts, compression, endpoints
+
+    # All partitions of a prefix have the same sum of lower bounds. Group
+    # caps can change its upper bound. Preserve different reachable lengths
+    # until the target is met, then retain only the best equivalent prefix.
+    ceiling = _natural_ceilings(segments, shots)
+    goal = target if strict and target else 0.0
+    states: list[dict[tuple[int, float], tuple[float, float, int, tuple[int, ...]]]] = [
+        {} for _ in range(count + 1)
+    ]
+    states[0][0, 0.0] = (0.0, 0.0, 0, ())
+    conflict = "当前模式无法覆盖完整镜组。"
     for start in range(count):
-        previous = candidates.get(start)
-        if previous is None:
+        if not states[start]:
             continue
+        if goal:
+            # For equal call counts a cheaper prefix that can accommodate at
+            # least as much content dominates a more constrained alternative.
+            best_scores: dict[int, tuple] = {}
+            for key in sorted(states[start], reverse=True):
+                calls, _ = key
+                value = score(calls, states[start][key])
+                if calls in best_scores and best_scores[calls] <= value:
+                    del states[start][key]
+                else:
+                    best_scores[calls] = value
+        profile = profiles[start]
+        cap = maximum_duration_seconds(profile)
         for end in range(start + 1, count + 1):
-            if not _group_allowed(
+            minimum = sum(floors[start:end])
+            rejection = _group_rejection(
                 segments,
                 shots=shots,
                 start=start,
                 end=end,
                 operations=operations,
                 profiles=profiles,
+                director=director,
+                boundaries=boundaries,
+                merge_after=merge_after,
+            )
+            if cap and minimum > cap + 1e-8:
+                rejection = f"至少需要 {minimum:g} 秒，超过当前模式 {cap:g} 秒上限"
+            if rejection:
+                ids = "、".join(seg.source_shot_id for seg in segments[start:end])
+                locked = (
+                    "禁切镜组"
+                    if any(
+                        shot.get("can_end_unit") is False
+                        for shot in shots[start : end - 1]
+                    )
+                    else "镜组"
+                )
+                if any(
+                    seg.source_shot_id in merge_after
+                    for seg in segments[start : end - 1]
+                ):
+                    locked = "手动镜组"
+                conflict = f"{locked} {ids} 无法合拍，{rejection}。"
+                break
+            if (
+                end < count
+                and segments[end - 1].source_shot_id in merge_after
+                and segments[end].source_shot_id != segments[end - 1].source_shot_id
             ):
                 continue
             if end < count and not _segment_boundary_allows_split(
-                shots[end - 1],
-                shots[end],
-                segments[end - 1],
-                segments[end],
+                shots[end - 1], shots[end], segments[end - 1], segments[end]
             ):
                 continue
-            candidate = (*previous, (start, end))
-            current = candidates.get(end)
-            if current is None or _partition_rank(candidate) < _partition_rank(current):
-                candidates[end] = candidate
-    return candidates.get(count)
+            need = sum(desired[start:end])
+            upper = min(sum(ceiling[start:end]), cap or math.inf)
+            request = request_duration_seconds(profile, need) or need
+            compression = max(0, need - request)
+            cut = int(
+                end < count
+                and shots[end].get("scene_id") == shots[end - 1].get("scene_id")
+                and _shot_transition(shots[end]) != "continuous"
+            )
+            for (calls, available), (cost, seconds, cuts, endpoints) in states[
+                start
+            ].items():
+                candidate = (
+                    round(cost + compression, 6),
+                    round(seconds + request, 6),
+                    cuts + cut,
+                    (*endpoints, -end),
+                )
+                key = calls + 1, min(goal, round(available + upper, 6))
+                old = states[end].get(key)
+                if old is None or score(calls + 1, candidate) < score(calls + 1, old):
+                    states[end][key] = candidate
+    if not states[count]:
+        return None, conflict
+    best = min(
+        states[count],
+        key=lambda key: (goal - key[1], score(key[0], states[count][key])),
+    )
+    ends = [-offset for offset in states[count][best][-1]]
+    return tuple(zip([0, *ends[:-1]], ends, strict=True)), ""
 
 
-def _group_allowed(
+def _natural_ceilings(
+    segments: Sequence[GenerationSegment], shots: Sequence[Mapping[str, Any]]
+) -> list[float]:
+    ceilings = []
+    for segment, shot in zip(segments, shots, strict=True):
+        seconds = segment.recommended_content_duration_seconds or 0
+        if segment.segment_count == 1:
+            seconds = max(seconds, _duration_maximum(shot) or 0)
+        ceilings.append(seconds)
+    return ceilings
+
+
+def _redistribute_strict(
+    groups: Sequence[tuple[int, int]],
+    segments: list[GenerationSegment],
+    shots: Sequence[Mapping[str, Any]],
+    profiles: Sequence[VideoModelProfile],
+    target: float,
+) -> None:
+    """Move time lost to a binding call cap only into natural slack elsewhere."""
+    ceiling = _natural_ceilings(segments, shots)
+    capacity = []
+    for start, end in groups:
+        cap = maximum_duration_seconds(profiles[start]) or math.inf
+        segments[start:end] = _fit_clip(segments[start:end], shots[start:end], cap)
+        used = sum(
+            seg.recommended_content_duration_seconds or 0 for seg in segments[start:end]
+        )
+        capacity.append(max(0, min(cap, sum(ceiling[start:end])) - used))
+    remaining = round(
+        target - sum(seg.recommended_content_duration_seconds or 0 for seg in segments),
+        6,
+    )
+    if remaining <= 0:
+        return
+    for (start, end), room in zip(groups, capacity, strict=True):
+        allocation = min(remaining, room)
+        for i in range(start, end):
+            seconds = segments[i].recommended_content_duration_seconds or 0
+            change = min(allocation, ceiling[i] - seconds)
+            if change > 0:
+                segments[i] = segments[i].model_copy(
+                    update={
+                        "recommended_content_duration_seconds": round(
+                            seconds + change, 6
+                        )
+                    }
+                )
+                remaining -= change
+                allocation -= change
+
+
+def _fit_clip(
+    segments: list[GenerationSegment],
+    shots: Sequence[Mapping[str, Any]],
+    seconds: float,
+) -> list[GenerationSegment]:
+    durations = [
+        segment.recommended_content_duration_seconds or 0 for segment in segments
+    ]
+    over = sum(durations) - seconds
+    if over <= 1e-8:
+        return segments
+    slack = [
+        max(0.0, duration - (_duration_minimum(shot) or duration))
+        for shot, duration in zip(shots, durations, strict=True)
+    ]
+    total = sum(slack)
+    if not total:
+        return segments
+    result = []
+    fraction = min(1.0, over / total)
+    available = previous = 0.0
+    for segment, duration, room in zip(segments, durations, slack, strict=True):
+        available += room
+        change = round(available * fraction, 6)
+        result.append(
+            segment.model_copy(
+                update={
+                    "recommended_content_duration_seconds": round(
+                        duration - change + previous, 6
+                    )
+                }
+            )
+        )
+        previous = change
+    return result
+
+
+def _group_rejection(
     segments: Sequence[GenerationSegment],
     *,
     shots: Sequence[Mapping[str, Any]],
@@ -754,49 +1271,63 @@ def _group_allowed(
     end: int,
     operations: Sequence[VideoOperation],
     profiles: Sequence[VideoModelProfile],
-) -> bool:
+    director: bool,
+    boundaries: Mapping[str, str],
+    merge_after: set[str],
+) -> str | None:
+    for segment in segments[start + 1 : end]:
+        if segment.source_shot_id in boundaries:
+            return boundaries[segment.source_shot_id]
     profile = profiles[start]
-    if any(operations[index] != operations[start] for index in range(start, end)):
-        return False
-    if any(profiles[index] != profile for index in range(start, end)):
-        return False
+    if not director and any(
+        operations[index] != operations[start] for index in range(start, end)
+    ):
+        return "相邻镜头的输入模式不同"
+    if director and any(
+        _continuity_value(shot, "first_frame") or _continuity_value(shot, "last_frame")
+        for shot in shots[start + 1 : end]
+    ):
+        return "下一镜指定了独立帧"
+    if profile.max_reference_images is not None:
+        refs = {ref for shot in shots[start:end] for ref in shot.get("asset_ids") or []}
+        if len(refs) > profile.max_reference_images:
+            return f"需要 {len(refs)} 张引用图，当前模式上限为 {profile.max_reference_images} 张"
     if end - start > 1:
+        enforce_limits = (
+            director
+            or profile.verification_status
+            or profile.contract_source == "verified_override"
+            or any(
+                seg.source_shot_id in merge_after for seg in segments[start : end - 1]
+            )
+        )
+        if enforce_limits and (
+            not profile.supports_multi_shot_prompt
+            or end - start > profile.max_narrative_beats_per_unit
+        ):
+            return f"当前模式最多合拍 {profile.max_narrative_beats_per_unit if profile.supports_multi_shot_prompt else 1} 镜"
         for index in range(start, end - 1):
             if (
                 segments[index].segment_count > 1
                 or segments[index + 1].segment_count > 1
             ):
-                return False
-            if shots[index].get("can_merge_with_next") is not True:
-                return False
-    fixed = profile.fixed_duration_seconds
-    if fixed is None:
-        return False
-    recommended_content = sum(
-        segment.recommended_content_duration_seconds or 0
-        for segment in segments[start:end]
-    )
-    return recommended_content <= fixed + 0.05
+                return "长动作已拆分，逐段接力"
+            if shots[index].get("scene_id") != shots[index + 1].get(
+                "scene_id"
+            ) or shots[index + 1].get("predecessor_shot_id"):
+                return "下一镜切换场次或另有指定前序"
+            if (
+                shots[index].get("can_merge_with_next") is not True
+                and segments[index].source_shot_id not in merge_after
+            ):
+                return "导演已指定在此分组"
+    return None
 
 
 def _singleton_partition(
     shots: Sequence[Mapping[str, Any]],
 ) -> tuple[tuple[int, int], ...]:
     return tuple((index, index + 1) for index in range(len(shots)))
-
-
-def _segment_partition_respects_no_split(
-    shots: Sequence[Mapping[str, Any]],
-    segments: Sequence[GenerationSegment],
-    groups: Sequence[tuple[int, int]],
-) -> bool:
-    return all(
-        end == len(segments)
-        or _segment_boundary_allows_split(
-            shots[end - 1], shots[end], segments[end - 1], segments[end]
-        )
-        for _, end in groups
-    )
 
 
 def _segment_boundary_allows_split(
@@ -810,15 +1341,8 @@ def _segment_boundary_allows_split(
     # beat into the same provider request.  The latter is especially important
     # for models that only support one beat per call.
     if left_segment.source_shot_id != right_segment.source_shot_id:
-        return True
+        return left_shot.get("can_end_unit") is not False
     return not _shot_cannot_split(left_shot) or _auto_split_overlong_shot(left_shot)
-
-
-def _partition_rank(groups: Sequence[tuple[int, int]]) -> tuple[Any, ...]:
-    return (
-        len(groups),
-        tuple(-end for _, end in groups[:-1]),
-    )
 
 
 def _segments_for_shot(
@@ -826,6 +1350,8 @@ def _segments_for_shot(
     *,
     all_shots: Sequence[Mapping[str, Any]],
     profile: VideoModelProfile,
+    relay_profile: VideoModelProfile | None,
+    director: bool,
     storyboard_revision: str,
     sequence_start: int,
     confirmed_beats: Sequence[Mapping[str, Any]] | None,
@@ -833,13 +1359,13 @@ def _segments_for_shot(
     adaptation_planner: GenerateAdaptation | None,
 ) -> tuple[list[GenerationSegment], list[GenerationPlanIssue]]:
     duration = _recommended_duration(shot)
-    fixed = profile.fixed_duration_seconds
-    segment_count = (
-        math.ceil(duration / fixed)
-        if duration is not None and fixed is not None and duration > fixed + 0.05
-        else 1
-    )
-    if segment_count == 1:
+    fixed = maximum_duration_seconds(profile)
+    if (
+        not duration
+        or not fixed
+        or duration <= fixed + 1e-8
+        or _duration_minimum(shot) <= fixed
+    ):
         return [
             _deterministic_segment(
                 shot,
@@ -849,7 +1375,7 @@ def _segments_for_shot(
             )
         ], []
 
-    if _shot_cannot_split(shot) and not _auto_split_overlong_shot(shot):
+    if _shot_cannot_split(shot) and (director or not _auto_split_overlong_shot(shot)):
         return [], [
             GenerationPlanIssue(
                 code="beat_cannot_split",
@@ -860,6 +1386,26 @@ def _segments_for_shot(
                 shot_id=str(shot["id"]),
             )
         ]
+    relay_cap = maximum_duration_seconds(relay_profile or profile)
+    if not relay_cap or (
+        relay_profile
+        and (
+            not relay_profile.supports_start_frame
+            or relay_profile.verification_status in {"pending", "unsupported"}
+        )
+    ):
+        return [], [
+            GenerationPlanIssue(
+                code="operation_unverified",
+                shot_id=str(shot["id"]),
+                message="长动作拆分后需要已验证的首帧接力模式。",
+            )
+        ]
+    segment_count = 1 + math.ceil(round((duration - fixed) / relay_cap, 9))
+    first_duration = min(
+        fixed, max(duration / segment_count, duration - (segment_count - 1) * relay_cap)
+    )
+    continuation_duration = (duration - first_duration) / (segment_count - 1)
     if adaptation_planner is None:
         return [], [
             GenerationPlanIssue(
@@ -927,7 +1473,6 @@ def _segments_for_shot(
         immutable_story_facts_hash=immutable_story_facts_hash,
     )
     adapted = validate_adaptation_result(request, adaptation_planner(request))
-    per_segment_duration = duration / segment_count if duration is not None else None
     result: list[GenerationSegment] = []
     for offset, adapted_segment in enumerate(adapted.segments):
         result.append(
@@ -938,7 +1483,9 @@ def _segments_for_shot(
                 sequence=sequence_start + offset,
                 segment_index=adapted_segment.segment_index,
                 segment_count=adapted_segment.segment_count,
-                recommended_content_duration_seconds=per_segment_duration,
+                recommended_content_duration_seconds=continuation_duration
+                if offset
+                else first_duration,
                 prompt=adapted_segment.prompt,
                 transition=(
                     _shot_transition(shot)
@@ -1027,7 +1574,7 @@ def _normalize_generation_segments(
     result: list[GenerationSegment] = []
     for offset, raw_value in enumerate(raw_segments):
         if not isinstance(raw_value, Mapping):
-            raise ValueError("protected unit prompt segment is invalid")
+            raise ValueError("protected unit prompt segment is invalid")  # noqa: TRY004 - API maps malformed plans to 422
         raw = dict(raw_value)
         if {
             "id",
@@ -1155,6 +1702,8 @@ def _adaptation_shot_payload(shot: Mapping[str, Any]) -> dict[str, Any]:
             "asset_ids",
             "shot_intent",
             "shot_language",
+            "dialogue",
+            "measured_dialogue_seconds",
             "continuity",
             "recommended_duration_seconds",
             "duration_range_seconds",
@@ -1189,7 +1738,11 @@ def _shot_cannot_split(shot: Mapping[str, Any]) -> bool:
 
 def _auto_split_overlong_shot(shot: Mapping[str, Any]) -> bool:
     duration = _recommended_duration(shot)
-    return duration is not None and duration > _AUTO_SPLIT_THRESHOLD_SECONDS
+    return (
+        not shot.get("cannot_split")
+        and duration is not None
+        and duration > _AUTO_SPLIT_THRESHOLD_SECONDS
+    )
 
 
 def _continuity_value(shot: Mapping[str, Any], key: str) -> Any:
@@ -1332,9 +1885,19 @@ def _operation_value(value: Any) -> VideoOperation:
     return "text_to_video"
 
 
-def _profile_issues(unit: GenerationUnit) -> list[GenerationPlanIssue]:
+def _profile_issues(
+    unit: GenerationUnit, *, director: bool
+) -> list[GenerationPlanIssue]:
     profile = unit.profile
     result: list[GenerationPlanIssue] = []
+    if profile.verification_status in {"pending", "unsupported"}:
+        result.append(
+            GenerationPlanIssue(
+                code="operation_unverified",
+                message="该模式未验证或不支持，请先试拍或切换模式。",
+                unit_id=unit.id,
+            )
+        )
     if profile.duration_mode == "unknown":
         result.append(
             GenerationPlanIssue(
@@ -1346,6 +1909,23 @@ def _profile_issues(unit: GenerationUnit) -> list[GenerationPlanIssue]:
                 unit_id=unit.id,
             )
         )
+    needs_start = unit.predecessor_unit_id or unit.operation in {
+        "image_to_video",
+        "first_last_frame_to_video",
+    }
+    needs_end = unit.operation == "first_last_frame_to_video"
+    if (director or profile.verification_status) and (
+        (needs_start and not profile.supports_start_frame)
+        or (needs_end and not profile.supports_end_frame)
+    ):
+        result.append(
+            GenerationPlanIssue(
+                code="operation_unverified",
+                unit_id=unit.id,
+                message="当前模式不能绑定需要的首帧或末帧，请切换已验证的模式。",
+            )
+        )
+        return result
     if (
         unit.operation in {"image_to_video", "first_last_frame_to_video"}
         and not profile.supports_start_frame
@@ -1467,6 +2047,8 @@ def _plan_hash_payload(
                 "source_segment_ids": unit.source_segment_ids,
                 "requested_duration_seconds": unit.requested_duration_seconds,
                 "replaces_unit_id": unit.replaces_unit_id,
+                "predecessor_unit_id": unit.predecessor_unit_id,
+                "timeline_duration_seconds": unit.timeline_duration_seconds,
             }
             for unit in units
         ],
@@ -1491,41 +2073,92 @@ def _desired_durations(
     return values
 
 
-def _duration_for_profile(
-    profile: VideoModelProfile, desired: float | None
-) -> float | None:
-    if profile.duration_mode == "fixed":
-        return profile.fixed_duration_seconds
-    if profile.duration_mode == "supported_values":
-        values = sorted(
-            value for value in profile.supported_duration_seconds if value > 0
-        )
-        if not values:
-            return None
-        if desired is None:
-            return values[0]
-        return min(values, key=lambda value: (abs(value - desired), value))
-    if profile.duration_mode == "flexible":
-        value = desired or profile.min_duration_seconds
-        if value is None:
-            return None
-        minimum = profile.min_duration_seconds or value
-        maximum = profile.max_duration_seconds or value
-        return round(min(max(value, minimum), maximum), 3)
-    return None
+def _dialogue_end(shot: Mapping[str, Any]) -> float:
+    return max(
+        [
+            _positive_number(shot.get("measured_dialogue_seconds")) or 0,
+            *(
+                _positive_number(line.get("end_seconds")) or 0
+                for line in shot.get("dialogue") or []
+                if isinstance(line, Mapping)
+            ),
+        ]
+    )
 
 
 def _recommended_duration(shot: Mapping[str, Any]) -> float | None:
-    return _positive_number(shot.get("recommended_duration_seconds"))
+    return (
+        max(
+            _positive_number(shot.get("recommended_duration_seconds")) or 0,
+            _dialogue_end(shot),
+        )
+        or None
+    )
 
 
 def _duration_minimum(shot: Mapping[str, Any]) -> float:
     duration_range = shot.get("duration_range_seconds")
     if isinstance(duration_range, (list, tuple)) and duration_range:
         minimum = _positive_number(duration_range[0])
-        if minimum is not None:
-            return minimum
+        if minimum:
+            return max(minimum, _dialogue_end(shot))
     return _recommended_duration(shot) or 0
+
+
+def _duration_maximum(shot: Mapping[str, Any]) -> float | None:
+    limits = shot.get("duration_range_seconds")
+    return (
+        _positive_number(limits[1])
+        if isinstance(limits, (list, tuple)) and len(limits) > 1
+        else None
+    )
+
+
+def _adjust_to_target(
+    shots: list[Mapping[str, Any]], target: float
+) -> list[Mapping[str, Any]]:
+    """Distribute over the director's available slack using cumulative microseconds."""
+    # The weighted estimate for an unspecified shot is only a starting point.
+    # Fit it to the shot's own range before distributing remaining slack.
+    desired = []
+    normalized = []
+    for shot, estimate in zip(shots, _desired_durations(shots, target), strict=True):
+        if _recommended_duration(shot) is None:
+            seconds = max(
+                _duration_minimum(shot),
+                min(estimate or 0, _duration_maximum(shot) or math.inf),
+            )
+            if seconds:
+                shot = dict(shot, recommended_duration_seconds=seconds)
+        normalized.append(shot)
+        desired.append(_recommended_duration(shot) or 0)
+    shots = normalized
+    if not all(desired):
+        return shots
+    delta = target - sum(desired)
+    if abs(delta) < 1e-8:
+        return shots
+    slack: list[float] = []
+    for shot, seconds in zip(shots, desired, strict=True):
+        if delta < 0:
+            slack.append(max(0, seconds - _duration_minimum(shot)))
+        else:
+            slack.append(max(0, (_duration_maximum(shot) or seconds) - seconds))
+    if not sum(slack):
+        return shots
+    fraction = max(-1.0, min(1.0, delta / sum(slack)))
+    adjusted = []
+    available = previous = 0.0
+    for shot, seconds, room in zip(shots, desired, slack, strict=True):
+        available += room
+        change = round(available * fraction, 6)
+        adjusted.append(
+            dict(
+                shot, recommended_duration_seconds=round(seconds + change - previous, 6)
+            )
+        )
+        previous = change
+    return adjusted
 
 
 def _content_weight(shot: Mapping[str, Any]) -> float:
@@ -1562,7 +2195,7 @@ def _positive_number(value: Any) -> float | None:
         parsed = float(value)
     except (TypeError, ValueError):
         return None
-    return parsed if parsed > 0 else None
+    return parsed if parsed > 0 and math.isfinite(parsed) else None
 
 
 def _safe_int(value: Any, default: int) -> int:

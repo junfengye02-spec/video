@@ -225,3 +225,127 @@ def test_underfilled_unit_uses_full_probed_source_duration_without_trim_or_speed
     assert plan.clips[0].source_in_seconds == 0
     assert plan.clips[0].source_out_seconds == 10.005
     assert plan.clips[0].playback_rate == 1
+
+
+def test_adopted_out_point_trims_only_surplus_and_rejects_short_media(tmp_path):
+    import pytest
+
+    storyboard, manifest, edits = _unit_inputs(tmp_path)
+    manifest["assets"][0]["metadata"]["timeline_duration_seconds"] = 8
+
+    def compile_with_duration(seconds):
+        return compile_render_plan(
+            project_id="project-unit-timeline",
+            project_dir=tmp_path,
+            storyboard=storyboard,
+            asset_manifest=manifest,
+            edit_decisions=edits,
+            output={"width": 720, "height": 1280, "fps": 24},
+            media_probe=lambda path: {**_probe(path), "duration_seconds": seconds},
+        )
+
+    plan = compile_with_duration(10)
+    assert plan.total_duration_seconds == 28
+    assert plan.clips[0].source_duration_seconds == 10
+    assert plan.clips[0].source_out_seconds == 8
+    assert plan.clips[0].playback_rate == 1
+    assert plan.clips[1].timeline_start_seconds == 8
+    with pytest.raises(RuntimeError, match="exceeds available media"):
+        compile_with_duration(7)
+
+
+def test_unit_trim_survives_edit_timeline_and_ffmpeg_inputs(tmp_path, monkeypatch):
+    from server.app.rendering import compile_render_plan_from_timeline, ffmpeg
+
+    storyboard, manifest, edits = _unit_inputs(tmp_path)
+    for asset, seconds in zip(manifest["assets"], [8, 10, 12], strict=True):
+        asset["metadata"]["timeline_duration_seconds"] = seconds
+
+    def probe(path):
+        return {**_probe(path), "duration_seconds": 15, "fps": 24}
+
+    timeline = compile_legacy_edit_timeline(
+        project_id="adopted-trim",
+        project_dir=tmp_path,
+        storyboard=storyboard,
+        asset_manifest=manifest,
+        edit_decisions=edits,
+        output={"width": 720, "height": 1280, "fps": 24},
+        media_probe=probe,
+    )
+    monkeypatch.setattr("server.app.rendering.timeline_compiler.probe_media", probe)
+    plan = compile_render_plan_from_timeline(timeline=timeline, project_dir=tmp_path)
+    assert plan.total_duration_seconds * plan.output.fps == 720
+    assert [c.source_out_seconds for c in plan.clips] == [8, 10, 12]
+    command = []
+    monkeypatch.setattr(ffmpeg, "_run", command.extend)
+    monkeypatch.setattr(ffmpeg, "_filter_available", lambda *_: True)
+    ffmpeg.render_ffmpeg_visual(plan, tmp_path / "result.mp4")
+    assert [float(command[i + 1]) for i, arg in enumerate(command) if arg == "-t"] == [
+        8,
+        10,
+        12,
+        30,
+    ]
+
+
+def test_strict_30_seconds_exports_720_frames_from_long_30fps_sources(tmp_path):
+    import subprocess
+
+    import pytest
+
+    from server.app.rendering.ffmpeg import render_ffmpeg_visual
+    from tools.base_tool import resolve_command_path
+
+    ffmpeg = resolve_command_path("ffmpeg")
+    ffprobe = resolve_command_path("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("Requires ffmpeg and ffprobe")
+    storyboard, manifest, edits = _unit_inputs(tmp_path)
+    source = tmp_path / "source.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=180x320:r=30:d=15",
+            "-c:v",
+            "libx264",
+            "-an",
+            str(source),
+        ],
+        timeout=15,
+        check=True,
+    )
+    for asset, duration in zip(manifest["assets"], (8, 10, 12), strict=True):
+        (tmp_path / asset["path"]).write_bytes(source.read_bytes())
+        asset["metadata"]["timeline_duration_seconds"] = duration
+    plan = compile_render_plan(
+        project_id="strict-episode",
+        project_dir=tmp_path,
+        storyboard=storyboard,
+        asset_manifest=manifest,
+        edit_decisions=edits,
+        output={"width": 180, "height": 320, "fps": 24},
+    )
+    output = tmp_path / "render.mp4"
+    render_ffmpeg_visual(plan, output)
+    frames = subprocess.check_output(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=nb_frames",
+            "-of",
+            "csv=p=0",
+            str(output),
+        ],
+        timeout=10,
+    )
+    assert int(frames) == 720

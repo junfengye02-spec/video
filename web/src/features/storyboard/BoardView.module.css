@@ -1,0 +1,6 @@
+.frame { height: calc(100dvh - var(--mise-topbar-height)); min-width: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.frame > section { height: 100%; min-height: 0; }
+.bar { display: flex; padding: 6px 16px; gap: 10px; align-items: center; background: var(--color-surface); border-bottom: 1px solid var(--color-line); justify-content: space-between; }
+.bar strong { font-size: 14px; font-weight: 550; }
+.overview { min-width: 0; min-height: 0; overflow-y: auto; padding: clamp(8px, 2vw, 30px); background: var(--color-canvas); }
+.overview > section { max-width: 1040px; margin: auto; }

@@ -1626,6 +1626,7 @@ def test_postgres_first_paid_requests_bootstrap_one_setting_before_provider_io(
         {"model": "video-model", "prompt": "bootstrap race"},
     )
     settings = SimpleNamespace(
+        environment="test",
         billing_default_multiplier_bps=15_000,
         billing_reference_recovery_seconds=86_400,
         billing_receipt_deadline_seconds=86_400,
@@ -1703,7 +1704,7 @@ def test_postgres_first_paid_requests_bootstrap_one_setting_before_provider_io(
             except Exception as exc:
                 outcomes.append(exc)
 
-    assert both_reached_provider
+    assert both_reached_provider, outcomes
     assert setting_count_during_quote == 1
     assert project_count_during_quote == 0
     assert all(isinstance(outcome, str) for outcome in outcomes), outcomes

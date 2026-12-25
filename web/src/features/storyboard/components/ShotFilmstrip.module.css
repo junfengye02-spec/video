@@ -3,7 +3,7 @@
   min-height: 0;
   padding: 9px var(--space-3) 11px;
   border-top: 1px solid var(--color-line);
-  background: rgb(251 251 250 / 92%);
+  background: color-mix(in srgb, var(--color-surface-raised) 94%, var(--color-canvas));
 }
 
 .list {
@@ -80,8 +80,8 @@
   background: rgb(10 10 11 / 72%);
   color: #ffffff;
   font-family: var(--font-mono);
-  font-size: .5625rem;
-  letter-spacing: .04em;
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
 }
 
 @media (max-width: 520px) {

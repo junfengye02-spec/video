@@ -3,7 +3,7 @@
   min-height: 0;
   padding: 9px var(--space-3) 11px;
   border-top: 1px solid var(--color-line);
-  background: rgb(251 251 250 / 92%);
+  background: color-mix(in srgb, var(--color-surface-raised) 94%, var(--color-canvas));
 }
 
 .list {
@@ -75,11 +75,13 @@
   bottom: 4px;
   max-width: calc(100% - 10px);
   overflow: hidden;
-  padding: 2px 4px;
+  padding: 2px 5px;
   border-radius: 4px;
-  background: rgb(10 10 11 / 76%);
+  background: rgb(10 10 11 / 78%);
   color: #fff;
-  font-size: .5625rem;
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -87,7 +89,7 @@
 .unitLabel {
   left: 5px;
   font-family: var(--font-mono);
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .shotLabel {

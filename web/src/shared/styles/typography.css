@@ -1,6 +1,8 @@
 :root {
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 h1,
@@ -13,13 +15,23 @@ p {
 h1 {
   color: var(--color-ink);
   font-size: var(--text-title-size);
-  font-weight: 680;
+  font-weight: 600;
+  letter-spacing: -0.01em;
   line-height: var(--text-title-line);
 }
 
 h2 {
   color: var(--color-ink);
   font-size: var(--text-heading-size);
-  font-weight: 660;
+  font-weight: 500;
+  letter-spacing: 0;
   line-height: var(--text-heading-line);
+}
+
+h3 {
+  color: var(--color-ink);
+  font-size: var(--text-body-size);
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 1.5;
 }

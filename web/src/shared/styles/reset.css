@@ -7,6 +7,7 @@
 html {
   min-width: 320px;
   background: var(--color-canvas);
+  color-scheme: light;
 }
 
 body {
@@ -15,6 +16,7 @@ body {
   background: var(--color-canvas);
   color: var(--color-ink);
   font-family: var(--font-sans);
+  font-size: var(--text-body-size);
   line-height: var(--text-body-line);
 }
 

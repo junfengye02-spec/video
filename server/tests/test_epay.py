@@ -260,14 +260,14 @@ def seed_postgres_order(
             )
         )
         db.flush()
-        order, _action_url, _fields = create_epay_order(
+        order, action_url, fields = create_epay_order(
             db,
             user_id=user_id,
             amount_cny_fen=2_500,
             settings=settings,
         )
         db.commit()
-        return payment_order_payload(order)
+        return {**payment_order_payload(order), "action_url": action_url, "form": fields}
 
 
 def run_concurrent_requests(count: int, operation):
@@ -1209,7 +1209,7 @@ def test_postgres_eight_concurrent_duplicate_notifies_credit_once(
         )
         settled_order = db.get(PaymentOrder, order["id"])
         assert set(responses) == {"success"}
-        assert wallet is not None and wallet.balance_units == 75_000
+        assert wallet is not None and wallet.balance_units == 25_000_000
         assert settled_order is not None and settled_order.status == "paid"
         assert db.scalar(select(func.count(WalletEntry.id))) == 1
 
@@ -1273,7 +1273,7 @@ def test_postgres_concurrent_orders_cannot_share_provider_trade_number(
             select(func.count(PaymentOrder.id)).where(PaymentOrder.status == "paid")
         )
         assert sorted(responses) == ["fail", "success"]
-        assert sorted(balances) == [0, 75_000]
+        assert sorted(balances) == [0, 25_000_000]
         assert paid_count == 1
         assert db.scalar(select(func.count(WalletEntry.id))) == 1
 
@@ -1368,5 +1368,5 @@ def test_postgres_notify_holding_order_lock_wins_over_later_expiry_scan(
         assert notify_response == "committed"
         assert expiry_statuses == ["paid"]
         assert settled is not None and settled.status == "paid"
-        assert wallet is not None and wallet.balance_units == 75_000
+        assert wallet is not None and wallet.balance_units == 25_000_000
         assert db.scalar(select(func.count(WalletEntry.id))) == 1

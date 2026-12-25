@@ -244,6 +244,19 @@ def compile_render_plan(
             raise RenderPlanCompileError(
                 f"shot {shot_id} has an invalid duration policy"
             )
+        adopted_duration = (
+            _positive_float(asset["metadata"].get("timeline_duration_seconds"))
+            if source["generation_unit_id"] else None
+        )
+        if duration_policy == "full_source" and adopted_duration is not None:
+            cut = {
+                **cut,
+                "source_in_seconds": 0.0,
+                "source_out_seconds": adopted_duration,
+                "timeline_start_seconds": timeline_cursor,
+                "timeline_duration_seconds": adopted_duration,
+            }
+            duration_policy = "explicit_trim"
         if duration_policy == "full_source":
             source_in = 0.0
             source_out = source_duration

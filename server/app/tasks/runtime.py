@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator
 from fastapi import FastAPI
 from sqlalchemy.orm import Session, sessionmaker
 
+from server.app.core.config import get_settings
 from server.app.db.session import SessionLocal, get_db
 from server.app.events import EventBus
 from server.app.tasks.worker import TaskWorker
@@ -14,16 +15,25 @@ def configure_task_runtime(
     app: FastAPI,
     events: EventBus,
     *,
-    max_concurrency: int = 4,
+    max_concurrency: int | None = None,
 ) -> TaskWorker:
+    initial_limit = (
+        get_settings().task_max_concurrency
+        if max_concurrency is None
+        else max_concurrency
+    )
     worker = TaskWorker(
         SessionLocal,
         events,
-        max_concurrency=max_concurrency,
+        max_concurrency=initial_limit,
     )
     app.state.task_worker = worker
 
     def startup() -> None:
+        settings = app.dependency_overrides.get(get_settings, get_settings)()
+        if max_concurrency is None and worker.max_concurrency == initial_limit:
+            worker.max_concurrency = settings.task_max_concurrency
+        worker.video_limits = settings.video_concurrency_limits
         worker.session_factory = _session_factory_for_app(app)
         worker.start()
 

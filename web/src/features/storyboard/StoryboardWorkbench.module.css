@@ -47,10 +47,10 @@
   justify-content: space-between;
   gap: var(--space-3);
   padding: 8px 10px 8px 12px;
-  border: 1px solid rgb(47 118 84 / 24%);
+  border: 1px solid color-mix(in srgb, var(--color-accent) 20%, transparent);
   border-radius: var(--radius-2);
-  background: rgb(242 249 245 / 96%);
-  box-shadow: var(--shadow-control);
+  background: color-mix(in srgb, var(--color-accent-soft) 94%, var(--color-surface-raised));
+  box-shadow: var(--shadow-panel);
   transform: translateX(-50%);
 }
 
@@ -70,11 +70,12 @@
 .compositionReady strong {
   color: var(--color-accent-strong);
   font-size: .75rem;
+  font-weight: 600;
 }
 
 .compositionReady small {
   color: var(--color-ink-muted);
-  font-size: .6875rem;
+  font-size: .75rem;
 }
 
 .compositionReady a {
@@ -92,13 +93,13 @@
   left: 50%;
   max-width: calc(100% - 32px);
   padding: 6px 9px;
-  border: 1px solid rgb(47 118 84 / 20%);
+  border: 1px solid color-mix(in srgb, var(--color-accent) 18%, transparent);
   border-radius: var(--radius-pill);
-  background: rgb(234 244 238 / 92%);
+  background: color-mix(in srgb, var(--color-accent-soft) 92%, var(--color-surface-raised));
   box-shadow: var(--shadow-control);
   color: var(--color-accent-strong);
   font-size: .75rem;
-  font-weight: 650;
+  font-weight: 600;
   transform: translateX(-50%);
 }
 
@@ -118,11 +119,9 @@
 }
 
 .plannerSurface > div > span {
-  color: var(--color-ink-faint);
-  font-family: var(--font-mono);
-  font-size: .6875rem;
-  letter-spacing: .08em;
-  text-transform: uppercase;
+  color: var(--color-ink-muted);
+  font-size: .75rem;
+  font-weight: 500;
 }
 
 .plannerSurface h1 {

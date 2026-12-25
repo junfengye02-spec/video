@@ -1,0 +1,402 @@
+/*
+ * mise studio — Legacy workspace polish layer
+ * Loaded last to harmonize remaining legacy pages (settings, continuity,
+ * resource library, production, wallet, orders, billing admin, plan review,
+ * and new project forms) with the DESIGN.md light-gray / director-blue system.
+ * Intentionally excludes new projects list, episode studio, navigation,
+ * prompts, and storyboard sizing/overflow/modal geometry.
+ */
+
+/* --- Shared legacy headings & notices --- */
+.new-project-page,
+.global-settings-page,
+.resource-library,
+.production-page,
+.wallet-page,
+.orders-page,
+.billing-admin-page {
+  color: var(--color-ink);
+}
+
+.command-error,
+.domain-error-boundary {
+  border-color: color-mix(in srgb, var(--color-danger) 24%, transparent);
+  border-radius: var(--radius-3);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+
+.new-project-form,
+.inspiration-start-form,
+.review-prompt-card,
+.billing-section,
+.billing-admin-page > .review-section,
+.asset-card,
+.production-shot-selection {
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-3);
+  background: var(--color-surface-raised);
+  box-shadow: none;
+}
+
+/* --- New project & plan review --- */
+.inspiration-eyebrow,
+.creative-step-label,
+.settings-eyebrow,
+.billing-page-heading .page-eyebrow {
+  color: var(--color-ink-muted) !important;
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  text-transform: none;
+}
+
+.new-project-form textarea,
+.inspiration-start-form textarea {
+  background: var(--color-surface-raised);
+  font-size: 0.875rem;
+  line-height: 1.75;
+}
+
+.new-project-form button,
+.inspiration-start-form button,
+.plan-approval-bar button {
+  font-weight: 500;
+  border-radius: var(--radius-2);
+}
+
+.creative-steps li {
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.creative-steps li > span {
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.creative-steps .is-complete > span {
+  border-color: color-mix(in srgb, var(--color-success) 30%, transparent);
+  background: var(--color-success-soft);
+  color: var(--color-success);
+}
+
+.world-plan-band {
+  border-color: var(--color-line);
+  border-radius: var(--radius-3);
+  border: 1px solid var(--color-line);
+  background: var(--color-surface-raised);
+}
+
+.world-plan-band h2 {
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.review-tabs {
+  border-color: var(--color-line);
+  border-radius: var(--radius-2);
+  background: var(--color-canvas-deep);
+}
+
+.review-tabs button {
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.review-tabs button[aria-selected="true"] {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+  box-shadow: inset 0 -2px 0 var(--color-accent);
+}
+
+.review-tabs small {
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.review-prompt-card > header > span {
+  border-radius: var(--radius-2);
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+}
+
+.review-prompt-card header p,
+.prompt-copy strong {
+  font-size: 0.75rem;
+}
+
+.prompt-copy {
+  border-top-color: var(--color-line);
+}
+
+.plan-approval-bar {
+  border-top-color: var(--color-line);
+  background: color-mix(in srgb, var(--color-canvas) 94%, transparent);
+}
+
+/* --- Global settings & continuity --- */
+.global-settings-heading h1 {
+  font-size: var(--text-title-size);
+  font-weight: 600;
+  line-height: var(--text-title-line);
+}
+
+.settings-workflow-status {
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.settings-impact-notice {
+  border-left-color: var(--color-warning);
+  border-radius: 0 var(--radius-2) var(--radius-2) 0;
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+
+.settings-directory nav button {
+  border-radius: var(--radius-2);
+  font-size: 0.8125rem;
+  font-weight: 400;
+}
+
+.settings-directory-summary > div {
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-directory-summary dd {
+  font-weight: 600;
+}
+
+.continuity-subsection h2 {
+  font-size: 1rem;
+  font-weight: 500;
+}
+
+.continuity-subsection h3 {
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.continuity-character-flags span {
+  font-size: 0.75rem;
+}
+
+/* --- Resource library --- */
+.resource-view-switch {
+  border-color: var(--color-line);
+  border-radius: var(--radius-2);
+  background: var(--color-canvas-deep);
+}
+
+.resource-view-switch button {
+  border-radius: var(--radius-1);
+  font-size: 0.8125rem;
+  font-weight: 400;
+}
+
+.resource-view-switch button[aria-pressed="true"] {
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-control);
+  color: var(--color-ink);
+  font-weight: 500;
+}
+
+.asset-card {
+  padding: 10px;
+  border-radius: var(--radius-3);
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
+}
+
+.asset-card:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 28%, transparent);
+  background: var(--color-accent-soft);
+}
+
+.asset-card img,
+.asset-card video,
+.asset-media-frame,
+.asset-media-placeholder {
+  border-radius: var(--radius-2);
+}
+
+.asset-card-badges small,
+.asset-card-badges .asset-kind-label,
+.asset-card small,
+.asset-card span,
+.asset-detail-meta dt,
+.asset-detail-meta dd {
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+/* --- Production workspace --- */
+.production-page-heading > div > span,
+.production-page-heading > strong,
+.production-preview-state p,
+.production-preview-panel > .final-path,
+.production-shot-selection header p,
+.production-shot-selection .icon-text-button,
+.production-shot-selection-copy small,
+.production-shot-selection-empty,
+.production-episode-renders h3,
+.production-episode-renders small,
+.production-progress-status p span,
+.production-progress-status > span,
+.production-step-list li,
+.production-connection,
+.production-connection button,
+.production-shot-summary dt,
+.production-evidence .workflow-list strong,
+.production-evidence .workflow-list span,
+.production-evidence .workflow-list small,
+.production-command-area > div:first-child span,
+.production-confirm-dialog > header span,
+.production-remake-notice,
+.production-confirm-stats dt,
+.production-confirm-detail strong,
+.production-confirm-detail span,
+.production-quota-warning strong,
+.production-quota-warning span,
+.production-quota-warning a {
+  font-size: 0.75rem;
+}
+
+.production-page-heading h1 {
+  font-size: var(--text-title-size);
+  font-weight: 600;
+  line-height: var(--text-title-line);
+}
+
+.production-progress-track {
+  height: 4px;
+}
+
+.production-progress-track i {
+  background: var(--color-accent);
+}
+
+.production-shot-summary dd,
+.production-confirm-stats dd,
+.production-progress-status > span {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.production-command-area .render-button {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: #ffffff;
+}
+
+.production-command-area .render-button:hover:not(:disabled) {
+  border-color: var(--color-accent-strong);
+  background: var(--color-accent-strong);
+}
+
+/* --- Wallet, orders & billing admin --- */
+.billing-page-heading h1 {
+  font-size: var(--text-display-size);
+  font-weight: 600;
+  line-height: var(--text-display-line);
+}
+
+.billing-summary-grid > .review-section:first-child,
+.payment-return-status,
+.billing-admin-page > .admin-balance-notice {
+  border-color: color-mix(in srgb, var(--color-accent) 24%, transparent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+}
+
+.billing-summary-grid strong,
+.wallet-primary-balance strong,
+.wallet-balance-details dd,
+.topup-package strong,
+.admin-metric-band dd,
+.billing-card p:first-of-type {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.billing-card {
+  border-radius: var(--radius-3);
+  background: var(--color-surface-raised);
+  box-shadow: none;
+}
+
+.billing-card:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 28%, transparent);
+  box-shadow: var(--shadow-panel);
+  transform: none;
+}
+
+.topup-package {
+  border-radius: var(--radius-3);
+}
+
+.topup-package[aria-checked="true"] {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  box-shadow: inset 0 0 0 1px var(--color-accent);
+}
+
+.wallet-primary-balance > span,
+.wallet-balance-details dt,
+.wallet-primary-balance small,
+.wallet-balance-details small,
+.topup-package span,
+.topup-package small,
+.custom-topup-divider,
+.wallet-entry-list small,
+.billing-pagination button,
+.billing-pagination span,
+.orders-toolbar label,
+.admin-order-toolbar label,
+.admin-user-search label,
+.admin-setting-row label,
+.admin-balance-controls label,
+.orders-table,
+.orders-table th,
+.orders-table small,
+.admin-billing-table,
+.admin-billing-table th,
+.admin-billing-table small,
+.order-reference small,
+.admin-metric-band dt,
+.admin-metric-band small,
+.admin-user-list small,
+.admin-user-list dt,
+.admin-user-list dd,
+.admin-reconciliation-list > li,
+.admin-reconciliation-list small,
+.admin-reconciliation-list time,
+.admin-risk-hint,
+.billing-review-notice,
+.billing-confirm-dialog > header span,
+.billing-confirm-dialog > p,
+.billing-confirm-dialog > label {
+  font-size: 0.75rem;
+  text-transform: none;
+}
+
+.billing-confirm-dialog,
+.production-confirm-dialog {
+  border-radius: var(--radius-4);
+  box-shadow: var(--shadow-modal);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .asset-card,
+  .billing-card,
+  .production-progress-track i {
+    transition: none;
+  }
+}

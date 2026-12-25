@@ -7,9 +7,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from server.app.lianjing import instructions, template_versions
 from server.app.model_output_normalization import parse_model_json
 from server.app.provider.newapi import PreparedNewApiRequest
-
 
 ADAPTATION_TASK_TYPE = "video_generation_adaptation"
 ADAPTATION_CACHE_CONTRACT_VERSION = 2
@@ -45,7 +45,7 @@ class VideoGenerationAdaptationRequest(BaseModel):
     immutable_story_facts_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
 
     @model_validator(mode="after")
-    def validate_segment_ids(self) -> "VideoGenerationAdaptationRequest":
+    def validate_segment_ids(self) -> VideoGenerationAdaptationRequest:
         if len(self.requested_segment_ids) != self.segment_count:
             raise ValueError("requested segment IDs must match segment_count")
         if len(set(self.requested_segment_ids)) != self.segment_count:
@@ -94,6 +94,7 @@ def adaptation_cache_key(
 ) -> str:
     payload = {
         "contract_version": ADAPTATION_CACHE_CONTRACT_VERSION,
+        "template_versions": template_versions(13, 14, 16),
         "request": request.model_dump(mode="json"),
     }
     if text_model:
@@ -316,7 +317,10 @@ def prepare_video_generation_adaptation_request(
                 "json_schema": ADAPTATION_OUTPUT_JSON_SCHEMA,
             },
             "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
+                {
+                    "role": "system",
+                    "content": instructions(13, 14, 16) + _SYSTEM_PROMPT,
+                },
                 {
                     "role": "user",
                     "content": json.dumps(
@@ -374,7 +378,7 @@ def generate_video_generation_adaptation_billed(
     def persist_hidden(job_id: str, response: Any) -> Any:
         try:
             content = response.json()["choices"][0]["message"]["content"]
-        except Exception:
+        except (AttributeError, ValueError, KeyError, IndexError, TypeError):
             raise VideoGenerationAdaptationError(
                 "video_generation_adaptation_invalid",
                 "text provider returned an invalid response envelope",

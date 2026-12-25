@@ -27,7 +27,6 @@ from server.app.video_model_settings.service import (
     bootstrap_verified_duration_settings,
 )
 
-
 ADMIN = CurrentUser(
     id="duration-admin-0000000000000001",
     email="duration-admin@example.com",
@@ -400,9 +399,12 @@ def test_admin_can_delete_only_a_catalog_missing_setting(tmp_path, duration_db):
     assert deleted.status_code == 204, deleted.text
     assert rejected.status_code == 409
     assert rejected.json()["detail"]["code"] == "video_model_still_in_catalog"
-    assert VideoModelDurationService(duration_db).get(
-        provider="newapi", model_id="sora_v2"
-    ) is None
+    assert (
+        VideoModelDurationService(duration_db).get(
+            provider="newapi", model_id="sora_v2"
+        )
+        is None
+    )
     audit = duration_db.scalar(
         select(AdminAuditLog).where(
             AdminAuditLog.action == "video_model_duration.delete"
@@ -440,9 +442,12 @@ def test_delete_requires_catalog_verification_and_matching_version(
     assert unavailable.json()["detail"]["code"] == (
         "provider_model_catalog_unavailable"
     )
-    assert VideoModelDurationService(duration_db).get(
-        provider="newapi", model_id="sora_v2"
-    ) is not None
+    assert (
+        VideoModelDurationService(duration_db).get(
+            provider="newapi", model_id="sora_v2"
+        )
+        is not None
+    )
 
 
 POSTGRES_URL_ENV = "GENERATION_UNITS_ACCEPTANCE_DATABASE_URL"
@@ -500,3 +505,198 @@ def test_postgres_constraints_and_optimistic_update_path():
         with admin_engine.begin() as connection:
             connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
         admin_engine.dispose()
+
+
+def test_admin_range_and_discrete_duration_roundtrip(tmp_path, duration_db):
+    path = "/api/admin/video-model-duration-settings/provider-added-model"
+    with _client(tmp_path, duration_db, FakeVideoCatalog(), ADMIN) as client:
+        for version, options in enumerate(
+            [
+                {
+                    "duration_mode": "flexible",
+                    "min_duration_seconds": 4,
+                    "max_duration_seconds": 15,
+                    "step_duration_seconds": 1,
+                },
+                {
+                    "duration_mode": "supported_values",
+                    "supported_duration_seconds": [5, 10],
+                },
+            ]
+        ):
+            response = client.put(
+                path,
+                json=dict(
+                    call_duration_seconds=15,
+                    expected_version=version,
+                    reason="verified",
+                    **options,
+                ),
+            )
+            assert response.status_code == 200, response.text
+            profile = video_model_profile(
+                "provider-added-model", "text_to_video", db=duration_db
+            )
+            for key, value in options.items():
+                assert getattr(profile, key) == response.json()[key] == value
+        assert (
+            client.put(
+                path,
+                json={
+                    "call_duration_seconds": 15,
+                    "expected_version": 2,
+                    "reason": "invalid",
+                    "duration_mode": "flexible",
+                    "min_duration_seconds": 10,
+                    "max_duration_seconds": 4,
+                },
+            ).status_code
+            == 422
+        )
+
+
+def test_configured_modes_drive_scene_boundaries_and_ledger_schema(
+    tmp_path, duration_db
+):
+    from schemas.artifacts import validate_artifact
+    from server.app.video_model_profiles import build_generation_plan
+
+    model = "provider-added-model"
+    rule = {
+        "duration_mode": "flexible",
+        "call_duration_seconds": 15,
+        "min_duration_seconds": 4,
+        "max_duration_seconds": 15,
+        "step_duration_seconds": 1,
+    }
+    operation = dict(
+        **rule,
+        verification_status="verified",
+        max_narrative_beats_per_unit=4,
+        supports_multi_shot_prompt=True,
+        max_reference_images=4,
+    )
+    with _client(tmp_path, duration_db, FakeVideoCatalog(), ADMIN) as client:
+        response = client.put(
+            "/api/admin/video-model-duration-settings/" + model,
+            json=dict(
+                **rule,
+                expected_version=0,
+                reason="验证分模式设置",
+                operation_rules={
+                    "text_to_video": operation,
+                    "image_to_video": dict(**operation, supports_start_frame=True),
+                },
+            ),
+        )
+        assert response.status_code == 200, response.text
+        catalog = client.get(
+            "/api/generation/models", params={"capability": "video"}
+        ).json()
+        assert {
+            p["operation"] for p in catalog["profiles"] if p["model_id"] == model
+        } == {"text_to_video", "image_to_video"}
+    shots = [
+        {
+            "id": f"s{i}",
+            "index": i,
+            "scene_id": "渡口" if i == 1 else "值班室",
+            "can_merge_with_next": True,
+            "continuity": {
+                "mode": "carry" if i == 5 else "cut",
+                "inherit_previous_tail": i == 5,
+            },
+            "recommended_duration_seconds": d,
+            "duration_range_seconds": [d, d],
+            "prompt": action,
+        }
+        for i, (d, action) in enumerate(
+            zip(
+                [4, 3, 5, 4, 2, 3, 5, 4],
+                [
+                    "空泊位移向亮窗",
+                    "进门",
+                    "取盒",
+                    "推盒",
+                    "退手",
+                    "辩白",
+                    "反问",
+                    "藏手",
+                ],
+                strict=True,
+            ),
+            1,
+        )
+    ]
+    plan = build_generation_plan(
+        storyboard={"shots": shots, "duration_policy": "strict"},
+        target_duration_seconds=30,
+        model_id=model,
+        profile_resolver=VideoModelDurationService(duration_db).effective_profile,
+    )
+    validate_artifact("generation_plan", plan.model_dump(mode="json"))
+    assert plan.can_generate
+    a, b, c = plan.generation_units
+    assert [u.requested_duration_seconds for u in (a, b, c)] == [4, 12, 14]
+    assert c.source_shot_ids == ["s5", "s6", "s7", "s8"]
+    assert c.predecessor_unit_id == b.id
+    assert a.predecessor_unit_id is b.predecessor_unit_id is None
+
+    from server.tests.test_api import TEST_USER
+    from server.tests.test_generation_units import _project, _v2_app
+
+    app = _v2_app(tmp_path)
+    with TestClient(app) as client:
+        project_id, storyboard = _project(app, client)
+        for shot in shots:
+            shot.update(
+                episode_number=1,
+                version=1,
+                status="ready",
+                beat=shot["prompt"],
+                beat_id="beat-" + shot["id"],
+            )
+        storyboard.update(shots=shots, duration_policy="strict")
+        store = app.state.store
+        store.write_artifact(project_id, "episode_storyboard.json", storyboard)
+        workflow = store.read_artifact(project_id, "creative_workflow.json")
+        workflow["brief"] = {"duration_seconds": 30}
+        store.write_artifact(project_id, "creative_workflow.json", workflow)
+        from server.app.video_model_profiles import DurationOptions
+
+        VideoModelDurationService(app.state.test_db).update(
+            provider="newapi",
+            model_id=model,
+            expected_version=0,
+            updated_by=TEST_USER.id,
+            call_duration_seconds=15,
+            options=DurationOptions(
+                **{key: response.json()[key] for key in DurationOptions.model_fields}
+            ),
+            reason="验证请求预览",
+        )
+        app.state.test_db.commit()
+        endpoint = f"/api/projects/{project_id}/generation-plan"
+        preview = client.post(
+            endpoint + "/preview",
+            json={"video_model": model, "shot_ids": [shot["id"] for shot in shots]},
+        )
+        assert preview.status_code == 200, preview.text
+        body = preview.json()
+        validate_artifact("generation_plan", body)
+        assert body["can_generate"], body["issues"]
+        assert [
+            unit["requested_duration_seconds"] for unit in body["generation_units"]
+        ] == [4, 12, 14]
+        assert "接力" in body["generation_units"][1]["group_reason"]
+        assert "承接" in body["generation_units"][2]["group_reason"]
+        requests = client.get(f"{endpoint}/{body['id']}/requests").json()["requests"]
+        assert [request["status"] for request in requests] == [
+            "ready",
+            "ready",
+            "waiting_dependency",
+        ]
+        assert [request["seconds"] for request in requests] == ["4", "12", "14"]
+        assert requests[2]["predecessor_unit_id"] == requests[1]["unit_id"]
+        assert "推盒" not in requests[2]["prompt"]
+        assert requests[2]["prompt"].count("退手") == 1

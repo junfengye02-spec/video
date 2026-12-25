@@ -1,7 +1,7 @@
 .root {
   display: grid;
   min-width: 0;
-  gap: 5px;
+  gap: 6px;
 }
 
 .root > div {
@@ -10,33 +10,33 @@
 }
 
 .label {
-  color: var(--color-ink-muted, #61717c);
-  font-size: var(--text-caption-size, .75rem);
-  font-weight: 650;
+  color: var(--color-ink-secondary);
+  font-size: var(--text-caption-size);
+  font-weight: 500;
 }
 
 .trigger {
   display: flex;
   width: 100%;
   min-width: 0;
-  min-height: 38px;
+  min-height: 36px;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 10px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: var(--color-surface, #f6f8f9);
-  color: var(--color-ink, #172126);
+  padding: 0 12px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-2);
+  background: var(--color-surface-raised);
+  color: var(--color-ink);
   cursor: pointer;
   font: inherit;
-  font-size: .8125rem;
-  font-weight: 620;
+  font-size: 0.8125rem;
+  font-weight: 500;
   text-align: left;
   transition:
-    background-color var(--duration-fast, 120ms) ease,
-    border-color var(--duration-fast, 120ms) ease,
-    box-shadow var(--duration-fast, 120ms) ease;
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
 }
 
 .trigger span {
@@ -48,29 +48,30 @@
 
 .trigger svg {
   flex: 0 0 auto;
-  color: var(--color-ink-faint, #6f7e87);
-  transition: transform var(--duration-fast, 120ms) ease;
+  color: var(--color-ink-muted);
+  transition: transform var(--duration-fast) var(--ease-standard);
 }
 
 .trigger[aria-expanded="true"] svg {
   transform: rotate(180deg);
+  color: var(--color-accent);
 }
 
 .trigger:hover:not(:disabled),
 .trigger[aria-expanded="true"] {
-  border-color: var(--color-line, #dce4e8);
-  background: var(--color-surface-raised, #fbfdfe);
+  border-color: rgb(26 29 33 / 24%);
+  background: var(--color-surface-raised);
 }
 
 .trigger:focus-visible {
   outline: none;
-  border-color: var(--color-accent, #168a8f);
-  box-shadow: 0 0 0 3px var(--color-focus-ring, rgb(22 138 143 / 16%));
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 3px var(--color-focus-ring);
 }
 
 .trigger:disabled {
   cursor: not-allowed;
-  opacity: .5;
+  opacity: 0.5;
 }
 
 .root[data-compact="true"] {
@@ -88,5 +89,6 @@
 
 .root[data-compact="true"] .trigger {
   min-height: 34px;
-  background: transparent;
+  background: var(--color-surface);
+  border-color: var(--color-line);
 }

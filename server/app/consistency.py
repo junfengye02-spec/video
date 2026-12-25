@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from server.app.lianjing import assess_evidence
+
 
 def evaluate_storyboard_consistency(
     series_bible: dict[str, Any],
@@ -20,6 +22,10 @@ def evaluate_storyboard_consistency(
     }
     shots = storyboard.get("shots", [])
     issues: list[dict[str, str | None]] = []
+
+    if "review_issues" in storyboard:
+        storyboard["review_issues"] = review_script(series_bible.get("project_brief", ""), shots)
+        issues.extend(storyboard["review_issues"])
 
     previous_aspect_ratio = None
     previous_visual_style = None
@@ -114,6 +120,28 @@ def evaluate_storyboard_consistency(
             previous_visual_style = visual_style
 
     score = max(0, 100 - sum(_penalty(issue["severity"]) for issue in issues))
+    if "review_issues" in storyboard:
+        evidence = assess_evidence()
+        issues.append(_issue(None, "info", "media_not_verified", (
+            f"成片动作与画面{evidence['video']}，对白与口型{evidence['audio']}，接力尾帧{evidence['tail']}。"
+            "请检查动作是否重复、对白是否完整，并对照采用出点与下一镜开场。"
+        )))
+        for index, shot in enumerate(shots):
+            history = shot.get("history") or []
+            if not history or history[-1].get("source") != "prompt_edit":
+                continue
+            sid = shot["id"]
+            following = [
+                item["id"] for i, item in enumerate(shots)
+                if item.get("predecessor_shot_id") == sid or (
+                    not item.get("predecessor_shot_id") and i == index + 1
+                    and (item.get("continuity") or {}).get("inherit_previous_tail")
+                )
+            ]
+            scope = "。若末态变化，请复核接力镜头 " + "、".join(following) if following else ""
+            issues.append(_issue(sid, "info", "revision_scope", (
+                f"镜头 {sid} 的文字已修订，需核对所在单元{scope}。重做前先检查已采用版本和剪辑点。"
+            )))
     return {"score": score, "issues": issues}
 
 
@@ -173,4 +201,44 @@ def _penalty(severity: str | None) -> int:
         return 25
     if severity == "warning":
         return 10
-    return 3
+    return 0
+
+
+def review_script(script: str, shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Check evidence in the source. Quoted text may be signage, so flag omissions for review."""
+    paragraphs = {i: line for i, line in enumerate(filter(str.strip, script.splitlines()), 1)}
+    remaining = dict(paragraphs)
+    covered = set()
+    issues = []
+    seen = set()
+    for shot in shots:
+        sid = shot["id"]
+        if sid in seen:
+            issues.append(_issue(sid, "error", "duplicate_shot", "镜号重复。"))
+        seen.add(sid)
+        indices = shot.get("source_paragraphs") or []
+        if not indices or not all(i in paragraphs for i in indices):
+            issues.append(_issue(sid, "warning", "invalid_paragraph", "请核对原文段号。"))
+        covered.update(indices)
+        duration = shot.get("recommended_duration_seconds")
+        limits = shot.get("duration_range_seconds")
+        if duration and limits and not limits[0] <= duration <= limits[1]:
+            issues.append(_issue(sid, "error", "duration_out_of_range", (
+                f"镜头 {sid} 的 {duration} 秒超出导演范围 {limits[0]}～{limits[1]} 秒，需确认边界。"
+            )))
+        for line in shot.get("dialogue", []):
+            text = line["text"]
+            match = next((i for i in indices if text in remaining.get(i, "")), None)
+            if match is None:
+                issues.append(_issue(sid, "error", "dialogue_mismatch", f"原句缺失、改写或重复：{text}"))
+            else:
+                remaining[match] = remaining[match].replace(text, "", 1)
+            start, end = line.get("start_seconds"), line.get("end_seconds")
+            if end is not None and (end <= (start or 0) or (duration and end > duration)):
+                issues.append(_issue(sid, "error", "dialogue_time", "对白发声区间超出镜头或顺序有误。"))
+    for index, text in remaining.items():
+        if index not in covered:
+            issues.append(_issue(None, "warning", "unmapped_paragraph", f"第 {index} 段未关联分镜。"))
+        for quote in re.findall(r'“([^”]+)”|「([^」]+)」|"([^"]+)"', text):
+            issues.append(_issue(None, "warning", "missing_dialogue", f"第 {index} 段引文待复核：{''.join(quote)}"))
+    return issues

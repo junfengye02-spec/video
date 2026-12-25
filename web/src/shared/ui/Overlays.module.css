@@ -20,11 +20,11 @@
   overflow-y: auto;
   gap: 2px;
   padding: var(--space-1);
-  border: 1px solid rgb(255 255 255 / 55%);
-  border-radius: var(--radius-2);
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-3);
   background: var(--color-surface-floating);
-  box-shadow: var(--shadow-floating), inset 0 1px 0 rgb(255 255 255 / 70%);
-  backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: var(--shadow-floating);
+  backdrop-filter: blur(16px) saturate(140%);
 }
 
 .menuRoot[data-align="left"] .menu {
@@ -44,11 +44,11 @@
   bottom: calc(100% + var(--space-2));
   width: min(360px, calc(100vw - 32px));
   padding: var(--space-4);
-  border: 1px solid rgb(255 255 255 / 55%);
+  border: 1px solid var(--color-line-strong);
   border-radius: var(--radius-3);
   background: var(--color-surface-floating);
-  box-shadow: var(--shadow-floating), inset 0 1px 0 rgb(255 255 255 / 70%);
-  backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: var(--shadow-floating);
+  backdrop-filter: blur(16px) saturate(140%);
 }
 
 .menuItem {
@@ -58,11 +58,12 @@
   align-items: center;
   gap: var(--space-2);
   padding: 0 var(--space-3);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-2);
   background: transparent;
   color: var(--color-ink-secondary);
   cursor: pointer;
-  font-size: .8125rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
   text-align: left;
   transition:
     background-color var(--duration-fast) var(--ease-standard),
@@ -76,9 +77,9 @@
 }
 
 .menuItem[data-selected="true"] {
-  background: var(--color-selection);
-  color: var(--color-ink);
-  font-weight: 650;
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+  font-weight: 600;
 }
 
 .menuItemLabel {
@@ -94,7 +95,7 @@
 
 .menuItem:disabled {
   cursor: not-allowed;
-  opacity: .5;
+  opacity: 0.5;
 }
 
 .backdrop {
@@ -110,9 +111,9 @@
 
 .dialog,
 .drawer {
-  border: 1px solid rgb(255 255 255 / 60%);
+  border: 1px solid var(--color-line);
   background: var(--color-surface-raised);
-  box-shadow: var(--shadow-modal), inset 0 1px 0 rgb(255 255 255 / 75%);
+  box-shadow: var(--shadow-modal);
   color: var(--color-ink);
 }
 
@@ -137,14 +138,17 @@
 .dialogTitle,
 .drawerTitle {
   margin: 0;
-  font-size: 1.125rem;
-  font-weight: 670;
+  font-size: 1.0625rem;
+  font-weight: 600;
   line-height: 1.35;
+  letter-spacing: -0.01em;
 }
 
 .dialogBody,
 .drawerBody {
   color: var(--color-ink-secondary);
+  font-size: 0.875rem;
+  line-height: 1.6;
 }
 
 .drawerBackdrop {

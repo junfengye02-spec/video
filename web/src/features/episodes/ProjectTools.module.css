@@ -1,0 +1,8 @@
+.prefs { display: grid; max-width: 540px; gap: 22px; padding: clamp(18px,4vw,56px); color: var(--color-ink); }
+.prefs :is(h1,p) { margin: 0; }
+.prefs p, .collection p, .actions { font-size: 14px; color: var(--color-ink-secondary); }
+.collection, .film { display: grid; min-width: 0; grid-template-columns: minmax(0,1fr); gap: 8px; padding: 12px 0; }
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; }
+.collection a { justify-self: start; color: var(--color-accent-strong); font-size: 14px; padding: 8px; text-decoration: none; }
+.collection a:hover { text-decoration: underline; }
+.film video { display: block; width: 100%; max-height: 64dvh; border-radius: var(--radius-2); background: black; }

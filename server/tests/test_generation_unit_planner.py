@@ -7,10 +7,11 @@ import pytest
 from schemas.artifacts import validate_artifact
 from server.app.video_model_profiles import (
     VideoModelDurationConfiguration,
-    build_generation_plan as _build_generation_plan,
     video_model_profile,
 )
-
+from server.app.video_model_profiles import (
+    build_generation_plan as _build_generation_plan,
+)
 
 _FIXED_TEST_DURATIONS = {
     "omni_flash-10s": 10,
@@ -817,3 +818,466 @@ def test_one_beat_two_units_can_regenerate_one_segment_without_replacing_its_sib
     assert planned[0].replaces_unit_id == replaced.id
     assert planned[0].source_segment_ids == replaced.source_segment_ids
     assert replacement.covered_segment_ids == original.covered_segment_ids
+
+
+@pytest.mark.parametrize("seconds", [5.1, 6, None])
+def test_adjustable_beats_fit_thirty_seconds_without_omissions(seconds):
+    storyboard = _storyboard(6, recommended_duration_seconds=seconds)
+    plan = build_generation_plan(
+        storyboard=storyboard, model_id="omni_flash-10s", target_duration_seconds=30
+    )
+    assert _source_shot_groups(plan) == [["s1", "s2"], ["s3", "s4"], ["s5", "s6"]]
+    assert plan.native_total_duration_seconds == 30
+    assert plan.can_generate
+    assert all(
+        s.recommended_content_duration_seconds == 5 for s in plan.generation_segments
+    )
+    assert all(
+        s["recommended_duration_seconds"] == seconds for s in storyboard["shots"]
+    )
+
+
+def test_timing_budget_respects_minimum_and_merge_locks():
+    storyboard = _storyboard(
+        7, recommended_duration_seconds=6, duration_range_seconds=[5, 7]
+    )
+    storyboard["shots"][0]["can_merge_with_next"] = False
+    storyboard["shots"][1]["duration_range_seconds"] = [6, 7]
+    plan = build_generation_plan(
+        storyboard=storyboard, model_id="omni_flash-10s", target_duration_seconds=30
+    )
+    assert _source_shot_groups(plan)[:2] == [["s1"], ["s2"]]
+    assert plan.native_total_duration_seconds == 50
+    assert plan.requires_confirmation and not plan.can_generate
+
+
+def _director_plan(
+    seconds,
+    *,
+    scenes=None,
+    cap=15,
+    mode="flexible",
+    policy="director",
+    target=None,
+    overrides=None,
+    protected=(),
+):
+    from server.app.video_model_profiles import VideoModelProfile
+
+    options = {
+        "fixed": {"fixed_duration_seconds": cap},
+        "flexible": {
+            "min_duration_seconds": 4,
+            "max_duration_seconds": cap,
+            "step_duration_seconds": 1,
+        },
+        "supported_values": {"supported_duration_seconds": [5, 10]},
+    }
+    profile = VideoModelProfile(
+        provider="newapi",
+        model_id="demo",
+        operation="text_to_video",
+        duration_mode=mode,
+        contract_source="verified_override",
+        profile_revision="demo-v1",
+        supports_multi_shot_prompt=True,
+        supports_sequential_beats=True,
+        supports_start_frame=True,
+        max_narrative_beats_per_unit=6,
+        **options[mode],
+    )
+    shots = [
+        _shot(
+            f"s{i}",
+            i,
+            scene_id=scenes[i] if scenes else "room",
+            recommended_duration_seconds=d,
+            duration_range_seconds=[d, d],
+        )
+        for i, d in enumerate(seconds)
+    ]
+    for i, fields in (overrides or {}).items():
+        shots[i].update(fields)
+    return build_generation_plan(
+        storyboard={"shots": shots, "duration_policy": policy},
+        model_id="demo",
+        model_profile=profile,
+        target_duration_seconds=target,
+        protected_units=protected,
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,requests", [("flexible", [4, 12, 14]), ("fixed", [15] * 3)]
+)
+def test_director_box_prefers_a_clean_handoff_and_trims_only_padding(mode, requests):
+    plan = _director_plan(
+        [4, 3, 5, 4, 2, 3, 5, 4],
+        scenes="ABBBBBBB",
+        mode=mode,
+        overrides={4: {"continuity": {"mode": "carry"}}},
+        policy="strict",
+        target=30,
+    )
+    assert plan.can_generate
+    a, b, c = plan.generation_units
+    assert [u.requested_duration_seconds for u in (a, b, c)] == requests
+    assert [u.timeline_duration_seconds for u in (a, b, c)] == [4, 12, 14]
+    assert plan.timeline_total_duration_seconds == 30
+    assert a.predecessor_unit_id is b.predecessor_unit_id is None
+    assert c.predecessor_unit_id == b.id
+
+
+def test_director_crosscuts_follow_each_scene_in_playback_order():
+    a, b, c, d = _director_plan([4] * 4, scenes="ABAB").generation_units
+    assert a.predecessor_unit_id is b.predecessor_unit_id is None
+    assert (c.predecessor_unit_id, d.predecessor_unit_id) == (a.id, b.id)
+
+
+def test_director_group_cost_and_discrete_rounding():
+    plan = _director_plan([7, 3, 2], cap=10)
+    assert [u.requested_duration_seconds for u in plan.generation_units] == [7, 5]
+    (single,) = _director_plan([8], mode="supported_values").generation_units
+    assert (single.requested_duration_seconds, single.timeline_duration_seconds) == (
+        10,
+        8,
+    )
+    assert _director_plan([4.1]).native_total_duration_seconds == 5
+
+
+def test_director_adjustable_beats_protect_measured_lines_and_cuts():
+    fields = {i: {"duration_range_seconds": [5, 5.2]} for i in range(2)}
+    assert (
+        _director_plan(
+            [5.1] * 2, cap=10, overrides=fields
+        ).native_total_duration_seconds
+        == 10
+    )
+    for shot in fields.values():
+        shot["measured_dialogue_seconds"] = 5.1
+    conflict = _director_plan(
+        [5.1] * 2, cap=10, overrides=fields, target=10, policy="strict"
+    )
+    assert (
+        not conflict.can_generate and conflict.timeline_total_duration_seconds == 10.2
+    )
+    fields[0]["can_end_unit"] = False
+    assert not _director_plan([5.1] * 2, cap=10, overrides=fields).can_generate
+    assert not _director_plan([16], overrides={0: {"cannot_split": True}}).can_generate
+
+
+def test_director_prompt_times_actions_once_and_protects_the_trim():
+    from server.app.generation_units.prompt import compile_generation_unit_prompt
+
+    (unit,) = _director_plan([4, 4], mode="fixed").generation_units
+    shots = [
+        _shot(
+            "s0",
+            0,
+            dialogue=[
+                {
+                    "speaker": "甲",
+                    "text": "钥匙呢？",
+                    "source": "native",
+                    "start_seconds": 1,
+                    "end_seconds": 3,
+                }
+            ],
+        ),
+        _shot(
+            "s1", 1, dialogue=[{"speaker": "乙", "text": "没见过。", "source": "dub"}]
+        ),
+    ]
+    prompt = compile_generation_unit_prompt(unit, shots)
+    assert prompt.count("Perform beat 0.") == prompt.count("钥匙呢？") == 1
+    assert "没见过。" not in prompt
+    assert "0–4" in prompt and "4–8" in prompt and "8–15" in prompt
+
+
+def test_director_each_candidate_uses_its_real_first_frame_profile():
+    def resolve(model_id, operation, provider):
+        from server.app.video_model_profiles import VideoModelProfile
+
+        return VideoModelProfile(
+            provider=provider,
+            model_id=model_id,
+            operation=operation,
+            duration_mode="flexible",
+            min_duration_seconds=4,
+            max_duration_seconds=10 if operation == "image_to_video" else 15,
+            step_duration_seconds=1,
+            supports_multi_shot_prompt=True,
+            supports_start_frame=operation == "image_to_video",
+            max_narrative_beats_per_unit=4,
+            contract_source="verified_override",
+            profile_revision="mode-v1",
+        )
+
+    shots = [
+        _shot(
+            str(i),
+            i,
+            scene_id="A" if i == 0 else "B",
+            recommended_duration_seconds=d,
+            duration_range_seconds=[d, d],
+            continuity={"mode": "carry", "inherit_previous_tail": True},
+        )
+        for i, d in enumerate([4, 3, 5, 4, 2, 3, 5, 4])
+    ]
+    plan = build_generation_plan(
+        storyboard={"duration_policy": "director", "shots": shots},
+        model_id="demo",
+        profile_resolver=resolve,
+    )
+    assert plan.can_generate
+    assert [u.operation for u in plan.generation_units] == [
+        "text_to_video",
+        "text_to_video",
+        "image_to_video",
+        "image_to_video",
+    ]
+    assert all(
+        u.requested_duration_seconds <= u.profile.max_duration_seconds
+        for u in plan.generation_units
+    )
+    shots[1]["predecessor_shot_id"] = "0"
+    bridged = build_generation_plan(
+        storyboard={"duration_policy": "director", "shots": shots},
+        model_id="demo",
+        profile_resolver=resolve,
+    )
+    assert bridged.generation_units[1].operation == "image_to_video"
+    assert (
+        bridged.generation_units[1].predecessor_unit_id
+        == bridged.generation_units[0].id
+    )
+
+
+def test_director_strict_allocation_stays_in_the_natural_range():
+    overrides = {i: {"duration_range_seconds": [4, 6]} for i in range(3)}
+    exact = _director_plan([5, 5, 5], policy="strict", target=16, overrides=overrides)
+    assert exact.can_generate
+    assert exact.timeline_total_duration_seconds == 16
+    assert all(
+        4 <= s.recommended_content_duration_seconds <= 6
+        for s in exact.generation_segments
+    )
+    too_long = _director_plan(
+        [5, 5, 5], policy="strict", target=19, overrides=overrides
+    )
+    assert not too_long.can_generate
+    assert too_long.timeline_total_duration_seconds == 18
+
+
+def test_director_long_action_switches_to_first_frame_mode_at_the_split():
+    def resolve(model_id, operation, provider):
+        return _test_profile_resolver(
+            "video-model-5s-adaptive", operation, provider
+        ).model_copy(update={"supports_start_frame": operation == "image_to_video"})
+
+    shot = _shot("s1", 1, recommended_duration_seconds=8, duration_range_seconds=[8, 8])
+    plan = build_generation_plan(
+        storyboard={"duration_policy": "director", "shots": [shot]},
+        model_id="video-model-5s-adaptive",
+        profile_resolver=resolve,
+        adaptation_planner=_adaptation_result,
+    )
+    assert plan.can_generate
+    first, second = plan.generation_units
+    assert (first.operation, second.operation) == ("text_to_video", "image_to_video")
+    assert second.predecessor_unit_id == first.id
+    assert plan.timeline_total_duration_seconds == 8
+
+
+@pytest.mark.parametrize("mode", ["fixed", "flexible"])
+def test_strict_redistributes_duration_across_a_protected_cut(mode):
+    plan = _director_plan(
+        [6, 5, 4],
+        cap=10,
+        mode=mode,
+        target=15,
+        policy="strict",
+        overrides={
+            0: {"duration_range_seconds": [5, 6], "can_end_unit": False},
+            1: {"duration_range_seconds": [5, 5], "can_merge_with_next": False},
+            2: {"duration_range_seconds": [4, 5]},
+        },
+    )
+    assert plan.can_generate
+    assert [u.timeline_duration_seconds for u in plan.generation_units] == [10, 5]
+    assert [
+        s.recommended_content_duration_seconds for s in plan.generation_segments
+    ] == [5, 5, 5]
+    assert "禁切" in plan.generation_units[0].group_reason
+    assert (
+        "可裁" in plan.generation_units[1].group_reason
+        if mode == "fixed"
+        else "步长" in plan.generation_units[1].group_reason
+    )
+
+
+def test_director_reports_specific_grouping_conflicts_and_handoff():
+    invalid = _director_plan([6, 5], cap=10, overrides={0: {"can_end_unit": False}})
+    assert not invalid.can_generate
+    message = invalid.issues[0].message
+    assert "禁切" in message and "11" in message and "10" in message
+    plan = _director_plan(
+        [4, 3, 5, 4, 2, 3, 5, 4],
+        scenes="ABBBBBBB",
+        overrides={4: {"continuity": {"mode": "carry"}}},
+    )
+    a, b, c = plan.generation_units
+    assert "场次" in a.group_reason
+    assert "接力" in b.group_reason
+    assert "承接" in c.group_reason
+
+
+def test_strict_feasibility_matches_exhaustive_four_shot_boundaries():
+    """Independent interval oracle for 27 cut constraints × 3 caps × 9 targets."""
+    from itertools import pairwise, product
+
+    values = [6, 5, 4, 3]
+    for cuts in product(["free", "locked", "separate"], repeat=3):
+        fields = {
+            i: {"duration_range_seconds": [seconds - 1, seconds + 1]}
+            for i, seconds in enumerate(values)
+        }
+        choices = []
+        for i, cut in enumerate(cuts):
+            fields[i]["can_end_unit"] = cut != "locked"
+            fields[i]["can_merge_with_next"] = cut != "separate"
+            choices.append([False, True] if cut == "free" else [cut == "separate"])
+        for cap in (9, 10, 12):
+            achievable = set()
+            for splits in product(*choices):
+                points = [0, *(i + 1 for i, split in enumerate(splits) if split), 4]
+                groups = [values[i:j] for i, j in pairwise(points)]
+                if all(sum(group) - len(group) <= cap for group in groups):
+                    upper = sum(min(cap, sum(group) + len(group)) for group in groups)
+                    achievable.update(range(14, upper + 1))
+            for target in range(14, 23):
+                plan = _director_plan(
+                    values, cap=cap, policy="strict", target=target, overrides=fields
+                )
+                assert plan.can_generate == (target in achievable), (cuts, cap, target)
+
+
+@pytest.mark.parametrize("mode", ["fixed", "flexible", "supported_values"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_strict_solution_can_exchange_time_across_a_frozen_unit(mode, reverse):
+    lengths = [6, 5, 2, 4] if not reverse else [4, 2, 6, 5]
+    lock = 2 if not reverse else 1
+    index = 0 if not reverse else 2
+    free = 3 if not reverse else 0
+    frozen = {
+        "id": "locked-result",
+        "revision": 7,
+        "status": "complete",
+        "source_shot_ids": [f"s{lock}"],
+        "source_beat_ids": [f"beat-{lock}"],
+        "provider": "newapi",
+        "model_id": "omni_flash-10s",
+        "operation": "text_to_video",
+        "requested_duration_seconds": 10,
+        "timeline_duration_seconds": 2,
+        "output_asset_id": "keep-asset",
+    }
+    options = {
+        "mode": mode,
+        "cap": 10,
+        "policy": "strict",
+        "protected": [frozen],
+        "overrides": {
+            index: {"duration_range_seconds": [5, 6], "can_end_unit": False},
+            free: {"duration_range_seconds": [4, 5]},
+        },
+    }
+    plan = _director_plan(lengths, target=17, **options)
+    assert plan.can_generate, plan.issues
+    assert plan.timeline_total_duration_seconds == 17
+    left, kept, right = plan.generation_units
+    assert [left.timeline_duration_seconds, right.timeline_duration_seconds] == (
+        [5, 10] if reverse else [10, 5]
+    )
+    assert (
+        kept.id,
+        kept.revision,
+        kept.timeline_duration_seconds,
+        kept.output_asset_id,
+    ) == ("locked-result", 7, 2, "keep-asset")
+    assert right.predecessor_unit_id == kept.id
+    blocked = _director_plan(lengths, target=18, **options)
+    assert not blocked.can_generate and blocked.timeline_total_duration_seconds == 17
+
+
+def test_strict_joint_solution_never_merges_over_a_frozen_shot():
+    frozen = {
+        "id": "locked",
+        "status": "complete",
+        "source_shot_ids": ["s1"],
+        "source_beat_ids": ["beat-1"],
+        "provider": "newapi",
+        "model_id": "omni_flash-10s",
+        "operation": "text_to_video",
+        "requested_duration_seconds": 10,
+        "timeline_duration_seconds": 2,
+    }
+    plan = _director_plan([3, 2, 3], policy="strict", target=8, protected=[frozen])
+    assert plan.can_generate
+    assert _source_shot_groups(plan) == [["s0"], ["s1"], ["s2"]]
+    assert "冻结" in plan.generation_units[0].group_reason
+
+
+def test_strict_partial_regeneration_does_not_subtract_the_frozen_segment_twice():
+    profile = _test_profile_resolver(
+        "video-model-5s-adaptive", "text_to_video", "newapi"
+    ).model_copy(update={"supports_start_frame": True})
+    shots = [
+        _shot(
+            "s0",
+            0,
+            recommended_duration_seconds=2,
+            duration_range_seconds=[2, 2],
+            can_merge_with_next=False,
+        ),
+        _shot("s1", 1, recommended_duration_seconds=8, duration_range_seconds=[6, 9]),
+        _shot("s2", 2, recommended_duration_seconds=4, duration_range_seconds=[3, 5]),
+    ]
+    options = {
+        "storyboard": {"duration_policy": "strict", "shots": shots},
+        "model_id": profile.model_id,
+        "model_profile": profile,
+        "target_duration_seconds": 14,
+        "adaptation_planner": _adaptation_result,
+    }
+    initial = build_generation_plan(**options)
+    assert initial.can_generate
+    retained = [
+        unit.model_copy(update={"status": "complete"})
+        for unit in initial.generation_units[:2]
+    ]
+    resumed = build_generation_plan(**options, protected_units=retained)
+    assert resumed.can_generate and resumed.timeline_total_duration_seconds == 14
+    assert resumed.covered_segment_ids == initial.covered_segment_ids
+    assert [u.id for u in resumed.generation_units] == [
+        u.id for u in initial.generation_units
+    ]
+    assert resumed.generation_units[2].predecessor_unit_id == retained[1].id
+
+
+def test_strict_missing_recommendations_honor_both_ends_of_each_natural_range():
+    ranges = {
+        0: {"duration_range_seconds": [2, 3]},
+        1: {"duration_range_seconds": [2, 5]},
+    }
+    plan = _director_plan([None, None], target=8, policy="strict", overrides=ranges)
+    assert plan.can_generate
+    assert [
+        s.recommended_content_duration_seconds for s in plan.generation_segments
+    ] == [3, 5]
+    impossible = _director_plan(
+        [None, None], target=9, policy="strict", overrides=ranges
+    )
+    assert (
+        not impossible.can_generate and impossible.timeline_total_duration_seconds == 8
+    )

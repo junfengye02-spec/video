@@ -1,9 +1,7 @@
 :root {
-  color: var(--mise-ink, #171717);
-  font-family:
-    ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
-    sans-serif;
-  background: var(--mise-canvas, #fbfbfa);
+  color: var(--color-ink, #1a1d21);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif);
+  background: var(--color-canvas, #f4f5f7);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
 }
@@ -15,8 +13,9 @@
 body {
   margin: 0;
   min-width: 320px;
-  background: var(--mise-canvas, #fbfbfa);
-  line-height: 1.5;
+  background: var(--color-canvas, #f4f5f7);
+  color: var(--color-ink, #1a1d21);
+  line-height: 1.6;
 }
 
 .sr-only {
@@ -51,42 +50,38 @@ button {
   display: inline-flex;
   min-width: 0;
   align-items: center;
-  gap: 8px;
-  color: var(--mise-ink);
+  gap: 9px;
+  color: var(--color-ink, #1a1d21);
   white-space: nowrap;
 }
 
 .mise-logo-mark {
   display: grid;
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
   place-items: center;
-  border-radius: 7px;
-  background: var(--mise-ink);
-  color: #ffffff;
-  font-family: Georgia, "Times New Roman", serif;
-  font-size: 20px;
-  font-style: italic;
-  font-weight: 700;
+  color: var(--color-ink, #1a1d21);
   line-height: 1;
 }
 
 .mise-logo-wordmark {
   display: inline-flex;
   align-items: baseline;
-  gap: 4px;
+  gap: 5px;
   font-size: 15px;
+  letter-spacing: -0.02em;
 }
 
 .mise-logo-wordmark strong {
-  font-weight: 720;
+  font-weight: 650;
 }
 
 .mise-logo-wordmark span {
-  color: var(--mise-muted);
-  font-size: 12px;
-  font-weight: 560;
+  color: var(--color-ink-muted, #68707d);
+  font-size: 13px;
+  font-weight: 450;
+  letter-spacing: -0.01em;
 }
 
 .mise-logo-compact .mise-logo-wordmark {
@@ -99,38 +94,42 @@ button {
   align-items: center;
   justify-content: center;
   border: 1px solid transparent;
-  font-weight: 680;
+  font-weight: 560;
   letter-spacing: 0;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--duration-fast, 140ms) var(--ease-standard, ease),
+    border-color var(--duration-fast, 140ms) var(--ease-standard, ease),
+    color var(--duration-fast, 140ms) var(--ease-standard, ease);
 }
 
 .mise-command {
-  min-height: 42px;
+  min-height: 36px;
   gap: 8px;
-  padding: 0 18px;
-  border-radius: var(--mise-pill);
+  padding: 0 16px;
+  border-radius: var(--radius-pill, 999px);
+  font-size: 13px;
   cursor: pointer;
 }
 
 .mise-command-primary {
-  background: var(--mise-ink);
+  background: var(--color-accent, #1a5fd1);
   color: #ffffff;
 }
 
 .mise-command-primary:hover:not(:disabled) {
-  background: #30302e;
+  background: var(--color-accent-strong, #154ca8);
 }
 
 .mise-command-outline {
-  border-color: var(--mise-line-strong);
-  background: var(--mise-surface);
-  color: var(--mise-ink);
+  border-color: var(--color-line-strong);
+  background: var(--color-surface-raised, #ffffff);
+  color: var(--color-ink, #1a1d21);
 }
 
 .mise-command-outline:hover:not(:disabled),
 .mise-icon-button:hover:not(:disabled) {
-  border-color: var(--mise-line-strong);
-  background: var(--mise-selection);
+  border-color: var(--color-line-strong);
+  background: var(--color-selection);
 }
 
 .mise-command-icon {
@@ -442,8 +441,8 @@ textarea {
 input:focus,
 select:focus,
 textarea:focus {
-  border-color: #168a8f;
-  box-shadow: 0 0 0 3px rgba(22, 138, 143, 0.16);
+  border-color: var(--color-accent, #1a5fd1);
+  box-shadow: 0 0 0 3px var(--color-focus-ring, rgb(26 95 209 / 20%));
 }
 
 .input-with-icon {
@@ -479,20 +478,24 @@ textarea:focus {
 
 .primary-button {
   gap: 8px;
-  min-height: 38px;
-  padding: 0 13px;
-  background: var(--om-primary, #1677ff);
-  color: white;
-  font-weight: 800;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--color-accent, #1a5fd1);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 560;
 }
 
 .secondary-button {
-  min-height: 34px;
-  padding: 0 11px;
-  border: 1px solid #c9d4db;
-  background: var(--om-brand-soft, #e9faf6);
-  color: var(--om-brand-hover, #13a98f);
-  font-weight: 800;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--color-surface-raised, #ffffff);
+  color: var(--color-ink, #1a1d21);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .primary-button:hover:not(:disabled),

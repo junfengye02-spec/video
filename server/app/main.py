@@ -8,7 +8,7 @@ import queue
 import re
 import threading
 import uuid
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -66,6 +66,7 @@ from server.app.generation_units.schemas import (
     GenerationUnitsGenerateRequest,
 )
 from server.app.generation_units.models import VideoGenerationUnit
+from server.app.generation_units.publication import generation_unit_video_asset
 from server.app.generation_units.release_gate import (
     GENERATION_UNITS_CONTRACT_VERSION,
     GenerationUnitsReleaseGateError,
@@ -96,10 +97,10 @@ from server.app.media_files import (
     save_upload_file,
     validate_upload_extension,
 )
-from server.app.media_retention import cleanup_expired_media
 from server.app.mock_runner import update_mock_shot
 from server.app.models import (
     ContinuityPlan,
+    CreativeBrief,
     CreativePlanReviseRequest,
     CreativeWorkflow,
     CredentialFreeRequest,
@@ -121,6 +122,7 @@ from server.app.models import (
 )
 from server.app.openmontage_runner import (
     REFERENCE_IMAGE_EXTENSIONS,
+    preview_generation_unit_request,
     generate_billed_shot as run_single_shot_generation,
     media_matches_aspect_ratio,
     render_short_drama_project,
@@ -154,13 +156,22 @@ from server.app.settings import (
     DEFAULT_PROJECTS_ROOT,
     PUBLIC_DISABLE_GLOBAL_LATEST,
 )
+from server.app.projects.episode_runs import configure_episode_runs
+from server.app.projects.request_images import bind_episode_references, preview_images
+from server.app.lianjing import assess_evidence, storyboard_versions, template_versions
+from server.app.lianjing.router import router as episode_templates_router
+from server.app.lianjing.versions import using_templates
+from server.app.projects.shared_assets import bind_previous_episode_tail, shared_bible, reuse_references
+from server.app.projects.models import EpisodeItem
 from server.app.storyboard_generator import (
     generate_short_drama_storyboard_billed as generate_short_drama_storyboard,
+    merge_revised_storyboard,
 )
 from server.app.storage import ProjectRecoveryRequired, WorkbenchStore
 from server.app.tasks.router import router as task_router
 from server.app.tasks.models import TaskBatch, TaskItem
 from server.app.tasks.resource_images import execute_resource_image
+from server.app.tasks import script_repair
 from server.app.tasks.storyboard_plans import (
     STORYBOARD_PLAN_TASK_TYPE,
     execute_storyboard_plan,
@@ -559,7 +570,7 @@ def _bind_generated_shot_frame(
         "asset_id": str(generated_record["id"]),
         "version": frame_version,
         "status": "ready",
-        "source": "ai_generated",
+        "source": "video_extract" if generated_record.get("source_type") == "video_frame" else "ai_generated",
         "generation_job_id": generated_record.get("generation_job_id"),
     }
     if frame_target == "first":
@@ -1163,7 +1174,9 @@ def _publish_storyboard_plan_result(
             if isinstance(asset, dict) and asset.get("id") not in existing_asset_ids
         ],
     ]
-    result["series_bible"]["project_brief"] = prompt.strip()
+    result["series_bible"]["project_brief"] = prompt
+    if creative_workflow.get("duration_policy"):
+        result["storyboard"]["duration_policy"] = creative_workflow["duration_policy"]
     result["consistency_report"] = evaluate_storyboard_consistency(
         result["series_bible"],
         result["storyboard"],
@@ -1243,6 +1256,7 @@ def _publish_storyboard_plan_result(
             project.id, "creative_workflow.json", creative_workflow
         )
         if task_receipt is not None:
+            task_receipt["plan_token"] = script_repair.plan_token(workbench, project.id)
             workbench.write_artifact(
                 project.id, "storyboard_plan_task.json", task_receipt
             )
@@ -1333,6 +1347,8 @@ def _continuity_video_model(
 
 
 def _creative_target_duration(creative_workflow: dict[str, Any] | None) -> float | None:
+    if (creative_workflow or {}).get("duration_policy") == "director":
+        return None
     brief = (creative_workflow or {}).get("brief")
     value = brief.get("duration_seconds") if isinstance(brief, dict) else None
     try:
@@ -1582,40 +1598,7 @@ def _merge_revised_storyboard(
     generated_storyboard: dict[str, Any],
     updated_at: str,
 ) -> dict[str, Any]:
-    current_by_id = {
-        str(shot.get("id")): shot
-        for shot in current_storyboard.get("shots", [])
-        if isinstance(shot, dict) and shot.get("id")
-    }
-    revised = deepcopy(generated_storyboard)
-    for shot in revised.get("shots", []):
-        if not isinstance(shot, dict):
-            continue
-        previous = current_by_id.get(str(shot.get("id")))
-        if previous is None:
-            shot["output_url"] = None
-            shot["output_path"] = None
-            continue
-        shot["version"] = int(previous.get("version") or 0) + 1
-        shot["status"] = "ready"
-        shot["output_url"] = None
-        shot["output_path"] = None
-        shot["history"] = [
-            *deepcopy(previous.get("history", [])),
-            {
-                "version": shot["version"],
-                "source": "prompt_edit",
-                "prompt": str(shot.get("prompt") or ""),
-                "characters": list(shot.get("characters", [])),
-                "location": shot.get("location"),
-                "props": list(shot.get("props", [])),
-                "asset_ids": list(shot.get("asset_ids", [])),
-                "shot_intent": shot.get("shot_intent"),
-                "shot_language": shot.get("shot_language"),
-                "updated_at": updated_at,
-            },
-        ]
-    return revised
+    return merge_revised_storyboard(current_storyboard, generated_storyboard, updated_at)
 
 
 def _merge_revised_plan(
@@ -1625,6 +1608,7 @@ def _merge_revised_plan(
     generated_series_bible: dict[str, Any],
     generated_storyboard: dict[str, Any],
     affected_sections: list[PlanSectionId],
+    requested_sections: list[PlanSectionId] | None = None,
     planned_asset_ids: set[str],
     updated_at: str,
 ) -> tuple[dict[str, Any], dict[str, Any], set[str]]:
@@ -1638,6 +1622,13 @@ def _merge_revised_plan(
             list(current_series_bible.get("characters", [])),
             list(generated_series_bible.get("characters", [])),
         )
+        # An explicit character revision may update the appearance lock. A
+        # dependent refresh (e.g. worldview) must not silently change identities.
+        if "characters" not in (requested_sections or []):
+            original = {c["id"]: c for c in current_series_bible.get("characters", [])
+                        if c.get("locked") and c.get("id")}
+            revised = [original.pop(c["id"], c) for c in series_bible["characters"]]
+            series_bible["characters"] = [*revised, *original.values()]
     if "sound" in affected:
         series_bible["sound_plan"] = deepcopy(
             generated_series_bible.get("sound_plan", {})
@@ -1668,6 +1659,12 @@ def _merge_revised_plan(
         if "storyboard" in affected
         else deepcopy(current_storyboard)
     )
+    locked = {a["id"]: a for a in current_series_bible.get("assets", [])
+              if a.get("locked") and a.get("id")}
+    if locked:
+        merged = [locked.pop(a.get("id"), a) for a in series_bible["assets"]]
+        series_bible["assets"] = [*merged, *locked.values()]
+        next_planned_ids.update(planned_asset_ids.intersection(locked))
     return series_bible, storyboard, next_planned_ids
 
 
@@ -2722,10 +2719,7 @@ def _production_output_spec(
         "4:3": "1440x1080",
         "3:4": "1080x1440",
     }
-    try:
-        target_duration_seconds = float(brief.get("duration_seconds"))
-    except (TypeError, ValueError):
-        target_duration_seconds = 0
+    target_duration_seconds = _creative_target_duration(workflow) or 0
     native_duration_seconds = 0.0
     for shot in storyboard.get("shots", []):
         if not isinstance(shot, dict):
@@ -3132,38 +3126,7 @@ def _generation_unit_asset_manifest(
         if asset.get("id")
     }
     for unit in units:
-        asset = {
-            "id": unit.output_asset_id,
-            "type": "video",
-            "path": unit.output_path,
-            "source_tool": unit.provider,
-            "scene_id": unit.id,
-            "prompt": "\n".join(
-                str(segment.get("prompt") or "")
-                for segment in unit.prompt_segments_json
-                if isinstance(segment, dict)
-            ),
-            "model": unit.model_id,
-            "cost_usd": 0,
-            "requested_duration_seconds": unit.requested_duration_seconds,
-            "source_duration_seconds": unit.source_duration_seconds,
-            "duration_seconds": unit.source_duration_seconds,
-            "format": "mp4",
-            "provider": unit.provider,
-            "generation_summary": "Generated as one authoritative video generation unit.",
-            "metadata": {
-                "generation_unit_id": unit.id,
-                "source_shot_ids": list(unit.source_shot_ids_json),
-                "source_beat_ids": list(unit.source_beat_ids_json),
-                "source_segment_ids": list(unit.source_segment_ids_json or []),
-                "revision": unit.revision,
-                "provider": unit.provider,
-                "model": unit.model_id,
-                "operation": f"generation_unit:{unit.id}:v{unit.revision}",
-                "active": True,
-                "status": "complete",
-            },
-        }
+        asset = generation_unit_video_asset(unit)
         asset_id = str(unit.output_asset_id or "")
         if not asset_id:
             continue
@@ -3484,7 +3447,7 @@ def _production_snapshot(
         ),
         authoritative_duration_seconds=(
             sum(
-                float(unit.source_duration_seconds or 0)
+                float(unit.timeline_duration_seconds or unit.source_duration_seconds or 0)
                 for unit in generation_unit_state["active_units"]
             )
             if generation_unit_state is not None
@@ -3832,6 +3795,7 @@ class ShortDramaRequest(CredentialFreeRequest):
 
 
 class StoryboardPlanRequest(CredentialFreeRequest):
+    prompt_profile: Literal["standard", "lianjing"] = "standard"
     prompt: str = Field(min_length=1)
     project_type: ProjectType | None = None
     shot_count: int | None = Field(default=None, ge=1, le=60)
@@ -3870,6 +3834,8 @@ class GenerationPlanPreviewRequest(CredentialFreeRequest):
     ] | None = None
     shot_ids: list[str] = Field(min_length=1, max_length=100)
     regenerate_unit_ids: list[str] = Field(default_factory=list, max_length=100)
+    force_cut_after: list[str] = Field(default_factory=list, max_length=99)
+    force_merge_after: list[str] = Field(default_factory=list, max_length=99)
     confirmed_strategy: Literal[
         "accept_model_duration", "accept_longer_duration"
     ] | None = None
@@ -3940,6 +3906,16 @@ def _generation_adaptation_cache_name(cache_key: str) -> str:
     if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
         raise ValueError("video generation adaptation cache key is invalid")
     return f"video_adaptation-{digest[:32]}.json"
+
+
+def _build_versioned_plan(
+    db: Session,
+    frozen: dict[str, str] | None = None,
+    **kwargs: Any,
+) -> tuple[GenerationPlan, dict[str, str]]:
+    # A saved preview must resolve the same adaptation cache on submission.
+    with using_templates(db, frozen):
+        return build_generation_plan(**kwargs), template_versions(13, 14, 16)
 
 
 def _generation_adaptation_cache_loader(
@@ -4060,6 +4036,7 @@ def _write_generation_plan_candidate(
             existing_candidate = None
         if (
             existing_candidate is not None
+            and existing_candidate.request.get("requests") == candidate.request.get("requests")
             and existing_candidate.generation_plan.id == candidate.generation_plan.id
             and existing_candidate.generation_plan.model_dump(mode="json")
             == candidate.generation_plan.model_dump(mode="json")
@@ -4110,6 +4087,31 @@ def _read_generation_plan_candidate(
     return candidate
 
 
+def _generation_unit_previews(
+    workbench: WorkbenchStore,
+    project_id: str,
+    plan: GenerationPlan,
+    storyboard: dict[str, Any],
+    series_bible: dict[str, Any],
+    workflow: dict[str, Any],
+) -> list[dict[str, Any]]:
+    shots = {shot["id"]: shot for shot in storyboard["shots"]}
+    previews = []
+    for unit in plan.generation_units:
+        if unit.status != "planned" or not unit.requested_duration_seconds:
+            continue
+        source = [shots[shot_id] for shot_id in unit.source_shot_ids]
+        previews.append(preview_generation_unit_request(
+            project_dir=workbench.project_dir(project_id),
+            generation_unit=unit.model_dump(mode="json"),
+            source_shots=source,
+            series_bible=series_bible,
+            compiled_prompt=compile_generation_unit_prompt(unit, source, series_bible=series_bible),
+            project_aspect_ratio=(workflow.get("brief") or {}).get("aspect_ratio") or "9:16",
+        ))
+    return previews
+
+
 def _generation_unit_task_request(
     *,
     project_id: str,
@@ -4133,11 +4135,21 @@ def _generation_unit_task_request(
     item_keys = {
         unit.id: f"unit:{unit.id}:v{unit.revision}" for unit in selected
     }
-    plan_positions = {unit.id: index for index, unit in enumerate(plan.generation_units)}
+    units_by_id = {unit.id: unit for unit in plan.generation_units}
     items: list[TaskItemSubmit] = []
     for unit in selected:
-        position = plan_positions[unit.id]
-        previous = plan.generation_units[position - 1] if position > 0 else None
+        previous = units_by_id.get(unit.predecessor_unit_id)
+        if unit.predecessor_unit_id and (
+            previous is None or (
+                previous.id not in item_keys
+                and previous.id not in plan.protected_generation_unit_ids
+            )
+        ):
+            raise GenerationUnitLedgerError(
+                "generation_unit_dependency_invalid",
+                "Generation unit predecessor is missing from the authoritative plan",
+                {"generation_unit_id": unit.id},
+            )
         depends_on = (
             [item_keys[previous.id]]
             if previous is not None and previous.id in item_keys
@@ -4157,10 +4169,10 @@ def _generation_unit_task_request(
         first_continuity = source_shots[0].get("continuity")
         inherits_previous_tail = bool(
             previous is not None
-            and isinstance(first_continuity, dict)
-            and first_continuity.get("mode") == "carry"
-            and first_continuity.get("inherit_previous_tail")
-            and not first_continuity.get("explicit_user_first_frame_asset_id")
+            and not (
+                isinstance(first_continuity, dict)
+                and first_continuity.get("explicit_user_first_frame_asset_id")
+            )
         )
         key = generation_unit_execution_key(
             project_id,
@@ -4326,6 +4338,7 @@ def create_app(
     app.include_router(admin_billing_router)
     app.include_router(admin_video_model_router)
     app.include_router(task_router)
+    app.include_router(episode_templates_router)
     store = WorkbenchStore(projects_root=Path(projects_root), db_path=Path(db_path))
     events = EventBus()
     app.state.store = store
@@ -4792,6 +4805,39 @@ def create_app(
             receipt = store.read_artifact(
                 context.project_id, "storyboard_plan_task.json"
             )
+            repair = context.input_snapshot.get("repair")
+            if repair:
+                pid = context.project_id
+                if receipt and receipt.get("repair_task_id") == context.batch_id:
+                    return PublishOutcome.ALREADY_PUBLISHED
+                if (not receipt or receipt.get("plan_token") != repair["plan_token"]
+                        or script_repair.plan_token(store, pid) != repair["plan_token"]
+                        or receipt.get("repair_attempts", 0) + 1 != repair["attempt"]):
+                    return PublishOutcome.STALE
+                board, _ = _creative_workflow_state(store, pid)
+                bible = store.read_artifact(pid, "series_bible.json")
+                updated = script_repair.improve(
+                    bible["project_brief"], board, result["plan"]["storyboard"], repair["targets"],
+                )
+                with _project_mutation(
+                    db=publish_db, workbench=store, project_id=pid, operation="script_repair",
+                    changed_paths=[*WORKFLOW_ARTIFACT_PATHS, "artifacts/episode_storyboard.json", "artifacts/storyboard_plan_task.json"],
+                    failure_detail="自动修订保存失败",
+                ):
+                    if updated:
+                        store.write_artifact(pid, "episode_storyboard.json", updated)
+                        rewrite_workflow_artifacts(
+                            workbench=store, project_id=pid, storyboard=updated, series_bible=bible,
+                            continuity_plan=store.read_artifact(pid, "continuity_plan.json"),
+                            db=publish_db, **read_workflow_settings(store, pid),
+                        )
+                        project.updated_at = datetime.now(timezone.utc)
+                    store.write_artifact(pid, script_repair.RECEIPT, {
+                        **receipt, "repair_task_id": context.batch_id,
+                        "repair_attempts": repair["attempt"], "repair_stopped": updated is None,
+                        "plan_token": script_repair.plan_token(store, pid),
+                    })
+                return PublishOutcome.PUBLISHED
             if (
                 isinstance(receipt, dict)
                 and receipt.get("task_id") == context.batch_id
@@ -4964,7 +5010,7 @@ def create_app(
             ) from None
         task_worker.notify()
 
-    app.state.media_cleanup_deleted = cleanup_expired_media(Path(projects_root))
+    # Retention belongs to the cleanup worker. A restart must preserve recoverable media.
 
     def get_store() -> WorkbenchStore:
         return app.state.store
@@ -5069,6 +5115,9 @@ def create_app(
             project_id=project_id,
             authorized_project=project,
         )
+        return queue_images(project_id, project, workbench, db, payload)
+
+    def queue_images(project_id, project, workbench, db, payload):
         _require_approved_creative_workflow(workbench, project_id)
         resource_ids = list(payload.resource_ids)
         if len(resource_ids) != len(set(resource_ids)):
@@ -5238,8 +5287,15 @@ def create_app(
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         payload = await parse_json_request(request, ProjectCreateRequest)
+        return create_draft(payload, workbench, current.id, db)
+
+    def create_draft(payload, workbench, owner_id, db, *, reserved_id=None, options=None):
+        if payload.script_aspect_ratio and (
+            not payload.prompt.strip() or payload.project_type != "single_video"
+        ):
+            raise HTTPException(status_code=422, detail="A single episode script is required")
         project = ProjectRepository(db).create(
-            owner_user_id=current.id,
+            owner_user_id=owner_id, project_id=reserved_id,
             title=payload.title,
             mode="short_drama",
             project_type=payload.project_type,
@@ -5264,6 +5320,17 @@ def create_app(
             storyboard = {"shots": []}
             continuity_plan = _default_continuity_plan(payload.project_type)
             creative_workflow = _default_creative_workflow(storyboard)
+            if payload.script_aspect_ratio:
+                creative_workflow.update(
+                    ready_to_confirm=True,
+                    duration_policy=(options or {}).get("duration_policy", "director"),
+                    brief=CreativeBrief(
+                        title=payload.title,
+                        duration_seconds=(options or {}).get("duration_seconds"),
+                        story_outline=payload.prompt.strip()[:6000],
+                        aspect_ratio=payload.script_aspect_ratio,
+                    ).model_dump(),
+                )
             title_source = payload.title_source or (
                 "placeholder"
                 if payload.title in {"\u672a\u547d\u540d\u9879\u76ee", "Untitled project"}
@@ -5402,6 +5469,8 @@ def create_app(
         newapi: NewApiClient = Depends(get_newapi_client),
     ) -> dict[str, Any]:
         payload = await parse_json_request(request, InspirationChatRequest)
+        if "text_model" not in payload.model_fields_set:
+            payload.text_model = settings.newapi_planning_text_model
         attachment_files = _inspiration_attachment_files(
             workbench=workbench,
             project_id=project_id,
@@ -5650,6 +5719,9 @@ def create_app(
         settings: AppSettings = Depends(get_settings),
     ) -> TaskAcceptedResponse:
         payload = await parse_json_request(request, StoryboardPlanRequest)
+        return queue_storyboard(project_id, authorized_project, workbench, db, settings, payload)
+
+    def queue_storyboard(project_id, authorized_project, workbench, db, settings, payload, shared_bible=None):
         current_storyboard, creative_workflow = (
             _require_creative_brief_ready_for_planning(workbench, project_id)
         )
@@ -5715,6 +5787,12 @@ def create_app(
             "narrative_beats": narrative_beats,
             "workflow_token": workflow_token,
         }
+        if payload.prompt_profile == "lianjing":
+            frozen_input["script_ratio"] = creative_workflow["brief"].get("aspect_ratio") or "9:16"
+            if shared_bible:
+                frozen_input["shared_bible"] = shared_bible
+        with using_templates(db):
+            frozen_input["template_versions"] = storyboard_versions(frozen_input.get("script_ratio"))
         canonical = json.dumps(
             {"project_id": project_id, **frozen_input},
             ensure_ascii=False,
@@ -6163,6 +6241,7 @@ def create_app(
                 project_id=project_id,
                 title=authorized_project.title,
                 prompt=revision_prompt,
+                revision=True,
                 model=text_model,
                 shot_count=len(current_storyboard.get("shots", [])),
                 project_type=authorized_project.project_type,
@@ -6220,6 +6299,7 @@ def create_app(
             generated_series_bible=generated_series_bible,
             generated_storyboard=generated_storyboard,
             affected_sections=affected_sections,
+            requested_sections=payload.sections,
             planned_asset_ids=set(locked_workflow.get("planned_asset_ids", [])),
             updated_at=updated_at,
         )
@@ -6316,9 +6396,20 @@ def create_app(
             project_id=project_id,
             authorized_project=authorized_project,
         )
+        return approve_plan(project_id, project, workbench, db)
+
+    def approve_plan(project_id, project, workbench, db, *, auto=False):
         storyboard, workflow = _creative_workflow_state(workbench, project_id)
         if not storyboard.get("shots"):
             raise HTTPException(status_code=409, detail="Storyboard has not been planned")
+        if auto and workflow.get("phase") == "plan_review":
+            sections = workflow["plan_sections"]
+            if any(section["status"] == "changes_requested" for section in sections.values()):
+                raise HTTPException(409, "方案有待修改事项，请先在工作台处理")
+            for section in sections.values():
+                if section["status"] == "pending":
+                    section.update(status="approved", revision=section["revision"] + 1,
+                                   updated_at=datetime.now(timezone.utc).isoformat())
         missing_sections = _missing_plan_sections(workflow)
         if missing_sections:
             raise HTTPException(
@@ -6853,6 +6944,8 @@ def create_app(
             )
             if updated_asset is None:
                 raise HTTPException(status_code=404, detail="Project resource not found")
+            if updated_asset.get("locked"):
+                raise HTTPException(409, "资产已锁定")
             updated_asset["prompt"] = payload.prompt
             updated_asset["version"] = int(updated_asset.get("version") or 1) + 1
             series_bible = workbench.read_artifact(project_id, "series_bible.json")
@@ -7067,6 +7160,8 @@ def create_app(
                 ),
                 None,
             )
+            if previous_shot and previous_shot.get("locked"):
+                raise HTTPException(409, "镜头已锁定")
             previous_version = previous_shot.get("version") if previous_shot else None
             shot = update_mock_shot(storyboard, shot_id, edits=payload.model_dump(exclude_unset=True))
         except KeyError as exc:
@@ -7150,6 +7245,7 @@ def create_app(
                     "target_id": payload.target_id,
                     "mode": payload.mode,
                     "asset_kind": payload.asset_kind,
+                    "reference_purpose": payload.reference_purpose,
                 },
                 billing_job_id=payload.billing_job_id,
             )
@@ -7180,7 +7276,10 @@ def create_app(
         settings: AppSettings = Depends(get_settings),
         newapi: NewApiClient = Depends(get_newapi_client),
     ) -> GenerationPlan:
-        if settings.generation_units_v2 or payload.contract_version is not None:
+        if (
+            settings.generation_units_v2 or payload.contract_version is not None
+            or payload.force_cut_after or payload.force_merge_after
+        ):
             _require_generation_units_v2(
                 db=db,
                 settings=settings,
@@ -7250,7 +7349,8 @@ def create_app(
                     detail={"code": exc.code, "message": exc.message, **exc.details},
                 ) from None
         try:
-            plan = build_generation_plan(
+            plan, adaptation_versions = _build_versioned_plan(
+                db,
                 storyboard=scoped,
                 model_id=payload.video_model,
                 shot_ids=payload.shot_ids,
@@ -7258,6 +7358,8 @@ def create_app(
                 operation=payload.operation,
                 protected_units=protected_units,
                 requested_regeneration_unit_ids=payload.regenerate_unit_ids,
+                force_cut_after=payload.force_cut_after,
+                force_merge_after=payload.force_merge_after,
                 confirmed_strategy=payload.confirmed_strategy,
                 profile_resolver=VideoModelDurationService(db).effective_profile,
                 confirmed_beats=(
@@ -7266,7 +7368,9 @@ def create_app(
                     else None
                 ),
                 series_bible=series_bible,
-                adaptation_planner=_preview_generation_adaptation_planner(
+                adaptation_planner=_cached_generation_adaptation_planner(
+                    workbench=workbench, project_id=project_id, text_model=text_model,
+                ) if newapi is None else _preview_generation_adaptation_planner(
                     workbench=workbench,
                     project_id=project_id,
                     db=db,
@@ -7303,11 +7407,17 @@ def create_app(
                 candidate=GenerationPlanCandidate(
                     request={
                         "contract_version": GENERATION_UNITS_CONTRACT_VERSION,
+                        "adaptation_versions": adaptation_versions,
+                        "requests": _generation_unit_previews(
+                            workbench, project_id, plan, scoped, series_bible, creative_workflow,
+                        ),
                         "provider": "newapi",
                         "video_model": payload.video_model,
                         "operation": payload.operation,
                         "shot_ids": payload.shot_ids,
                         "regenerate_unit_ids": payload.regenerate_unit_ids,
+                        "force_cut_after": payload.force_cut_after,
+                        "force_merge_after": payload.force_merge_after,
                         "confirmed_strategy": payload.confirmed_strategy,
                         "text_model": text_model,
                         "target_duration_seconds": _creative_target_duration(
@@ -7332,6 +7442,29 @@ def create_app(
                     plan.model_dump(mode="json"),
                 )
         return plan
+
+    @app.get("/api/projects/{project_id}/generation-plan/{plan_id}/requests")
+    def preview_generation_requests(
+        project_id: str,
+        plan_id: str,
+        project: Annotated[ProjectRecord, Depends(_require_owned_reader)],
+        workbench: WorkbenchStore = Depends(get_store),
+        db: Session = Depends(get_db),
+        settings: AppSettings = Depends(get_settings),
+    ) -> dict[str, Any]:
+        _require_generation_units_v2(
+            db=db, settings=settings, client_contract_version=GENERATION_UNITS_CONTRACT_VERSION,
+        )
+        if not re.fullmatch(r"[0-9a-f]{64}", plan_id):
+            raise HTTPException(status_code=404, detail="Generation plan not found")
+        candidate = _read_generation_plan_candidate(
+            workbench=workbench, project_id=project_id, plan_id=plan_id,
+        )
+        requests = deepcopy(candidate.request.get("requests", []))
+        if any(row.get("images") for row in requests):
+            bible = workbench.read_artifact(project_id, "series_bible.json") or {}
+            preview_images(project_id, workbench.project_dir(project_id), bible.get("assets") or [], requests)
+        return {"requests": requests}
 
     @app.post(
         "/api/projects/{project_id}/generation-units/generate",
@@ -7375,26 +7508,6 @@ def create_app(
                 raise HTTPException(
                     status_code=409,
                     detail={"code": "idempotency_conflict"},
-                )
-            ledger = GenerationUnitService(db)
-            existing_items = list(
-                db.scalars(
-                    select(TaskItem).where(TaskItem.batch_id == existing.id)
-                )
-            )
-            ledger.attach_task_items(
-                project_id=project_id, task_items=existing_items
-            )
-            db.commit()
-            try:
-                write_generation_execution_snapshot(
-                    workbench=workbench,
-                    snapshot=ledger.snapshot(project_id),
-                )
-            except Exception:
-                generation_unit_logger.exception(
-                    "generation execution snapshot export failed project_id=%s",
-                    project_id,
                 )
             task = task_service.batch_response(existing, include_items=True)
             return TaskAcceptedResponse(
@@ -7449,7 +7562,8 @@ def create_app(
                 storyboard=scoped,
                 selected_shot_ids=shot_ids,
             )
-            current_plan = build_generation_plan(
+            current_plan, _ = _build_versioned_plan(
+                db, request_snapshot.get("adaptation_versions") or {},
                 storyboard=scoped,
                 provider=str(request_snapshot.get("provider") or "newapi"),
                 model_id=str(request_snapshot.get("video_model") or ""),
@@ -7458,6 +7572,8 @@ def create_app(
                 target_duration_seconds=_creative_target_duration(creative_workflow),
                 protected_units=protected_units,
                 requested_regeneration_unit_ids=regeneration_ids,
+                force_cut_after=request_snapshot.get("force_cut_after", []),
+                force_merge_after=request_snapshot.get("force_merge_after", []),
                 confirmed_strategy=request_snapshot.get("confirmed_strategy"),
                 profile_resolver=VideoModelDurationService(db).effective_profile,
                 confirmed_beats=(
@@ -7560,6 +7676,20 @@ def create_app(
                 generation_unit_ids=payload.generation_unit_ids,
                 idempotency_key=payload.idempotency_key,
             )
+            previews = _generation_unit_previews(
+                workbench, project_id, current_plan, scoped, series_bible, creative_workflow,
+            )
+            if request_snapshot.get("requests", previews) != previews:
+                raise GenerationUnitLedgerError(
+                    "generation_plan_stale", "Request attachments or prompt changed after preview",
+                )
+            for item, preview in zip(request_payload.items, previews, strict=True):
+                if preview["error"]:
+                    raise GenerationUnitLedgerError(
+                        preview["error"], "Video request cannot bind required references",
+                        {"generation_unit_id": preview["unit_id"]},
+                    )
+                item.input["request_preview"] = preview
             batch, deduplicated = task_service.submit(
                 owner_user_id=project.owner_user_id,
                 project_id=project_id,
@@ -7576,11 +7706,6 @@ def create_app(
                 status_code=409,
                 detail=_task_conflict_detail(exc),
             ) from None
-        submitted_items = list(
-            db.scalars(select(TaskItem).where(TaskItem.batch_id == batch.id))
-        )
-        ledger.attach_task_items(project_id=project_id, task_items=submitted_items)
-        db.commit()
         try:
             write_generation_execution_snapshot(
                 workbench=workbench,
@@ -8100,6 +8225,9 @@ def create_app(
             project_id=project_id,
             authorized_project=project,
         )
+        return queue_composition(project_id, project, workbench, db, payload)
+
+    def queue_composition(project_id, project, workbench, db, payload):
         _require_approved_creative_workflow(workbench, project_id)
         synchronize_project_video_durations(
             media_store=workbench, project_id=project_id
@@ -8888,5 +9016,224 @@ def create_app(
         bus: EventBus = Depends(get_events),
     ) -> StreamingResponse:
         return StreamingResponse(bus.stream(project_id), media_type="text/event-stream")
+
+    def episode_preflight(db):
+        _require_generation_units_v2(db=db, settings=task_settings(), client_contract_version=2)
+
+    def advance_episode(db, run, row):
+        pid, owner, opts = row.project_id, run.owner_user_id, run.options
+        repo = ProjectRepository(db)
+        if row.stage == "queued":
+            if not repo.get_owned(pid, owner):
+                create_draft(ProjectCreateRequest(
+                    title=row.title, prompt=row.script, script_aspect_ratio=opts["ratio"],
+                ), store, owner, db, reserved_id=pid, options=opts)
+            row.stage = "planning"
+            return
+
+        project = repo.require_owned(pid, owner)
+        if row.task_id:
+            task = db.get(TaskBatch, row.task_id)
+            if not task or task.project_id != pid or task.owner_user_id != owner:
+                raise HTTPException(409, "任务与剧集不匹配")
+            if task.status in {"failed", "partial_failure", "cancelled", "awaiting_payment"}:
+                if row.stage == "review":
+                    store.assert_project_available(pid)
+                    _, workflow = _creative_workflow_state(store, pid)
+                    if workflow.get("phase") == "approved" and not _missing_plan_sections(workflow):
+                        row.task_id = None
+                        return
+                    if task.status != "awaiting_payment":
+                        row.error = "自动修订已停止，请在工作台核对并确认方案后继续"
+                        return
+                if task.status == "awaiting_payment":
+                    row.error = "请检查批次预算和钱包余额" if opts.get("budget_units") is not None else "请检查钱包余额"
+                else:
+                    row.error = "部分任务未完成，请在工作台检查并重试原任务"
+                return
+            if task.status != "complete":
+                return
+            # In-flight workers may still be writing their project journals.
+            store.assert_project_available(pid)
+            row.task_id = None
+            planned = row.stage == "planning"
+            row.stage = {"planning": "review", "review": "review", "images": "preview", "videos": "compose",
+                         "rendering": "complete"}[row.stage]
+            if row.stage == "review":
+                board, _ = _creative_workflow_state(store, pid)
+                issues = board.get("review_issues", [])
+                row.details = {**row.details, "shots": len(board.get("shots", [])),
+                               "review_issues": [i["message"] for i in issues],
+                               "templates": board.get("template_versions", {})}
+                if planned and row.details.get("previous_tail_asset_id"):
+                    repo.require_owned_for_update(pid, owner)
+                    bind_previous_episode_tail(db, store, run, row, board)
+            if row.stage == "complete":
+                row.details = {**row.details, "quality": assess_evidence()}
+            if row.stage == "complete" and not _project_snapshot(store, project).get("final_path"):
+                raise HTTPException(409, "未找到可用成片")
+            return
+
+        store.assert_project_available(pid)
+        settings = task_settings()
+        if row.stage == "planning":
+            existing = db.scalar(select(TaskBatch).where(
+                TaskBatch.project_id == pid, TaskBatch.owner_user_id == owner,
+                TaskBatch.task_type == STORYBOARD_PLAN_TASK_TYPE,
+            ).order_by(TaskBatch.created_at.desc()).limit(1))
+            if existing:
+                row.task_id = existing.id
+                return
+            if row.position:
+                first = db.scalar(select(EpisodeItem).where(
+                    EpisodeItem.run_id == run.id, EpisodeItem.stage != "draft"
+                ).order_by(EpisodeItem.position).limit(1))
+                if first and first.position < row.position and not first.error and first.stage in ("queued", "planning"):
+                    return
+            visible = shared_bible(db, store, run.id, pid)
+            plan = queue_storyboard(pid, project, store, db, settings, StoryboardPlanRequest(
+                prompt_profile="lianjing", prompt=row.script, project_type="single_video",
+                text_model=opts["text_model"], video_model=opts["video_model"], control_end_frames=False,
+            ), shared_bible={**visible, "style_lock": opts["style"], "episode": row.position + 1,
+                             "duration_policy": opts["duration_policy"], "duration_seconds": opts["duration_seconds"]})
+            row.task_id = plan.task_id
+            return
+        if row.stage == "review":
+            if opts["auto"]:
+                project = repo.require_owned_for_update(pid, owner)
+                board, workflow = _creative_workflow_state(store, pid)
+                if workflow.get("phase") != "approved" and any(
+                    script_repair.blocking(issue) for issue in board.get("review_issues", [])
+                ):
+                    if opts.get("auto_repair"):
+                        request = script_repair.submission(store, row, board, workflow, opts["text_model"])
+                        if request:
+                            attempt = request.items[0].input["repair"]["attempt"]
+                            task, _ = TaskService(db, events).submit(
+                                owner_user_id=owner, project_id=pid, request=request,
+                            )
+                            row.task_id = task.id
+                            row.details = {**row.details, "repair_attempts": attempt}
+                            task_worker.notify()
+                            return
+                    row.error = "请在工作台核对原文与对白并确认方案后继续"
+                    return
+                approve_plan(pid, project, store, db, auto=True)
+                row.stage = "images" if opts["references"] else "preview"
+            return
+
+        def resume_stage(key):
+            existing = TaskService(db, events).find_owned_by_idempotency(owner, pid, key)
+            if existing:
+                row.task_id = existing.id
+            return existing is not None
+
+        if row.stage == "images":
+            key = f"episode-assets-{pid}"
+            if resume_stage(key):
+                return
+            project = repo.require_owned_for_update(pid, owner)
+            waiting = set()
+            reused = reuse_references(db, store, run.id, pid, waiting=waiting)
+            if reused:
+                row.details = {**row.details, "reused_assets": [*row.details.get("reused_assets", []), *reused]}
+                project = repo.require_owned_for_update(pid, owner)
+            if waiting:
+                row.details = {**row.details, "waiting_assets": sorted(waiting)}
+                return
+            if "waiting_assets" in row.details:
+                row.details = {k: v for k, v in row.details.items() if k != "waiting_assets"}
+            assets = [a for a in store.read_asset_library(pid) if not a.get("reference_images")]
+            if not assets:
+                row.stage = "preview"
+                return
+            first = assets[0]
+            payload = ImageGenerationRequest(
+                kind=first["kind"], label=first["label"], description=first.get("description") or "",
+                prompt=first.get("prompt") or first.get("description") or first["label"],
+                model=opts["image_model"], resource_ids=[a["id"] for a in assets], idempotency_key=key,
+                size={"1:1": "1024x1024", "9:16": "1024x1536"}.get(opts["ratio"], "1536x1024"),
+            )
+            row.task_id = queue_images(pid, project, store, db, payload).task_id
+            return
+
+        storyboard, _ = _creative_workflow_state(store, pid)
+        shot_ids = [s["id"] for s in storyboard["shots"]]
+        if row.stage == "preview":
+            payload = GenerationPlanPreviewRequest(
+                video_model=opts["video_model"], text_model=opts["text_model"],
+                shot_ids=shot_ids, contract_version=2,
+                **row.details.get("manual_groups", {}),
+            )
+            # Editing a boundary can only use existing adaptation data, never buy a new call.
+            provider = nullcontext(None) if "manual_groups" in row.details else task_newapi(settings)
+            with provider as newapi:
+                plan = preview_generation_plan(pid, payload, project, store, db, settings, newapi)
+                target = plan.target_duration_seconds
+                adopted = plan.timeline_total_duration_seconds
+                # Legacy plans without a target keep the original confirmation policy.
+                within_allowance = target is None or (
+                    adopted is not None and target < adopted and adopted * 10 <= target * 11
+                )
+                if (
+                    plan.requires_confirmation
+                    and opts.get("allow_longer", True)
+                    and opts["duration_policy"] != "strict"
+                    and within_allowance
+                ):
+                    payload.confirmed_strategy = "accept_longer_duration"
+                    plan = preview_generation_plan(pid, payload, project, store, db, settings, newapi)
+            row.details = {
+                **row.details, "plan_id": plan.id, "shots": len(shot_ids),
+                "requested_seconds": plan.native_total_duration_seconds,
+                "timeline_seconds": plan.timeline_total_duration_seconds,
+                "units": [{"id": unit.id, "shots": unit.shot_ids, "scene": unit.scene_id,
+                           "predecessor": unit.predecessor_unit_id, "requested": unit.requested_duration_seconds,
+                           "reason": unit.group_reason,
+                           "timeline": unit.timeline_duration_seconds}
+                          for unit in plan.generation_units if unit.status == "planned"],
+            }
+            if not plan.can_generate or plan.requires_confirmation or not row.details["units"]:
+                row.error = plan.issues[0].message[:300] if plan.issues else "请在工作台确认分组和时长"
+                if (
+                    plan.requires_confirmation
+                    and target is not None and adopted is not None
+                    and plan.issues and plan.issues[0].code == "target_duration_incompatible"
+                ):
+                    direction = "多" if adopted > target else "少"
+                    row.error = (
+                        f"目标 {target:g} 秒，计划采用 {adopted:g} 秒，"
+                        f"比目标{direction} {abs(adopted - target):g} 秒。请在工作台确认时长。"
+                    )
+                return
+            candidate = _read_generation_plan_candidate(workbench=store, project_id=pid, plan_id=plan.id)
+            problem = bind_episode_references(
+                row.details["units"], candidate.request.get("requests", []), storyboard["shots"],
+                store.read_asset_library(pid), required=opts["references"],
+            )
+            if problem:
+                row.error = problem[:300]
+                return
+            row.stage = "requests" if opts.get("review_requests") else "videos"
+            return
+        if row.stage == "videos":
+            key = f"episode-video-{row.details['plan_id']}"
+            if not resume_stage(key):
+                row.task_id = generate_generation_units(pid, GenerationUnitsGenerateRequest(
+                    contract_version=2, generation_plan_id=row.details["plan_id"],
+                    generation_unit_ids=[u["id"] for u in row.details["units"]], idempotency_key=key,
+                ), project, store, db, settings).task_id
+            return
+        if row.stage == "compose":
+            key = f"episode-compose-{pid}"
+            if not resume_stage(key):
+                project = repo.require_owned_for_update(pid, owner)
+                row.task_id = queue_composition(pid, project, store, db, RenderProjectRequest(
+                    selected_shot_ids=shot_ids, render_runtime="ffmpeg", video_model=opts["video_model"],
+                    idempotency_key=key,
+                )).task_id
+            row.stage = "rendering"
+
+    configure_episode_runs(app, task_worker, advance_episode, episode_preflight)
 
     return app

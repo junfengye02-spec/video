@@ -20,9 +20,10 @@ class ProjectRepository:
         title: str,
         mode: str,
         project_type: str,
+        project_id: str | None = None,
     ) -> ProjectRecord:
         record = ProjectRecord(
-            id=uuid.uuid4().hex,
+            id=project_id or uuid.uuid4().hex,
             owner_user_id=owner_user_id,
             title=title,
             mode=mode,

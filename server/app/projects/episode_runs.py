@@ -1,0 +1,452 @@
+"""Durable orchestration. Each stage submits work to the normal, billed task queue."""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Annotated, Literal
+
+from fastapi import Depends, HTTPException
+from pydantic import Field, model_validator
+from sqlalchemy import inspect, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from server.app.auth.dependencies import CurrentUser, require_csrf, require_user
+from server.app.auth.models import User
+from server.app.db.session import get_db
+from server.app.lianjing import require_versions
+from server.app.lianjing.versions import current_versions, using_templates
+from server.app.models import CredentialFreeRequest
+from server.app.projects.episode_export import export_episodes
+from server.app.projects.models import EpisodeItem, EpisodeRun
+from server.app.projects.shared_assets import previous_episode_tail
+from server.app.tasks.models import TaskBatch
+from server.app.tasks.service import TaskService
+from server.app.video_model_profiles import video_model_profile
+
+log = logging.getLogger(__name__)
+
+Current = Annotated[CurrentUser, Depends(require_csrf)]
+Reader = Annotated[CurrentUser, Depends(require_user)]
+Database = Annotated[Session, Depends(get_db)]
+
+
+class EpisodeInput(CredentialFreeRequest):
+    selected: bool = True
+    title: str = Field(min_length=1, max_length=255)
+    script: str = Field(min_length=1, max_length=10000)
+
+
+class ContinueEpisodes(CredentialFreeRequest):
+    positions: list[Annotated[int, Field(strict=True, ge=0, lt=300)]] = Field(min_length=1, max_length=300)
+
+
+class RegroupInput(CredentialFreeRequest):
+    plan_id: str = Field(min_length=1, max_length=128)
+    force_cut_after: list[str] = Field(default_factory=list, max_length=99)
+    force_merge_after: list[str] = Field(default_factory=list, max_length=99)
+
+
+class RunInput(CredentialFreeRequest):
+    project_title: str | None = Field(default=None, max_length=255)
+    idempotency_key: str = Field(min_length=8, max_length=128)
+    episodes: list[EpisodeInput] = Field(min_length=1, max_length=300)
+    style: str = Field(default="", max_length=3000)
+    ratio: Literal["9:16", "16:9", "1:1", "4:3"] = "9:16"
+    duration_policy: Literal["director", "target", "strict"] = "director"
+    duration_seconds: int | None = Field(default=None, ge=1, le=7200)
+    text_model: str = Field(min_length=1, max_length=200)
+    image_model: str = Field(min_length=1, max_length=200)
+    video_model: str = Field(min_length=1, max_length=200)
+    concurrency: int = Field(default=2, ge=1, le=8)
+    budget_units: int | None = Field(default=None, gt=0, le=10**12, strict=True)
+    auto: bool
+    review_requests: bool = False
+    references: bool = True
+    allow_longer: bool = True
+
+    @model_validator(mode="after")
+    def validate_script(self):
+        if self.project_title is not None:
+            self.project_title = self.project_title.strip() or None
+        if not any(e.selected for e in self.episodes):
+            raise ValueError("至少选择一集进行制作")
+        if any(not e.script.strip() or not e.title.strip() for e in self.episodes):
+            raise ValueError("Blank episode")
+        if (self.duration_policy == "director") != (self.duration_seconds is None):
+            raise ValueError("Duration policy does not match target")
+        if any(not m.strip() for m in (self.text_model, self.image_model, self.video_model)):
+            raise ValueError("Blank model")
+        return self
+
+
+def _items(run_id):
+    return select(EpisodeItem).where(EpisodeItem.run_id == run_id).order_by(EpisodeItem.position)
+
+
+def _owned(db, owner, run_id, *, lock=False):
+    query = select(EpisodeRun).where(EpisodeRun.id == run_id, EpisodeRun.owner_user_id == owner)
+    run = db.scalar(query.with_for_update() if lock else query)
+    if run is None:
+        raise HTTPException(404, "Batch not found")
+    return run
+
+
+def _response(db, run):
+    from server.app.wallet.service import episode_run_cost
+    rows = list(db.scalars(_items(run.id)))
+    tasks = {t.id: t for t in db.scalars(select(TaskBatch).where(
+        TaskBatch.owner_user_id == run.owner_user_id,
+        TaskBatch.id.in_([row.task_id for row in rows if row.task_id]),
+    ))}
+    held, spent = episode_run_cost(db, run.id)
+    episodes = []
+    for row in rows:
+        task = tasks.get(row.task_id)
+        episodes.append({
+            "title": row.title, "project_id": None if row.stage in ("draft", "queued") else row.project_id,
+            "stage": row.stage, "error": row.error, "task_id": row.task_id,
+            "completed": task.completed_items if task else 0, "total": task.total_items if task else 0,
+            "task_status": task.status if task else None, **row.details,
+        })
+    return {"id": run.id, "status": run.status, "episodes": episodes, "spent_units": spent,
+            "held_units": held, "budget_units": run.options.get("budget_units"), "auto": run.options["auto"],
+            "review_requests": run.options.get("review_requests", False),
+            "video_model": run.options["video_model"], "created_at": run.created_at}
+
+
+def configure_episode_runs(app, worker, advance, preflight):
+    wake, stop = threading.Event(), threading.Event()
+
+    @app.post("/api/episode-runs", status_code=202)
+    def start(payload: RunInput, current: Current, db: Database):
+        # Preserve the original start key for clients that omit the new title.
+        inputs = payload.model_dump(exclude={"project_title"} if payload.project_title is None else set())
+        for episode in inputs["episodes"]:
+            if episode["selected"]:
+                episode.pop("selected")
+        fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        find = select(EpisodeRun).where(EpisodeRun.owner_user_id == current.id,
+                                        EpisodeRun.idempotency_key == payload.idempotency_key)
+        run = db.scalar(find)
+        if run is None:
+            if payload.auto:
+                preflight(db)
+            run = EpisodeRun(id=uuid.uuid4().hex, owner_user_id=current.id,
+                             idempotency_key=payload.idempotency_key, fingerprint=fingerprint,
+                             options={**payload.model_dump(exclude={"episodes", "idempotency_key"}),
+                                      "auto_repair": payload.auto,
+                                      "template_versions": current_versions(db)},
+                             status="running")
+            try:
+                db.add(run)
+                db.flush()
+                for index, episode in enumerate(payload.episodes):
+                    db.add(EpisodeItem(project_id=uuid.uuid4().hex, run_id=run.id,
+                                       position=index, stage="queued" if episode.selected else "draft",
+                                       title=episode.title, script=episode.script))
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                run = db.scalar(find)
+                if run is None:
+                    raise
+        # A retry of an older request may have relied on the former False default.
+        if "allow_longer" not in payload.model_fields_set and run.options.get("allow_longer") is False:
+            inputs["allow_longer"] = False
+            fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        if run.fingerprint != fingerprint:
+            raise HTTPException(409, "Start key already used for a different script or configuration")
+        wake.set()
+        return _response(db, run)
+
+    @app.get("/api/episode-runs")
+    def history(current: Reader, db: Database):
+        rows = db.execute(
+            select(
+                EpisodeRun.id, EpisodeRun.status, EpisodeRun.created_at, EpisodeRun.updated_at,
+                EpisodeRun.options["project_title"].as_string().label("project_title"),
+                EpisodeItem.title, EpisodeItem.stage, EpisodeItem.project_id,
+            )
+            .join(EpisodeItem, EpisodeItem.run_id == EpisodeRun.id)
+            .where(EpisodeRun.owner_user_id == current.id)
+            .order_by(EpisodeRun.created_at.desc(), EpisodeRun.id, EpisodeItem.position)
+        )
+        runs = {}
+        for row in rows:
+            if row.id not in runs:
+                runs[row.id] = {
+                    "id": row.id,
+                    "title": row.project_title or re.sub(r"\s*·\s*第\s*1\s*集\s*$", "", row.title) or row.title,
+                    "status": row.status,
+                    "created_at": row.created_at,
+                    "updated_at": row.updated_at,
+                    "episode_count": 0,
+                    "completed_count": 0,
+                    "project_ids": [],
+                }
+            item = runs[row.id]
+            item["episode_count"] += 1
+            item["completed_count"] += int(row.stage == "complete")
+            if row.stage != "draft":
+                item["project_ids"].append(row.project_id)
+        return {"runs": list(runs.values())}
+
+    @app.get("/api/episode-runs/{run_id}/export")
+    def export(run_id: str, current: Reader, db: Database):
+        return export_episodes(db, app.state.store, _owned(db, current.id, run_id))
+
+    @app.get("/api/episode-runs/{run_id}")
+    def detail(run_id: str, current: Reader, db: Database):
+        return _response(db, _owned(db, current.id, run_id))
+
+    @app.post("/api/episode-runs/{run_id}/episodes/{position}/prioritize", status_code=202)
+    def prioritize_episode(run_id: str, position: int, current: Current, db: Database):
+        run = _owned(db, current.id, run_id, lock=True)
+        episode = db.scalar(_items(run_id).where(EpisodeItem.position == position))
+        if not episode:
+            raise HTTPException(404, "Episode not found")
+        changed = db.execute(
+            update(EpisodeItem).where(
+                EpisodeItem.project_id == episode.project_id,
+                EpisodeItem.stage == "queued", EpisodeItem.task_id.is_(None), EpisodeItem.error.is_(None),
+                select(EpisodeRun.id).where(
+                    EpisodeRun.id == run_id, EpisodeRun.owner_user_id == current.id,
+                    EpisodeRun.status.in_(("running", "paused")),
+                ).exists(),
+            ).values(details={**episode.details, "priority": True})
+        )
+        if not changed.rowcount:
+            raise HTTPException(409, "仅可优先安排已选且尚未开始的分集")
+        db.commit()
+        wake.set()
+        return _response(db, run)
+
+    @app.post("/api/episode-runs/{run_id}/episodes/{position}/start", status_code=202)
+    def start_episode(
+        run_id: str, position: int,
+        current: Current, db: Database, inherit_previous_tail: bool = False,
+    ):
+        return activate_drafts(run_id, [position], current, db, inherit_previous_tail)
+
+    @app.post("/api/episode-runs/{run_id}/episodes/start", status_code=202)
+    def start_episodes(run_id: str, payload: ContinueEpisodes, current: Current, db: Database):
+        return activate_drafts(run_id, payload.positions, current, db, False)
+
+    def activate_drafts(run_id, positions, current, db, inherit_previous_tail):
+        run = _owned(db, current.id, run_id, lock=True)
+        episodes = list(db.scalars(_items(run_id).where(EpisodeItem.position.in_(positions))))
+        if len(episodes) != len(positions):
+            raise HTTPException(404, "Episode not found")
+        if run.status != "complete" or any(row.stage != "draft" for row in episodes):
+            raise HTTPException(409, "仅可在已选集全部完成后开始待制作集")
+        preflight(db)
+        if inherit_previous_tail:
+            episode = episodes[0]
+            profile = video_model_profile(run.options["video_model"], "image_to_video", db=db)
+            if profile.verification_status != "verified" or not profile.supports_start_frame:
+                raise HTTPException(409, "当前模型未验证首帧输入，无法接力")
+            asset, _ = previous_episode_tail(db, app.state.store, run, episode)
+            episode.details = {**episode.details, "previous_tail_asset_id": asset.id}
+        # The conditional write also fences competing starts on SQLite, where
+        # SELECT FOR UPDATE cannot lock the parent row.
+        unfinished = select(EpisodeItem.project_id).where(
+            EpisodeItem.run_id == run_id, EpisodeItem.stage.not_in(("complete", "draft")),
+        ).exists()
+        claimed = db.execute(update(EpisodeRun).where(
+            EpisodeRun.id == run_id, EpisodeRun.owner_user_id == current.id,
+            EpisodeRun.status == "complete", ~unfinished,
+        ).values(status="running").execution_options(synchronize_session=False))
+        if not claimed.rowcount:
+            raise HTTPException(409, "已有制作中的剧集")
+        changed = db.execute(update(EpisodeItem).where(
+            EpisodeItem.run_id == run_id, EpisodeItem.position.in_(positions),
+            EpisodeItem.stage == "draft",
+        ).values(stage="queued").execution_options(synchronize_session="fetch"))
+        if changed.rowcount != len(positions):
+            db.rollback()
+            raise HTTPException(409, "待制作集已变更，请刷新后再提交")
+        db.commit()
+        db.refresh(run)
+        wake.set()
+        return _response(db, run)
+
+    @app.post("/api/episode-runs/{run_id}/episodes/{position}/regroup")
+    def regroup(run_id: str, position: int, payload: RegroupInput, current: Current, db: Database):
+        run = _owned(db, current.id, run_id, lock=True)
+        if run.status not in ("requests", "attention") or not run.options.get("review_requests"):
+            raise HTTPException(409, "只可调整尚未确认的视频请求")
+        row = db.scalar(_items(run_id).where(EpisodeItem.position == position))
+        if not row:
+            raise HTTPException(404, "Episode not found")
+        if row.stage != "requests" or row.task_id or row.details.get("plan_id") != payload.plan_id:
+            raise HTTPException(409, "方案已更新或已提交，请先刷新")
+        preflight(db)
+        frozen = run.options.get("template_versions")
+        # Preview can commit ledger backfill. Never attach a tentative edit to the live row.
+        candidate = EpisodeItem(
+            project_id=row.project_id, run_id=run_id, position=position, stage="preview",
+            details={**row.details, "manual_groups": payload.model_dump(exclude={"plan_id"})},
+        )
+        with using_templates(db, frozen or {}):
+            require_versions(frozen)
+            advance(db, run, candidate)
+        if candidate.stage != "requests" or candidate.error:
+            raise HTTPException(409, candidate.error or "无法应用当前分组")
+        changed = db.execute(update(EpisodeItem).where(
+            EpisodeItem.run_id == run_id, EpisodeItem.position == position,
+            EpisodeItem.stage == "requests", EpisodeItem.task_id.is_(None),
+            EpisodeItem.details["plan_id"].as_string() == payload.plan_id,
+            select(EpisodeRun.id).where(
+                EpisodeRun.id == run_id, EpisodeRun.owner_user_id == current.id,
+                EpisodeRun.status.in_(("requests", "attention")),
+            ).exists(),
+        ).values(details=candidate.details).execution_options(synchronize_session=False))
+        if not changed.rowcount:
+            raise HTTPException(409, "方案已更新或已提交，请先刷新")
+        db.commit()
+        db.refresh(row)
+        return _response(db, run)
+
+    @app.post("/api/episode-runs/{run_id}/{action}")
+    def control(run_id: str, action: Literal["pause", "resume", "cancel", "review", "auto", "confirm"],
+                current: Current, db: Database, expected_plans: list[str] | None = None):
+        run = _owned(db, current.id, run_id, lock=True)
+        if run.status in ("complete", "cancelled"):
+            raise HTTPException(409, "Batch is closed")
+        if action == "confirm":
+            pending = list(db.scalars(_items(run_id).where(
+                EpisodeItem.stage == "requests"
+            ).with_for_update().execution_options(populate_existing=True)))
+            if run.status not in ("requests", "attention") or not pending:
+                raise HTTPException(409, "没有待确认的视频请求")
+            check_snapshot = expected_plans is not None or any("manual_groups" in r.details for r in pending)
+            if check_snapshot and expected_plans != [r.details.get("plan_id") for r in pending]:
+                raise HTTPException(409, "待审方案已变化，请刷新核对后再确认")
+            preflight(db)
+            for item in pending:
+                changed = db.execute(update(EpisodeItem).where(
+                    EpisodeItem.project_id == item.project_id, EpisodeItem.stage == "requests",
+                    EpisodeItem.details["plan_id"].as_string() == item.details["plan_id"],
+                ).values(stage="videos").execution_options(synchronize_session=False))
+                if not changed.rowcount:
+                    db.rollback()
+                    raise HTTPException(409, "待审方案已变化，请刷新核对后再确认")
+                db.expire(item)
+            run.status = "running"
+        if action in ("review", "auto"):
+            if action == "auto":
+                preflight(db)
+            run.options = {**run.options, "auto": action == "auto"}
+        if action == "cancel":
+            run.status = "cancelled"
+            TaskService(db).cancel_pending_episode_tasks(run.id)
+        elif action == "pause":
+            run.status = "paused"
+        elif action in ("resume", "auto"):
+            # Reconcile the original tasks. Never manufacture a replacement paid attempt.
+            db.execute(update(EpisodeItem).where(EpisodeItem.run_id == run.id).values(error=None))
+            run.status = "running"
+        db.commit()
+        wake.set()
+        return _response(db, run)
+
+    def tick(run_id):
+        token = uuid.uuid4().hex
+        now = datetime.now(timezone.utc).replace(tzinfo=None)  # noqa: UP017
+        with worker.session_factory() as db:
+            claimed = db.execute(update(EpisodeRun).where(
+                EpisodeRun.id == run_id, EpisodeRun.status == "running",
+                or_(EpisodeRun.lease_until.is_(None), EpisodeRun.lease_until < now),
+            ).values(lease=token, lease_until=now + timedelta(minutes=10)))
+            db.commit()
+            if not claimed.rowcount:
+                return
+            run = db.get(EpisodeRun, run_id)
+            rows = list(db.scalars(_items(run_id)))
+            active = [r for r in rows if r.stage not in ("draft", "complete", "queued", "requests") and not r.error
+                      and (r.stage != "review" or run.options["auto"])]
+            queued = [r for r in rows if r.stage == "queued" and not r.error]
+            # Only fill free slots. Keep the first selected episode as the
+            # series-bible source, then preserve episode order within each tier.
+            first = next((r for r in rows if r.stage != "draft"), None)
+            queued.sort(key=lambda r: (r is not first, not r.details.get("priority")))
+            ids = [r.project_id for r in (active + queued)[:run.options["concurrency"]]]
+        for pid in ids:
+            with worker.session_factory() as db:
+                run = db.get(EpisodeRun, run_id)
+                if run.lease != token or run.status != "running" or stop.is_set():
+                    break
+                row = db.get(EpisodeItem, pid)
+                try:
+                    user = db.get(User, run.owner_user_id)
+                    if user is None or user.status != "active":
+                        raise HTTPException(403, "Account unavailable")
+                    frozen = run.options.get("template_versions")
+                    with using_templates(db, frozen or {}):
+                        require_versions(frozen)
+                        advance(db, run, row)
+                        if row.stage != "queued" and row.details.get("priority"):
+                            row.details = {k: v for k, v in row.details.items() if k != "priority"}
+                    db.commit()
+                except Exception as exc:
+                    db.rollback()
+                    detail = exc.detail if isinstance(exc, HTTPException) else None
+                    if isinstance(detail, dict):
+                        detail = detail.get("message") or detail.get("code")
+                    if not detail:
+                        log.exception("Failed episode step %s", pid)
+                    row.error = str(detail or "步骤执行失败，请查看工作台")[:300]
+                    db.commit()
+        with worker.session_factory() as db:
+            run = db.scalar(select(EpisodeRun).where(EpisodeRun.id == run_id,
+                                                      EpisodeRun.lease == token).with_for_update())
+            if not run:
+                return
+            rows = list(db.scalars(_items(run_id)))
+            if run.status == "running" and all(
+                r.error or r.stage in ("draft", "complete", "requests") or (r.stage == "review" and not run.options["auto"])
+                for r in rows
+            ):
+                run.status = ("attention" if any(r.error for r in rows) else
+                              "requests" if any(r.stage == "requests" for r in rows) else
+                              "review" if any(r.stage == "review" for r in rows) else "complete")
+            run.lease = run.lease_until = None
+            db.commit()
+
+    def loop():
+        while not stop.is_set():
+            try:
+                with worker.session_factory() as db:
+                    ids = list(db.scalars(select(EpisodeRun.id).where(
+                        EpisodeRun.status == "running").order_by(EpisodeRun.updated_at)))
+                for run_id in ids:
+                    if stop.is_set():
+                        return
+                    tick(run_id)
+            except Exception:
+                log.exception("Could not advance episode runs")
+            wake.wait(1)
+            wake.clear()
+
+    def startup():
+        with worker.session_factory() as db:
+            if not inspect(db.get_bind()).has_table("episode_runs"):
+                return
+        stop.clear()
+        app.state.episode_thread = threading.Thread(target=loop, name="episode-runs", daemon=True)
+        app.state.episode_thread.start()
+
+    def shutdown():
+        stop.set()
+        wake.set()
+        if hasattr(app.state, "episode_thread"):
+            app.state.episode_thread.join(timeout=30)
+
+    app.router.add_event_handler("startup", startup)
+    app.router.add_event_handler("shutdown", shutdown)

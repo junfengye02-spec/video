@@ -4,12 +4,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from server.app.billing.models import GenerationJob
+from server.app.projects.models import EpisodeCharge, EpisodeItem, EpisodeRun
 from server.app.wallet.models import WalletAccount, WalletEntry, WalletHold
 
 
@@ -107,6 +108,39 @@ def _insert_credit_entry_once(
     return db.scalar(statement) == entry_id
 
 
+def episode_run_cost(db: Session, run_id: str) -> tuple[int, int]:
+    jobs = select(EpisodeCharge.job_id).where(EpisodeCharge.run_id == run_id)
+    held = db.scalar(select(func.sum(WalletHold.amount_units)).where(
+        WalletHold.job_id.in_(jobs), WalletHold.status == "active"))
+    consumed = db.scalar(select(func.sum(WalletEntry.amount_units)).where(
+        WalletEntry.source_type == "generation_job", WalletEntry.source_id.in_(jobs),
+        WalletEntry.kind == "consume"))
+    return held or 0, -(consumed or 0)
+
+
+def _within_episode_budget(db: Session, job: GenerationJob, delta: int) -> bool:
+    # All holds for an owner's runs serialize on the wallet row locked by the caller.
+    if delta <= 0:
+        return True
+    link = db.get(EpisodeCharge, job.id)
+    if link:
+        run = db.get(EpisodeRun, link.run_id)
+    else:
+        run = db.scalar(select(EpisodeRun).join(EpisodeItem).where(
+            EpisodeItem.project_id == job.project_id, EpisodeRun.owner_user_id == job.user_id,
+            EpisodeRun.status.not_in(("complete", "cancelled")),
+        ))
+    if not run:
+        return True
+    # Uncapped runs still need the charge link for settlement and exports.
+    limit = run.options.get("budget_units")
+    if limit is not None and sum(episode_run_cost(db, run.id)) + delta > limit:
+        return False
+    if link is None:
+        db.add(EpisodeCharge(run_id=run.id, job_id=job.id))
+    return True
+
+
 def create_hold(
     db: Session,
     *,
@@ -147,6 +181,8 @@ def create_hold(
     if wallet is None or wallet.balance_units - wallet.held_units < amount_units:
         raise InsufficientBalance("wallet has insufficient available units")
 
+    if not _within_episode_budget(db, job, amount_units):
+        raise InsufficientBalance("episode budget exceeded")
     wallet.held_units += amount_units
     hold = WalletHold(
         id=uuid.uuid4().hex,
@@ -193,7 +229,7 @@ def resize_active_hold(
         raise WalletNotFound(f"wallet not found for user {job.user_id}")
 
     delta = amount_units - hold.amount_units
-    if delta > wallet.balance_units - wallet.held_units:
+    if delta > wallet.balance_units - wallet.held_units or not _within_episode_budget(db, job, delta):
         return "insufficient_funds"
 
     hold.amount_units = amount_units
@@ -276,7 +312,9 @@ def capture_hold(
         raise WalletNotFound(f"wallet not found for user {job.user_id}")
 
     other_held_units = wallet.held_units - hold.amount_units
-    if wallet.balance_units - amount_units < other_held_units:
+    if wallet.balance_units - amount_units < other_held_units or not _within_episode_budget(
+        db, job, amount_units - hold.amount_units
+    ):
         return "payment_required"
 
     wallet.held_units = other_held_units

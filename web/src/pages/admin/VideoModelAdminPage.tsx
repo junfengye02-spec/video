@@ -15,6 +15,10 @@ import {
   listAdminVideoModels,
   updateAdminVideoModelDuration,
   type AdminVideoModelCatalog,
+  type DurationMode,
+  type DurationRule,
+  type Operation,
+  type OperationRule,
   type AdminVideoModelDurationItem,
 } from "../../features/admin/videoModels";
 import { detectLocale, getStrings } from "../../i18n";
@@ -23,7 +27,8 @@ import styles from "./VideoModelAdminPage.module.css";
 
 interface PendingChange {
   item: AdminVideoModelDurationItem;
-  duration: number;
+  rule: ParsedRule;
+  draft: Draft;
   reason: string;
 }
 
@@ -38,15 +43,61 @@ function durationFromText(value: string): number | null {
   return Number.isFinite(duration) && duration > 0 ? duration : null;
 }
 
-function durationText(value: number): string {
-  return String(value);
+type Scope = "base" | Operation;
+const scopes: Scope[] = ["base", "text_to_video", "image_to_video", "first_last_frame_to_video", "extend"];
+type ParsedRule = DurationRule & { call_duration_seconds: number };
+type Draft = {
+  scope: Scope; mode: DurationMode; fixed: string; values: string;
+  minimum: string; maximum: string; step: string;
+  verification: OperationRule["verification_status"]; shots: string; refs: string;
+  startFrame: boolean; endFrame: boolean; multi: boolean;
+};
+
+function initialDraft(item: AdminVideoModelDurationItem, scope: Scope = "base"): Draft {
+  const operation = scope === "base" ? undefined : item.operation_rules?.[scope];
+  const rule = operation ?? item;
+  return {
+    scope, mode: rule.duration_mode ?? "fixed",
+    fixed: String(rule.call_duration_seconds ?? ""), values: rule.supported_duration_seconds?.join(", ") ?? "",
+    minimum: String(rule.min_duration_seconds ?? ""), maximum: String(rule.max_duration_seconds ?? ""),
+    step: String(rule.step_duration_seconds ?? 1),
+    verification: operation?.verification_status ?? "pending",
+    shots: String(operation?.max_narrative_beats_per_unit ?? 1), refs: String(operation?.max_reference_images ?? ""),
+    startFrame: !!operation?.supports_start_frame, endFrame: !!operation?.supports_end_frame,
+    multi: !!operation?.supports_multi_shot_prompt,
+  };
+}
+
+function parsedRule(draft: Draft): ParsedRule | null {
+  const { mode, minimum, maximum, step, values } = draft;
+  if (draft.scope !== "base" && (!Number.isInteger(+draft.shots) || +draft.shots < 1 ||
+      (draft.refs && (!Number.isInteger(+draft.refs) || +draft.refs < 1)))) return null;
+  if (mode === "flexible") {
+    if (![minimum, maximum, step].every(durationFromText) || +minimum > +maximum) return null;
+    return { duration_mode: mode, min_duration_seconds: +minimum, max_duration_seconds: +maximum,
+      step_duration_seconds: +step, call_duration_seconds: +maximum };
+  }
+  if (mode === "supported_values") {
+    const entries = values.split(/[,，]/);
+    if (!entries.every(durationFromText)) return null;
+    const durations = [...new Set(entries.map(Number))].sort((a, b) => a - b);
+    return { duration_mode: mode, supported_duration_seconds: durations, call_duration_seconds: Math.max(...durations) };
+  }
+  const seconds = durationFromText(draft.fixed);
+  return seconds ? { call_duration_seconds: seconds } : null;
+}
+
+function describe(rule: DurationRule & { call_duration_seconds: number | null }, copy: ReturnType<typeof getStrings>["adminVideoModels"]) {
+  if (rule.duration_mode === "flexible") return `${rule.min_duration_seconds}–${rule.max_duration_seconds}s · ${copy.step} ${rule.step_duration_seconds}s`;
+  if (rule.duration_mode === "supported_values") return rule.supported_duration_seconds?.map(copy.durationValue).join(" / ") ?? "";
+  return rule.call_duration_seconds === null ? copy.durationUnconfigured : copy.durationValue(rule.call_duration_seconds);
 }
 
 export function VideoModelAdminPage() {
   const locale = detectLocale(typeof navigator === "undefined" ? null : navigator.language);
   const copy = getStrings(locale).adminVideoModels;
   const [catalog, setCatalog] = useState<AdminVideoModelCatalog | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -69,7 +120,7 @@ export function VideoModelAdminPage() {
       setCatalog(response);
       setDrafts(Object.fromEntries(response.models.map((item) => [
         item.model_id,
-        item.call_duration_seconds === null ? "" : durationText(item.call_duration_seconds),
+        initialDraft(item),
       ])));
       return response;
     } catch (caught) {
@@ -98,8 +149,9 @@ export function VideoModelAdminPage() {
   }, [catalog, query]);
 
   function requestSave(item: AdminVideoModelDurationItem, opener: HTMLButtonElement) {
-    const duration = durationFromText(drafts[item.model_id] ?? "");
-    if (duration === null) {
+    const draft = drafts[item.model_id];
+    const rule = parsedRule(draft);
+    if (!rule) {
       setError(copy.invalidDuration);
       return;
     }
@@ -107,7 +159,7 @@ export function VideoModelAdminPage() {
     setError(null);
     setNotice(null);
     setConfirmationError(null);
-    setConfirmation({ item, duration, reason: "" });
+    setConfirmation({ item, rule, draft, reason: "" });
   }
 
   async function confirmSave(event: FormEvent<HTMLFormElement>) {
@@ -117,8 +169,19 @@ export function VideoModelAdminPage() {
     setSavingModelId(pending.item.model_id);
     setConfirmationError(null);
     try {
+      const { item, rule, draft } = pending;
+      const operations = { ...item.operation_rules };
+      if (draft.scope !== "base") {
+        operations[draft.scope] = {
+          ...rule, verification_status: draft.verification,
+          max_narrative_beats_per_unit: +draft.shots, max_reference_images: +draft.refs || null,
+          supports_start_frame: draft.startFrame, supports_end_frame: draft.endFrame,
+          supports_multi_shot_prompt: draft.multi,
+        };
+      }
       const saved = await updateAdminVideoModelDuration(pending.item.model_id, {
-        call_duration_seconds: pending.duration,
+        ...(draft.scope === "base" ? rule : parsedRule(initialDraft(item)) ?? rule),
+        ...(Object.keys(operations).length ? { operation_rules: operations } : {}),
         expected_version: pending.item.version ?? 0,
         reason: pending.reason.trim(),
       });
@@ -130,7 +193,7 @@ export function VideoModelAdminPage() {
       } : current);
       setDrafts((current) => ({
         ...current,
-        [saved.model_id]: durationText(saved.call_duration_seconds ?? pending.duration),
+        [saved.model_id]: initialDraft({ ...item, ...saved }, draft.scope),
       }));
       setConfirmation(null);
       setNotice(copy.success(saved.model_id, saved.version ?? (pending.item.version ?? 0) + 1));
@@ -263,10 +326,12 @@ export function VideoModelAdminPage() {
           ) : (
             <ul className={styles.modelList} aria-label={copy.modelListLabel}>
               {visibleModels.map((item) => {
-                const draft = drafts[item.model_id] ?? "";
-                const duration = durationFromText(draft);
-                const invalid = duration === null;
-                const unchanged = duration !== null && duration === item.call_duration_seconds;
+                const draft = drafts[item.model_id] ?? initialDraft(item);
+                const change = (patch: Partial<Draft>) => setDrafts((current) => ({
+                  ...current, [item.model_id]: { ...draft, ...patch },
+                }));
+                const invalid = !parsedRule(draft);
+                const unchanged = JSON.stringify(draft) === JSON.stringify(initialDraft(item, draft.scope));
                 const saving = savingModelId === item.model_id;
                 const deleting = deletingModelId === item.model_id;
                 const validationId = `duration-error-${item.model_id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
@@ -292,9 +357,7 @@ export function VideoModelAdminPage() {
                     <dl className={styles.modelFacts}>
                       <div>
                         <dt>{copy.currentDurationLabel}</dt>
-                        <dd>{item.call_duration_seconds === null
-                          ? copy.durationUnconfigured
-                          : copy.durationValue(item.call_duration_seconds)}</dd>
+                        <dd>{describe(item, copy)}</dd>
                       </div>
                       <div>
                         <dt>{copy.versionLabel}</dt>
@@ -311,6 +374,42 @@ export function VideoModelAdminPage() {
                     </dl>
 
                     <div className={styles.editor}>
+                      <fieldset className={styles.rules} disabled={saving}>
+                        <label>{copy.scope}
+                          <select aria-label={item.model_id + " · " + copy.scope} value={draft.scope}
+                            onChange={(e) => change(initialDraft(item, e.target.value as Scope))}>
+                            {scopes.map((key) => <option key={key} value={key}>{copy[key]}</option>)}
+                          </select>
+                        </label>
+                        <label>{copy.mode}
+                          <select aria-label={item.model_id + " · " + copy.mode} value={draft.mode}
+                            onChange={(e) => change({ mode: e.target.value as DurationMode })}>
+                            {(["fixed","flexible","supported_values"] as const).map((key) =>
+                              <option key={key} value={key}>{copy[key]}</option>)}
+                          </select>
+                        </label>
+                        {draft.scope !== "base" && <>
+                          <label>{copy.verification}
+                            <select value={draft.verification} onChange={(e) => change({ verification: e.target.value as Draft["verification"] })}>
+                              {(["pending","verified","unsupported"] as const).map((key) =>
+                                <option key={key} value={key}>{copy[key]}</option>)}
+                            </select>
+                          </label>
+                          {(["shots","refs"] as const).map((key) => <label key={key}>{copy[key]}
+                            <input type="number" min="1" value={draft[key]} onChange={(e) => change({ [key]: e.target.value })}/>
+                          </label>)}
+                          {(["multi","startFrame","endFrame"] as const).map((key) => <label key={key}>
+                            <input type="checkbox" checked={draft[key]} onChange={(e) => change({ [key]: e.target.checked })}/>{copy[key]}
+                          </label>)}
+                        </>}
+                      </fieldset>
+                      {draft.mode === "flexible" ? <fieldset className={styles.rules} disabled={saving}>
+                        {(["minimum","maximum","step"] as const).map((key) => <label key={key}>{copy[key]}
+                          <input type="number" min="0" step="any" value={draft[key]} onChange={(e) => change({ [key]: e.target.value })}/>
+                        </label>)}
+                      </fieldset> : draft.mode === "supported_values" ?
+                        <label>{copy.values}<input className={styles.values} value={draft.values} disabled={saving}
+                          placeholder="5, 10" onChange={(e) => change({ values: e.target.value })}/></label> :
                       <label htmlFor={`duration-${validationId}`}>
                         {copy.durationInputLabel(item.model_id)}
                         <span className={styles.durationInput}>
@@ -321,20 +420,17 @@ export function VideoModelAdminPage() {
                             min="0"
                             step="any"
                             inputMode="decimal"
-                            value={draft}
+                            value={draft.fixed}
                             disabled={saving}
                             aria-label={copy.durationInputLabel(item.model_id)}
                             aria-invalid={invalid}
                             aria-describedby={invalid ? validationId : undefined}
-                            onChange={(event) => setDrafts((current) => ({
-                              ...current,
-                              [item.model_id]: event.target.value,
-                            }))}
+                            onChange={(event) => change({ fixed: event.target.value })}
                           />
                           <span aria-hidden="true">s</span>
                         </span>
-                      </label>
-                      {invalid ? <small id={validationId} className={styles.validation}>{copy.invalidDuration}</small> : null}
+                      </label>}
+                      {invalid ? <small id={validationId} className={styles.validation}>{draft.mode === "fixed" ? copy.invalidDuration : copy.invalidRule}</small> : null}
                       <Button
                         variant="primary"
                         icon={<Save size={15} />}
@@ -386,11 +482,15 @@ export function VideoModelAdminPage() {
         {confirmation ? (
           <form className={styles.confirmation} onSubmit={(event) => void confirmSave(event)}>
             <p>{copy.confirmDescription(
-              confirmation.item.call_duration_seconds === null
-                ? copy.durationUnconfigured
-                : copy.durationValue(confirmation.item.call_duration_seconds),
-              copy.durationValue(confirmation.duration),
+              describe(confirmation.draft.scope === "base" ? confirmation.item :
+                confirmation.item.operation_rules?.[confirmation.draft.scope] ?? confirmation.item, copy),
+              describe(confirmation.rule, copy),
             )}</p>
+            {confirmation.draft.scope !== "base" && <p>
+              {copy[confirmation.draft.scope]} · {copy[confirmation.draft.verification]} · {copy.shots} {confirmation.draft.shots}
+              {confirmation.draft.refs && ` · ${copy.refs} ${confirmation.draft.refs}`}
+              {(["multi","startFrame","endFrame"] as const).filter((key) => confirmation.draft[key]).map((key) => ` · ${copy[key]}`)}
+            </p>}
             <label htmlFor="video-model-change-reason">
               {copy.reasonLabel}
               <textarea

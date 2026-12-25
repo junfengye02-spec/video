@@ -150,7 +150,7 @@ def test_narrative_beat_reason_requires_an_explicit_protection_flag():
     assert beats[1]["cannot_split_reason"] == "The reaction must remain continuous."
 
 
-def test_normalize_inspiration_result_splits_overlong_beats_into_short_shots():
+def test_normalize_inspiration_result_preserves_long_action_beats():
     result = normalize_inspiration_result(
         json.dumps(
             {
@@ -173,12 +173,11 @@ def test_normalize_inspiration_result_splits_overlong_beats_into_short_shots():
     )
 
     beats = result["brief"]["narrative_beats"]
-    assert [beat["id"] for beat in beats] == ["beat-long-1", "beat-long-2"]
-    assert [beat["recommended_duration_seconds"] for beat in beats] == [8.0, 8.0]
-    assert all(beat["recommended_duration_seconds"] <= 10 for beat in beats)
-    assert beats[0]["can_merge_with_next"] is True
-    assert beats[1]["must_complete_action"] is True
-    assert beats[1]["cannot_split_reason"] is not None
+    assert len(beats) == 1
+    assert beats[0]["id"] == "beat-long"
+    assert beats[0]["recommended_duration_seconds"] == 16
+    assert beats[0]["must_complete_action"] is True
+    assert beats[0]["cannot_split_reason"] is not None
 
 
 def test_inspiration_prompt_requests_narrative_beats_but_not_provider_duration():
@@ -193,10 +192,9 @@ def test_inspiration_prompt_requests_narrative_beats_but_not_provider_duration()
     assert "narrative_beats" in system_prompt
     assert "requested_duration_seconds" not in system_prompt
     assert "cannot_split_reason must be null" in system_prompt
-    assert "Each narrative beat is exactly one storyboard shot" in system_prompt
-    assert "between 4 and 10 seconds" in system_prompt
-    assert "split" in system_prompt
-    assert "multiple ordered beats" in system_prompt
+    assert "Each narrative beat is exactly one storyboard shot" not in system_prompt
+    assert "between 4 and 10 seconds" not in system_prompt
+    assert "灵感与创意开发" in system_prompt
     assert "visible opening condition" in system_prompt
     assert "visible ending condition" in system_prompt
     assert "Do not add camera, lens, lighting" in system_prompt

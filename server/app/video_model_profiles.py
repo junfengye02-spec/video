@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from math import isfinite
@@ -9,7 +10,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
-
 
 VideoOperation = Literal[
     "text_to_video",
@@ -26,7 +26,51 @@ ContractSource = Literal[
 DurationConfigurationStatus = Literal["configured", "unconfigured"]
 
 
-class VideoModelDurationConfiguration(BaseModel):
+class DurationRule(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    duration_mode: Literal["fixed", "supported_values", "flexible"] = "fixed"
+    supported_duration_seconds: list[float] = Field(default_factory=list)
+    min_duration_seconds: float | None = Field(default=None, gt=0)
+    max_duration_seconds: float | None = Field(default=None, gt=0)
+    step_duration_seconds: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def legal_durations(self) -> DurationRule:
+        values = self.supported_duration_seconds
+        if self.duration_mode == "supported_values":
+            if not values or any(value <= 0 for value in values):
+                raise ValueError("Provide positive supported durations")
+        elif values:
+            raise ValueError("Discrete values require supported_values mode")
+        low, high, step = (
+            self.min_duration_seconds,
+            self.max_duration_seconds,
+            self.step_duration_seconds,
+        )
+        if self.duration_mode == "flexible":
+            if not low or not high or high < low or not step:
+                raise ValueError("Provide a valid duration range and step")
+        elif low or high or step:
+            raise ValueError("A duration range requires flexible mode")
+        return self
+
+
+class OperationRule(DurationRule):
+    call_duration_seconds: float = Field(gt=0)
+    verification_status: Literal["verified", "pending", "unsupported"] = "pending"
+    max_narrative_beats_per_unit: int = Field(default=1, ge=1)
+    supports_multi_shot_prompt: bool = False
+    supports_start_frame: bool = False
+    supports_end_frame: bool = False
+    max_reference_images: int | None = Field(default=None, ge=1)
+
+
+class DurationOptions(DurationRule):
+    operation_rules: dict[VideoOperation, OperationRule] = Field(default_factory=dict)
+
+
+class VideoModelDurationConfiguration(DurationOptions):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     provider: str
@@ -46,6 +90,8 @@ class VideoModelProfile(BaseModel):
     supported_duration_seconds: list[float] = Field(default_factory=list)
     min_duration_seconds: float | None = Field(default=None, gt=0)
     max_duration_seconds: float | None = Field(default=None, gt=0)
+    step_duration_seconds: float | None = Field(default=None, gt=0)
+    verification_status: Literal["verified", "pending", "unsupported"] | None = None
     supports_start_frame: bool = False
     supports_end_frame: bool = False
     supports_extend: bool = False
@@ -105,6 +151,9 @@ class GenerationUnit(BaseModel):
     requested_duration_seconds: float | None = Field(default=None, gt=0)
     source_duration_seconds: float | None = Field(default=None, gt=0)
     timeline_duration_seconds: float | None = Field(default=None, gt=0)
+    group_reason: str = ""
+    predecessor_unit_id: str | None = None
+    scene_id: str | None = None
     output_asset_id: str | None = None
     output_path: str | None = None
     billing_job_id: str | None = None
@@ -113,7 +162,7 @@ class GenerationUnit(BaseModel):
     profile: VideoModelProfile
 
     @model_validator(mode="after")
-    def validate_source_mapping(self) -> "GenerationUnit":
+    def validate_source_mapping(self) -> GenerationUnit:
         if self.shot_ids != self.source_shot_ids:
             raise ValueError("shot_ids must match source_shot_ids")
         if len(self.source_shot_ids) != len(set(self.source_shot_ids)):
@@ -236,12 +285,7 @@ _CAPABILITY_INDEX = {
 def video_model_profile_revision(
     configuration: VideoModelDurationConfiguration,
 ) -> str:
-    payload = {
-        "provider": configuration.provider,
-        "model_id": configuration.model_id,
-        "version": configuration.version,
-        "call_duration_seconds": configuration.call_duration_seconds,
-    }
+    payload = configuration.model_dump(exclude_defaults=True)
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -286,12 +330,26 @@ def video_model_profile(
             raise ValueError(
                 "duration configuration does not match the requested model"
             )
+        rule = duration_configuration.operation_rules.get(
+            operation, duration_configuration
+        )
+        if isinstance(rule, OperationRule):
+            capability_values.update(
+                rule.model_dump(
+                    exclude={*DurationRule.model_fields, "call_duration_seconds"}
+                )
+            )
+            capability_values["supports_sequential_beats"] = (
+                rule.supports_multi_shot_prompt
+            )
         return VideoModelProfile(
             provider=provider,
             model_id=model_id,
             operation=operation,
-            duration_mode="fixed",
-            fixed_duration_seconds=duration_configuration.call_duration_seconds,
+            **rule.model_dump(include=set(DurationRule.model_fields)),
+            fixed_duration_seconds=rule.call_duration_seconds
+            if rule.duration_mode == "fixed"
+            else None,
             contract_source="admin_configuration",
             profile_revision=video_model_profile_revision(duration_configuration),
             duration_configuration_status="configured",
@@ -330,6 +388,12 @@ def model_profiles(
             if capability_provider == provider and capability_model == model_id
         ]
         configuration = configurations.get((provider, model_id))
+        if configuration and configuration.operation_rules:
+            operations = list(
+                set(operations or ["text_to_video"]).union(
+                    configuration.operation_rules
+                )
+            )
         result.extend(
             video_model_profile(
                 model_id,
@@ -340,6 +404,44 @@ def model_profiles(
             for operation in sorted(operations or ["text_to_video"])
         )
     return result
+
+
+def maximum_duration_seconds(profile: VideoModelProfile) -> float | None:
+    if profile.duration_mode == "supported_values":
+        return max(profile.supported_duration_seconds, default=None)
+    if profile.duration_mode == "flexible":
+        low, high, step = (
+            profile.min_duration_seconds,
+            profile.max_duration_seconds,
+            profile.step_duration_seconds,
+        )
+        if low and high and step:
+            return round(low + math.floor((high - low) / step + 1e-9) * step, 6)
+        return high
+    return profile.fixed_duration_seconds
+
+
+def request_duration_seconds(
+    profile: VideoModelProfile, desired: float | None
+) -> float | None:
+    maximum = maximum_duration_seconds(profile)
+    if profile.duration_mode == "supported_values":
+        return min(
+            (
+                d
+                for d in profile.supported_duration_seconds
+                if d + 1e-8 >= (desired or 0)
+            ),
+            default=maximum,
+        )
+    if profile.duration_mode == "flexible" and maximum:
+        low = profile.min_duration_seconds or 0
+        value = max(low, desired or 0)
+        step = profile.step_duration_seconds
+        if step:
+            value = low + math.ceil((value - low) / step - 1e-9) * step
+        return round(min(value, maximum), 6)
+    return maximum
 
 
 def operation_for_shot(shot: Mapping[str, Any]) -> VideoOperation:
@@ -365,4 +467,4 @@ def _ready_frame(value: Any) -> bool:
     )
 
 
-from server.app.generation_unit_planner import build_generation_plan  # noqa: E402, F401
+from server.app.generation_unit_planner import build_generation_plan  # noqa: F401

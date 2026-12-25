@@ -17,6 +17,7 @@ import type {
 import { getStrings } from "../../../i18n";
 import { Button } from "../../../shared/ui";
 import type { StoryboardController } from "../model/useStoryboardController";
+import { unitDurationLabel } from "../model/generationUnitMedia";
 import { CameraControls } from "./CameraControls";
 import { ShotBindings } from "./ShotBindings";
 import { ShotCommandBar } from "./ShotCommandBar";
@@ -118,9 +119,7 @@ export function ShotInspector({
               </div>
               <div>
                 <dt>模型与时长</dt>
-                <dd>{generationUnit.model_id}{generationUnit.requested_duration_seconds
-                  ? ` · ${generationUnit.requested_duration_seconds} 秒`
-                  : ""}</dd>
+                <dd>{[generationUnit.model_id, unitDurationLabel(generationUnit)].filter(Boolean).join(" · ")}</dd>
               </div>
               <div>
                 <dt>状态</dt>

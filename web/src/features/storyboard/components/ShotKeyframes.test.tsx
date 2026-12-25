@@ -170,6 +170,14 @@ function uploadResponse(): ReferenceImageUploadResponse {
   };
 }
 
+function expandKeyframes() {
+  const title = screen.getByText(getStrings("zh").shotEditor.keyframesSectionTitle);
+  const details = title.closest("details")!;
+  expect(details.open).toBe(false);
+  fireEvent.click(title);
+  expect(details.open).toBe(true);
+}
+
 describe("ShotKeyframes", () => {
   it("shows the explicit user frame first and falls back to inherited tail after removal", async () => {
     render(<Harness />);
@@ -192,6 +200,7 @@ describe("ShotKeyframes", () => {
       explicit_user_first_frame_asset_id: null,
       first_frame: null,
     } })} onUpload={onUpload} />);
+    expandKeyframes();
     const file = new File(["image"], "first.png", { type: "image/png" });
 
     fireEvent.change(screen.getByLabelText("上传首帧"), { target: { files: [file] } });
@@ -262,6 +271,7 @@ describe("ShotKeyframes", () => {
       })
       .mockResolvedValueOnce(generatedResponse("ai-first-new"));
     render(<Harness onGenerate={onGenerate} />);
+    expandKeyframes();
 
     fireEvent.click(screen.getByRole("button", { name: strings.shotEditor.generateFirstFrameAction }));
     fireEvent.click(screen.getByRole("button", { name: strings.resources.submitGenerateAction }));
@@ -298,6 +308,7 @@ describe("ShotKeyframes", () => {
       () => pending,
     );
     render(<Harness onGenerate={onGenerate} />);
+    expandKeyframes();
 
     fireEvent.click(screen.getByRole("button", { name: strings.shotEditor.generateTailFrameAction }));
     const submit = screen.getByRole("button", { name: strings.resources.submitGenerateAction });

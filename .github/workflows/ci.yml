@@ -19,6 +19,18 @@ jobs:
   validate:
     name: Validate Python
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: studio
+          POSTGRES_PASSWORD: runner-only
+          POSTGRES_DB: generation_units_acceptance_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U studio -d generation_units_acceptance_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
 
     steps:
       - name: Checkout repository
@@ -44,6 +56,28 @@ jobs:
 
       - name: Run test suite
         run: make test
+
+      - name: Test workbench, billing, migrations and episode production
+        run: make test-server
+
+      - name: Verify migrations, relay and concurrent billing on disposable PostgreSQL
+        env:
+          ENVIRONMENT: test
+          GENERATION_UNITS_ACCEPTANCE_DATABASE_URL: postgresql+psycopg://studio:runner-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/generation_units_acceptance_test
+          OPENMONTAGE_TEST_POSTGRES_URL: postgresql+psycopg://studio:runner-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/openmontage_test
+          OPENMONTAGE_DESTRUCTIVE_TEST_ACK: I_UNDERSTAND_THIS_CREATES_AND_DROPS_A_TEST_SCHEMA
+        run: |
+          export AUTH_HMAC_SECRET="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          python - <<'PY'
+          import os, psycopg
+          url = os.environ["GENERATION_UNITS_ACCEPTANCE_DATABASE_URL"]
+          with psycopg.connect(url.replace("postgresql+psycopg:", "postgresql:"), autocommit=True) as db:
+              db.execute("CREATE DATABASE openmontage_test")
+          PY
+          python -m pytest -q server/tests/test_generation_units_migrations.py -k postgres
+          DATABASE_URL="$GENERATION_UNITS_ACCEPTANCE_DATABASE_URL" python -m alembic upgrade head
+          DATABASE_URL="$GENERATION_UNITS_ACCEPTANCE_DATABASE_URL" python -m alembic check
+          python -m pytest -q server/tests/test_{billing_service,billing_refunds,epay,wallet_service,auth_postgres,generation_units_postgres,video_model_duration_settings}.py -k postgres
 
   frontend:
     name: Validate web

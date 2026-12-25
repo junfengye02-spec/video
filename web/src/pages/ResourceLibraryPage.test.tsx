@@ -89,7 +89,7 @@ describe("ResourceLibraryPage", () => {
     expect(screen.getByText(strings.plannedSourceLabel)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: strings.generatePlannedAction })).toBeEnabled();
 
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
 
     expect(screen.getByRole("button", { name: strings.kindLabel })).toHaveTextContent(
       strings.kindLabels.character,
@@ -215,7 +215,7 @@ describe("ResourceLibraryPage", () => {
         onGenerateImages={vi.fn()}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
 
     expect(screen.getByLabelText(strings.modelLabel)).toHaveValue("saved-image-model");
     expect(screen.getByRole("button", { name: strings.sizeLabel })).toHaveTextContent(
@@ -237,7 +237,7 @@ describe("ResourceLibraryPage", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     fireEvent.change(screen.getByLabelText(strings.labelLabel), { target: { value: "未保存生成" } });
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
     fireEvent.click(screen.getByRole("button", { name: strings.closeGenerateAction }));
@@ -268,7 +268,7 @@ describe("ResourceLibraryPage", () => {
       />,
     );
 
-    const generate = screen.getByRole("button", { name: strings.generateImagesAction });
+    const generate = screen.getByRole("button", { name: "生成图片" });
     const upload = screen.getByRole("button", { name: strings.uploadResourceAction });
     expect(generate).toHaveClass("primary-button");
     expect(upload).toHaveClass("secondary-button");
@@ -349,7 +349,7 @@ describe("ResourceLibraryPage", () => {
         onListAssets={vi.fn(async () => ({ assets: [], next_cursor: null }))}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     chooseSelectMenuOption(strings.kindLabel, strings.kindLabels.scene);
     fireEvent.change(screen.getByLabelText(strings.labelLabel), { target: { value: "  Rain Keyframe  " } });
     fireEvent.change(screen.getByLabelText(strings.descriptionLabel), { target: { value: "  Night alley  " } });
@@ -389,7 +389,7 @@ describe("ResourceLibraryPage", () => {
         onOptimizeImagePrompt={onOptimizeImagePrompt}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     const prompt = screen.getByLabelText(strings.promptLabel);
     expect(screen.getByRole("button", { name: "AI \u4f18\u5316\u63d0\u793a\u8bcd" })).toBeDisabled();
     fireEvent.change(prompt, { target: { value: "Detective portrait" } });
@@ -429,7 +429,7 @@ describe("ResourceLibraryPage", () => {
         />
       </MemoryRouter>,
     );
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     fireEvent.change(screen.getByLabelText(strings.promptLabel), {
       target: { value: "Paid prompt" },
     });
@@ -468,7 +468,7 @@ describe("ResourceLibraryPage", () => {
         />
       </MemoryRouter>,
     );
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     fireEvent.change(screen.getByLabelText(strings.promptLabel), {
       target: { value: "Evidence envelope" },
     });
@@ -503,7 +503,7 @@ describe("ResourceLibraryPage", () => {
         onOptimizeImagePrompt={onOptimizeImagePrompt}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     fireEvent.change(screen.getByLabelText(strings.promptLabel), {
       target: { value: "Rainy alley" },
     });
@@ -553,7 +553,7 @@ describe("ResourceLibraryPage", () => {
   it("keeps generation values and the drawer open after a failed request", async () => {
     const onGenerateImages = vi.fn().mockRejectedValue(new Error("Generation rejected"));
     render(<ResourceLibraryPage {...resourceProps} onGenerateImages={onGenerateImages} />);
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     fireEvent.change(screen.getByLabelText(strings.labelLabel), { target: { value: "Kept name" } });
     fireEvent.change(screen.getByLabelText(strings.promptLabel), { target: { value: "Kept prompt" } });
     fireEvent.click(screen.getByRole("button", { name: strings.submitGenerateAction }));
@@ -579,7 +579,7 @@ describe("ResourceLibraryPage", () => {
         />
       </MemoryRouter>,
     );
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     fireEvent.change(screen.getByLabelText(strings.labelLabel), { target: { value: "Paid image" } });
     fireEvent.change(screen.getByLabelText(strings.promptLabel), { target: { value: "Premium prompt" } });
     fireEvent.click(screen.getByRole("button", { name: strings.submitGenerateAction }));
@@ -604,7 +604,7 @@ describe("ResourceLibraryPage", () => {
         <ResourceLibraryPage {...resourceProps} onGenerateImages={onGenerateImages} />
       </MemoryRouter>,
     );
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     fireEvent.change(screen.getByLabelText(strings.labelLabel), { target: { value: "Paid image" } });
     fireEvent.change(screen.getByLabelText(strings.promptLabel), { target: { value: "Premium prompt" } });
     fireEvent.click(screen.getByRole("button", { name: strings.submitGenerateAction }));
@@ -632,7 +632,7 @@ describe("ResourceLibraryPage", () => {
         <ResourceLibraryPage {...resourceProps} onGenerateImages={onGenerateImages} />
       </MemoryRouter>,
     );
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     fireEvent.change(screen.getByLabelText(strings.labelLabel), { target: { value: "Changed image" } });
     fireEvent.change(screen.getByLabelText(strings.promptLabel), { target: { value: "Original prompt" } });
     fireEvent.click(screen.getByRole("button", { name: strings.submitGenerateAction }));
@@ -670,7 +670,7 @@ describe("ResourceLibraryPage", () => {
         />
       </MemoryRouter>,
     );
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     fireEvent.change(screen.getByLabelText(strings.labelLabel), { target: { value: "Project image" } });
     fireEvent.change(screen.getByLabelText(strings.promptLabel), { target: { value: "Shared prompt" } });
     fireEvent.click(screen.getByRole("button", { name: strings.submitGenerateAction }));
@@ -790,7 +790,7 @@ describe("ResourceLibraryPage", () => {
     const pending = createDeferred<GenerateImagesResponse>();
     const onGenerateImages = vi.fn().mockReturnValue(pending.promise);
     render(<ResourceLibraryPage {...resourceProps} onGenerateImages={onGenerateImages} />);
-    fireEvent.click(screen.getByRole("button", { name: strings.generateImagesAction }));
+    fireEvent.click(screen.getByRole("button", { name: "生成图片" }));
     fireEvent.change(screen.getByLabelText(strings.labelLabel), { target: { value: "Pending image" } });
     fireEvent.change(screen.getByLabelText(strings.promptLabel), { target: { value: "Pending prompt" } });
     fireEvent.click(screen.getByRole("button", { name: strings.submitGenerateAction }));
@@ -831,6 +831,8 @@ describe("ResourceLibraryPage", () => {
       />,
     );
 
+    expect(screen.queryByRole("group", { name: strings.selectionLabel })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "批量管理" }));
     fireEvent.click(screen.getByLabelText(strings.selectResource("\u739b\u62c9")));
     expect(screen.getByText(strings.selectedResourceCount(1))).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText(strings.selectResource("\u4fe1\u5c01")));
@@ -839,6 +841,12 @@ describe("ResourceLibraryPage", () => {
       target: { value: "image-model-v2" },
     });
     fireEvent.click(screen.getByRole("button", { name: strings.generateSelectedAction }));
+    const dialog = screen.getByRole("dialog", { name: "确认生成参考图" });
+    expect(dialog).toHaveTextContent("玛拉");
+    expect(dialog).toHaveTextContent("重做");
+    expect(dialog).toHaveTextContent("计费");
+    expect(onGenerateImages).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认生成 2 张参考图" }));
 
     await waitFor(() => expect(onGenerateImages).toHaveBeenCalledWith(expect.objectContaining({
       count: 1,
@@ -849,6 +857,69 @@ describe("ResourceLibraryPage", () => {
     expect(screen.getByText(strings.selectedResourceCount(2))).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText(strings.deselectAllAction));
     expect(screen.getByText(strings.selectedResourceCount(0))).toBeInTheDocument();
+  });
+
+  it("selects missing references only and requires fresh confirmation after an edit", () => {
+    const planned = { ...secondaryAsset, planned: true, version: 1 };
+    const generate = vi.fn();
+    const page = (version: number) => (
+      <ResourceLibraryPage {...resourceProps} onGenerateImages={generate}
+        assets={[...resourceProps.assets, { ...planned, version }]} />
+    );
+    const view = render(page(1));
+    expect(screen.queryByLabelText(strings.batchModelLabel)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "补齐缺少的参考图" }));
+    expect(screen.getByLabelText(strings.selectResource("玛拉"))).not.toBeChecked();
+    expect(screen.getByLabelText(strings.selectResource("信封"))).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: strings.generateSelectedAction }));
+    view.rerender(page(2));
+    expect(screen.getByRole("button", {name: "确认生成 1 张参考图"})).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("重新确认");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(generate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", {name: "完成管理"}));
+    fireEvent.click(screen.getByRole("button", {name: "批量管理"}));
+    expect(screen.getByText(strings.selectedResourceCount(0))).toBeInTheDocument();
+  });
+
+  it("locks pending provider items while leaving other references selectable", async () => {
+    const pending = createAcceptedImageTask("pending", "asset-char-1").task;
+    pending.items![0].status = "waiting_provider";
+    pending.status = "waiting_provider";
+    render(<ResourceLibraryPage {...resourceProps} projectId="p1"
+      assets={[...resourceProps.assets, secondaryAsset]} onListTasks={async () => ({tasks: [pending]})} />);
+    await screen.findByText(strings.taskStatusLabels.waiting_provider);
+    fireEvent.click(screen.getByRole("button", { name: "批量管理" }));
+    fireEvent.click(screen.getByLabelText(strings.selectAllAction));
+    expect(screen.getByLabelText(strings.selectResource("玛拉"))).toBeDisabled();
+    expect(screen.getByLabelText(strings.selectResource("玛拉"))).not.toBeChecked();
+    expect(screen.getByLabelText(strings.selectResource("信封"))).toBeChecked();
+  });
+
+  it("keeps the original image open on captured pointer-up, zooms and restores drawer focus", async () => {
+    render(<ResourceLibraryPage {...resourceProps} />);
+    fireEvent.click(screen.getByRole("button", {name: strings.viewAsset("玛拉")}));
+    const drawer = screen.getByRole("dialog", {name: strings.detailDialogTitle});
+    const opener = within(drawer).getByRole("button", {name: /放大预览 玛拉/});
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = screen.getByRole("dialog", {name: /玛拉/});
+    const img = within(dialog).getByRole("img");
+    fireEvent.load(img);
+    fireEvent.pointerDown(img, {pointerId: 1});
+    fireEvent.pointerUp(img.parentElement!, {pointerId: 1});
+    expect(dialog).toBeInTheDocument();
+    fireEvent.doubleClick(img);
+    expect(dialog).toHaveTextContent("200%");
+    fireEvent.keyDown(dialog, {key: "0"});
+    fireEvent.keyDown(dialog, {key: "+"});
+    expect(dialog).toHaveTextContent("125%");
+    const link = within(dialog).getByRole("link", {name:"下载原图"});
+    expect(link).toHaveAttribute("download", expect.stringMatching(/玛拉.*\.png/));
+    expect(link).toHaveAttribute("href", img.getAttribute("src"));
+    fireEvent.keyDown(dialog, {key: "Escape"});
+    await waitFor(() => expect(opener).toHaveFocus());
+    expect(drawer).toBeInTheDocument();
   });
 
   it("restores per-resource task state and does not lock unrelated resource controls", async () => {
@@ -867,6 +938,7 @@ describe("ResourceLibraryPage", () => {
     );
 
     expect(await screen.findByText(strings.taskStatusLabels.running)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "批量管理" }));
     expect(screen.getByLabelText(strings.selectResource("\u739b\u62c9"))).toBeDisabled();
     expect(screen.getByLabelText(strings.selectResource("\u4fe1\u5c01"))).toBeEnabled();
     expect(screen.getByRole("button", { name: strings.viewAsset("\u4fe1\u5c01") })).toBeEnabled();

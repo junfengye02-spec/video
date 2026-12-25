@@ -135,6 +135,7 @@ class StoryboardRevisionSession(BaseModel):
 
 
 class CreativeWorkflow(BaseModel):
+    duration_policy: Literal["director", "target", "strict"] | None = None
     model_config = ConfigDict(extra="forbid")
 
     phase: Literal["inspiration", "plan_review", "approved"]
@@ -271,7 +272,23 @@ class ShotContinuity(BaseModel):
     scene_state: str = Field(default="", max_length=4000)
 
 
-class ShotRevision(BaseModel):
+class DialogueLine(BaseModel):
+    speaker: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+    start_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    end_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    source: Literal["native", "dub"] = "native"
+
+
+class ShotDirection(BaseModel):
+    source_paragraphs: list[int] = Field(default_factory=list)
+    dialogue: list[DialogueLine] = Field(default_factory=list)
+    can_end_unit: bool = True
+    predecessor_shot_id: str | None = None
+    measured_dialogue_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+
+class ShotRevision(ShotDirection):
     version: int
     source: Literal["create", "prompt_edit", "regenerate", "ai_generated_frame"]
     prompt: str
@@ -380,6 +397,7 @@ class PromptOptimizeRequest(CredentialFreeRequest):
     target: Literal["project", "shot", "asset"]
     target_id: str
     source_text: str = Field(min_length=1)
+    reference_purpose: Literal["primary", "review"] = "primary"
     asset_kind: Literal["character", "scene", "prop"] | None = None
     text_model: str = "gpt-5.5"
     mode: Literal["text", "shot_json"] = "text"
@@ -435,7 +453,7 @@ class Character(BaseModel):
     locked: bool = True
 
 
-class Shot(BaseModel):
+class Shot(ShotDirection):
     id: str
     scene_id: str
     index: int

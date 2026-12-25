@@ -13,6 +13,9 @@ from server.app.billing.execution import (
     ProviderResultUnavailable,
 )
 from server.app.billing.service import ProviderPricingUnavailable
+from server.app.lianjing import storyboard_versions, template_versions
+from server.app.lianjing.versions import using_templates
+from server.app.projects.models import EpisodeItem, EpisodeRun
 from server.app.projects.repository import ProjectRepository
 from server.app.provider.newapi import (
     InvalidNewApiResponse,
@@ -20,8 +23,12 @@ from server.app.provider.newapi import (
     NewApiRateLimited,
 )
 from server.app.storage import WorkbenchStore
-from server.app.storyboard_generator import generate_short_drama_storyboard_billed_result
+from server.app.storyboard_generator import (
+    generate_short_drama_storyboard_billed_result,
+)
+from server.app.tasks.script_repair import plan_token
 from server.app.tasks.worker import (
+    PermanentTaskError,
     RetryableTaskError,
     TaskAwaitingPayment,
     TaskExecutionContext,
@@ -29,7 +36,6 @@ from server.app.tasks.worker import (
     TaskWaitingProvider,
 )
 from server.app.wallet.service import InsufficientBalance
-
 
 STORYBOARD_PLAN_TASK_TYPE = "storyboard.plan"
 
@@ -43,12 +49,37 @@ def execute_storyboard_plan(
     newapi_context: Callable[[Any], AbstractContextManager[Any]],
 ) -> TaskExecutionResult:
     payload = context.input_snapshot
+    frozen = payload.get("template_versions")
     context.report_progress(5)
     try:
-        with session_factory() as db:
+        with session_factory() as db, using_templates(db, frozen or {}):
+            repair = payload.get("repair")
+            expected = (
+                template_versions(18, 10)
+                if repair
+                else storyboard_versions(payload.get("script_ratio"))
+            )
+            if frozen is not None and frozen != expected:
+                raise ValueError("Frozen storyboard templates unavailable")
             project = ProjectRepository(db).require_owned_for_read(
                 context.project_id, context.owner_user_id
             )
+            if repair:
+                item = db.get(EpisodeItem, context.project_id)
+                run = db.get(EpisodeRun, item.run_id) if item else None
+                if (
+                    not run
+                    or run.owner_user_id != context.owner_user_id
+                    or run.status != "running"
+                    or not run.options.get("auto")
+                    or not run.options.get("auto_repair")
+                    or item.stage != "review"
+                    or plan_token(media_store, context.project_id)
+                    != repair["plan_token"]
+                ):
+                    raise PermanentTaskError(
+                        "script_repair_stale", "方案已变化，停止自动修订"
+                    )
             settings = settings_factory()
             with newapi_context(settings) as newapi:
                 generated = generate_short_drama_storyboard_billed_result(
@@ -62,6 +93,9 @@ def execute_storyboard_plan(
                     prompt=str(payload["prompt"]),
                     model=str(payload["text_model"]),
                     shot_count=payload.get("shot_count"),
+                    shared_bible=payload.get("shared_bible"),
+                    script_ratio=payload.get("script_ratio"),
+                    revision="script_repair" if repair else False,
                     project_type=str(payload["project_type"]),
                     narrative_beats=payload.get("narrative_beats"),
                     billing_job_id=context.billing_job_id,
@@ -75,19 +109,35 @@ def execute_storyboard_plan(
         raise TaskWaitingProvider(
             exc.job_id or context.billing_job_id or context.settlement_key
         ) from None
-    except (ProviderPricingUnstable, ProviderPricingUnavailable, NewApiRateLimited) as exc:
+    except (
+        ProviderPricingUnstable,
+        ProviderPricingUnavailable,
+        NewApiRateLimited,
+    ) as exc:
         raise RetryableTaskError(
             "provider_pricing_unavailable",
             "Storyboard provider pricing is temporarily unavailable",
             retry_delay_seconds=0.5,
         ) from exc
-    except (ProviderResultUnavailable, NewApiCallError, InvalidNewApiResponse, ValueError) as exc:
+    except (
+        ProviderResultUnavailable,
+        NewApiCallError,
+        InvalidNewApiResponse,
+        ValueError,
+    ) as exc:
         raise RetryableTaskError(
             "storyboard_generation_failed",
             "Text model storyboard generation failed",
             retry_delay_seconds=0.5,
         ) from exc
 
+    if payload.get("script_ratio"):
+        bible = generated.value["series_bible"]
+        rules = bible.get("visual_rules")
+        bible["visual_rules"] = {
+            **(rules if isinstance(rules, dict) else {"style": str(rules or "")}),
+            "aspect_ratio": payload["script_ratio"],
+        }
     context.report_progress(85)
     return TaskExecutionResult(
         {

@@ -4,8 +4,9 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from server.app.lianjing import template_versions
 
-PROMPT_CONTRACT_VERSION = 1
+PROMPT_CONTRACT_VERSION = 2
 
 
 def compile_generation_unit_prompt(
@@ -58,16 +59,46 @@ def compile_generation_unit_prompt(
         "or introduce impossible motion."
     )
 
+    if contract["predecessor_unit_id"]:
+        lines.append(
+            "Continue from the adopted frame. Begin with the first NEW action. Never replay the preceding action."
+        )
     lines.append("ORDERED NARRATIVE BEATS")
     for index, segment in enumerate(contract["segments"], start=1):
         lines.append(
             f"Segment {index} [segment={segment['segment_id'] or 'legacy'}, "
             f"shot={segment['shot_id']}, beat={segment['beat_id']}]:"
         )
+        seconds = segment.get("recommended_duration_seconds")
+        if isinstance(seconds, (float, int)) and seconds > 0:
+            lines.append(
+                f"Beat timing: {segment['start_seconds']:g}–{segment['end_seconds']:g} seconds within this clip."
+            )
         lines.append(str(segment["prompt"]))
         if segment["start_state"]:
             lines.append(f"Start state: {segment['start_state']}")
-        lines.append(f"Action progress: {segment['action_progress']}")
+        if segment["action_progress"] != segment["prompt"]:
+            lines.append(f"Action progress: {segment['action_progress']}")
+        for line in segment["dialogue"]:
+            if line.get("source") == "dub":
+                lines.append(
+                    "External dialogue track. Do not generate speech for this line."
+                )
+                continue
+            text = str(line.get("text") or "").strip()
+            start, end = line.get("start_seconds"), line.get("end_seconds")
+            timing = ""
+            if isinstance(start, (float, int)) and isinstance(end, (float, int)):
+                offset = segment["start_seconds"]
+                timing = f" {offset + start:g}–{offset + end:g}s"
+            if (
+                text
+                and text not in segment["prompt"]
+                and text not in segment["action_progress"]
+            ):
+                lines.append(
+                    f"{line.get('speaker', '')}{timing} speaks once, verbatim: {text}"
+                )
         if segment["end_state"]:
             lines.append(f"End state: {segment['end_state']}")
         if segment["continuity_requirements"]:
@@ -99,6 +130,12 @@ def compile_generation_unit_prompt(
                 "Emotion continuity: preserve the emotional state into the next beat."
             )
 
+    end = contract["segments"][-1]["end_seconds"]
+    request = contract["requested_duration_seconds"]
+    if end and request and request > end + 1e-6:
+        lines.append(
+            f"{end:g}–{request:g}s trimmable hold. Finish all action and speech before {end:g}s. Maintain the last pose, no new action or speech."
+        )
     lines.append(
         "Continuity rule: shared identity, wardrobe, scene geometry, style, and asset "
         "appearance remain locked across the whole clip. A cut or match cut changes "
@@ -230,8 +267,20 @@ def generation_unit_prompt_contract(
             }
         )
 
+    offset = 0
+    for segment in segments:
+        segment["start_seconds"] = offset
+        offset = round(offset + (segment["recommended_duration_seconds"] or 0), 6)
+        segment["end_seconds"] = offset
+        shot = shots_by_id[segment["shot_id"]]
+        segment["dialogue"] = (
+            list(shot.get("dialogue") or []) if segment["segment_count"] == 1 else []
+        )
     return {
         "version": PROMPT_CONTRACT_VERSION,
+        "template_versions": template_versions(13, 14, 15, 16),
+        "predecessor_unit_id": raw_unit.get("predecessor_unit_id"),
+        "requested_duration_seconds": raw_unit.get("requested_duration_seconds"),
         "generation_unit_id": str(raw_unit.get("id") or ""),
         "revision": int(raw_unit.get("revision") or 1),
         "source_shot_ids": source_ids,

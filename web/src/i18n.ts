@@ -53,6 +53,30 @@ export interface UIStrings {
     unconfiguredStatus: string;
     catalogAvailableStatus: string;
     catalogMissingStatus: string;
+    mode: string;
+    fixed: string;
+    flexible: string;
+    supported_values: string;
+    minimum: string;
+    maximum: string;
+    step: string;
+    values: string;
+    scope: string;
+    base: string;
+    text_to_video: string;
+    image_to_video: string;
+    first_last_frame_to_video: string;
+    extend: string;
+    verified: string;
+    pending: string;
+    unsupported: string;
+    verification: string;
+    startFrame: string;
+    endFrame: string;
+    shots: string;
+    refs: string;
+    multi: string;
+    invalidRule: string;
     durationInputLabel: (modelId: string) => string;
     currentDurationLabel: string;
     durationValue: (seconds: number) => string;
@@ -791,6 +815,30 @@ const STRINGS: Record<Locale, UIStrings> = {
       unconfiguredStatus: "Unconfigured",
       catalogAvailableStatus: "In catalog",
       catalogMissingStatus: "Missing from catalog",
+      mode: "Duration mode",
+      fixed: "Fixed",
+      flexible: "Range",
+      supported_values: "Discrete",
+      minimum: "Minimum (s)",
+      maximum: "Maximum (s)",
+      step: "Step",
+      values: "Seconds separated by commas",
+      scope: "Input mode",
+      base: "Default",
+      text_to_video: "Text",
+      image_to_video: "Image",
+      first_last_frame_to_video: "Start and end frames",
+      extend: "Extend",
+      verified: "Verified",
+      pending: "Pending",
+      unsupported: "Unsupported",
+      verification: "Verification",
+      startFrame: "Start frame",
+      endFrame: "End frame",
+      shots: "Shot limit",
+      refs: "Reference limit",
+      multi: "Internal cuts",
+      invalidRule: "Check the range, step and shot limit.",
       durationInputLabel: (modelId) => `Per-call duration for ${modelId}`,
       currentDurationLabel: "Current duration",
       durationValue: (seconds) => `${seconds}s`,
@@ -1690,6 +1738,30 @@ const STRINGS: Record<Locale, UIStrings> = {
       unconfiguredStatus: "\u672a\u914d\u7f6e",
       catalogAvailableStatus: "\u76ee\u5f55\u53ef\u7528",
       catalogMissingStatus: "\u76ee\u5f55\u5df2\u7f3a\u5931",
+      mode: "时长模式",
+      fixed: "固定",
+      flexible: "范围",
+      supported_values: "离散档位",
+      minimum: "最短秒数",
+      maximum: "最长秒数",
+      step: "步长",
+      values: "档位秒数，逗号分隔",
+      scope: "输入模式",
+      base: "默认",
+      text_to_video: "文生视频",
+      image_to_video: "图生视频",
+      first_last_frame_to_video: "首尾帧",
+      extend: "续拍",
+      verified: "已验证",
+      pending: "待验证",
+      unsupported: "不支持",
+      verification: "验证状态",
+      startFrame: "首帧绑定",
+      endFrame: "末帧绑定",
+      shots: "最多镜数",
+      refs: "参考上限",
+      multi: "段内切镜",
+      invalidRule: "请检查时长范围、步长与镜数限制。",
       durationInputLabel: (modelId) => `${modelId} \u7684\u5355\u6b21\u751f\u6210\u65f6\u957f`,
       currentDurationLabel: "\u5f53\u524d\u65f6\u957f",
       durationValue: (seconds) => `${seconds} \u79d2`,

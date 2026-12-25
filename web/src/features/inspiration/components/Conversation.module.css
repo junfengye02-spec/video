@@ -3,7 +3,7 @@
   min-width: 0;
   min-height: 0;
   grid-template-rows: auto minmax(0, 1fr) auto;
-  background: var(--color-surface);
+  background: var(--color-surface-raised);
 }
 
 .header {
@@ -24,15 +24,15 @@
   display: block;
   margin-bottom: 5px;
   color: var(--color-ink-muted);
-  font-size: .6875rem;
-  font-weight: 650;
+  font-size: .75rem;
+  font-weight: 500;
 }
 
 .header h2 {
   margin: 0;
   color: var(--color-ink);
   font-size: .9375rem;
-  font-weight: 680;
+  font-weight: 600;
   line-height: 1.35;
 }
 
@@ -44,7 +44,7 @@
   gap: 6px;
   margin: 0;
   color: var(--color-ink-muted);
-  font-size: .6875rem;
+  font-size: .75rem;
   line-height: 1.45;
   text-align: right;
 }
@@ -90,7 +90,7 @@
 }
 
 .assistantLogo :global(.mise-logo-wordmark) {
-  font-size: .6875rem;
+  font-size: .75rem;
 }
 
 .userMark {
@@ -100,9 +100,9 @@
   place-items: center;
   border-radius: 50%;
   background: var(--color-accent-soft);
-  color: var(--color-accent);
-  font-size: .625rem;
-  font-weight: 700;
+  color: var(--color-accent-strong);
+  font-size: .75rem;
+  font-weight: 600;
 }
 
 .messageContent {
@@ -148,9 +148,9 @@
   gap: 6px;
   padding: 5px 8px;
   border: 1px solid var(--color-line);
-  border-radius: 8px;
+  border-radius: var(--radius-2);
   color: var(--color-ink-muted);
-  font-size: .6875rem;
+  font-size: .75rem;
   text-decoration: none;
 }
 
@@ -224,7 +224,7 @@
   min-width: 0;
   padding: 0 var(--space-4) var(--space-4);
   border-top: 1px solid var(--color-line);
-  background: var(--color-surface);
+  background: var(--color-surface-raised);
 }
 
 .commandFeedback :global(.command-error) {

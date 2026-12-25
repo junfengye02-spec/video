@@ -11,7 +11,7 @@
 }
 
 .feedbackBody label { display: grid; gap: var(--space-2); }
-.feedbackBody label > span { color: var(--color-ink-secondary); font-size: .75rem; font-weight: 650; }
+.feedbackBody label > span { color: var(--color-ink-secondary); font-size: .75rem; font-weight: 600; }
 
 .feedbackBody textarea {
   width: 100%;

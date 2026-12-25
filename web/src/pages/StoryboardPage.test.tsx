@@ -293,10 +293,13 @@ describe("StoryboardPage", () => {
     }));
     const onPreviewGenerationPlan = vi.fn(async () => plan);
     renderPage({
+      snapshot: project,
       onGenerateGenerationUnits,
       onPreviewGenerationPlan,
       onListTasks: vi.fn(async () => ({ tasks: [] })),
     });
+    expect(screen.queryByRole("button", { name: /生成 .*待处理单元/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "视频生成" }));
 
     expect(await screen.findByText("2 个叙事节拍 / 1 个视频生成单元 / 预计 10 秒"))
       .toBeInTheDocument();
@@ -366,6 +369,32 @@ describe("StoryboardPage", () => {
       task: generationUnitTask("queued", [pendingUnit.id]),
     });
     await waitFor(() => expect(screen.getByText("排队中")).toBeInTheDocument());
+  });
+
+  it("does not resubmit a stale mixed plan and retries only its failed unit in the overview", async () => {
+    const base = generationPlan(project.storyboard.shots);
+    const units = project.storyboard.shots.map(shot => ({
+      ...base.generation_units[0], id: `unit-${shot.id}`, shot_ids: [shot.id], source_shot_ids: [shot.id],
+    }));
+    const failed = generationUnitTask("failed", [units[0].id]);
+    const retry = vi.fn(async () => generationUnitTask("queued", [units[0].id]));
+    const generate = vi.fn();
+    renderPage({
+      snapshot: project,
+      onPreviewGenerationPlan: vi.fn(async () => ({ ...base, generation_units: units, generation_unit_count: 2 })),
+      onListTasks: vi.fn(async () => ({ tasks: [failed] })),
+      onGenerateGenerationUnits: generate,
+      onRetryTaskItem: retry,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "视频生成" }));
+    const button = await screen.findByRole("button", { name: "重试此单元" });
+    expect(screen.getByRole("button", { name: "生成 1 个待处理单元" })).toBeDisabled();
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "重试此单元" })).not.toBeInTheDocument());
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(retry).toHaveBeenCalledWith(failed.id, failed.items?.[0].id);
+    expect(generate).not.toHaveBeenCalled();
   });
 
   it("keeps failed items out of new batches and retries only that persisted item", async () => {
@@ -578,15 +607,33 @@ describe("StoryboardPage", () => {
     expect(onSelectShot).toHaveBeenCalledWith("shot-2");
   });
 
-  it("keeps AI optimization in the draft, supports undo, and saves only on command", async () => {
-    const onSaveShot = vi.fn().mockImplementation(async (_shotId, payload) => savedShot(payload));
-    renderPage({ onSaveShot });
-    fireEvent.click(screen.getByRole("button", { name: "AI 优化提示词" }));
+  it("opens a shot from overview, preserves unsaved edits and offers composition on return", () => {
+    renderPage({
+      snapshot: project,
+      productionUrl: "/projects/p1/production",
+      resolveShotMedia: shot => `/media/${shot.id}.mp4`,
+      shots: project.storyboard.shots.map(shot => ({ ...shot, status: "complete" })),
+    });
+    const first = screen.getAllByRole("button", { name: /^查看镜头/ })[0];
+    first.focus();
+    fireEvent.click(first);
+    fireEvent.change(screen.getByLabelText("分镜提示词"), { target: { value: "手动修复" } });
+    fireEvent.click(screen.getByRole("button", { name: "返回整集总览" }));
+    expect(first).toHaveFocus();
+    expect(screen.getByRole("button", { name: "视频生成" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "继续未保存的修改" }));
+    expect(screen.getByLabelText("分镜提示词")).toHaveValue("手动修复");
+    fireEvent.click(screen.getByRole("button", { name: "返回整集总览" }));
+    expect(screen.getByRole("link", { name: "进入合成" })).toHaveAttribute("href", "/projects/p1/production");
+  });
 
-    expect(await screen.findByDisplayValue("优化后的画面提示词")).toBeInTheDocument();
-    expect(onSaveShot).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "撤销优化" }));
+  it("keeps manual editing and save without AI optimization controls", async () => {
+    const onSaveShot = vi.fn().mockImplementation(async (_shotId, payload) => savedShot(payload));
+    const { pageProps } = renderPage({ onSaveShot });
+    expect(screen.queryByRole("button", { name: /AI 优化提示词|撤销优化/ })).not.toBeInTheDocument();
     expect(screen.getByLabelText("分镜提示词")).toHaveValue(project.storyboard.shots[0].prompt);
+    expect(onSaveShot).not.toHaveBeenCalled();
+    expect(pageProps.onOptimizePrompt).not.toHaveBeenCalled();
 
     fireEvent.change(screen.getByLabelText("分镜提示词"), { target: { value: "手动保存草稿" } });
     fireEvent.click(screen.getByRole("button", { name: "保存修改" }));

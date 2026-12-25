@@ -1,4 +1,4 @@
-import { Check, RefreshCw, Sparkles, Undo2 } from "lucide-react";
+import { Check, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CommandErrorNotice,
@@ -7,7 +7,7 @@ import { formatCnyUnits } from "../../../billing/money";
 import type { AssetRecord, Character, ProjectGenerationPreferences, Shot } from "../../../domain/types";
 import { getStrings, type UIStrings } from "../../../i18n";
 import { GenerationModelPicker } from "../../generation/GenerationModelPicker";
-import { Button, Dialog, IconButton, Tooltip } from "../../../shared/ui";
+import { Button, Dialog } from "../../../shared/ui";
 import type {
   CommandFeedbackState,
   StoryboardController,
@@ -73,27 +73,6 @@ export function ShotCommandBar({
       </div>
 
       <div className={styles.actions}>
-        <div className={styles.actionGroup}>
-          <Button
-            variant="secondary"
-            icon={<Sparkles size={16} />}
-            loading={controller.optimizeFeedback.phase === "pending"}
-            disabled={!shot || controller.anyCommandPending}
-            onClick={() => void controller.optimize()}
-          >
-            {controller.optimizeFeedback.phase === "pending" ? strings.optimizingAction : strings.optimizeAction}
-          </Button>
-          {controller.draftState.undoOptimization ? (
-            <Tooltip content={strings.undoOptimizationAction}>
-              <IconButton
-                label={strings.undoOptimizationAction}
-                icon={<Undo2 size={16} />}
-                disabled={!shot || controller.anyCommandPending}
-                onClick={controller.undoOptimization}
-              />
-            </Tooltip>
-          ) : null}
-        </div>
         <Button
           variant="primary"
           icon={<Check size={16} />}
@@ -121,7 +100,6 @@ export function ShotCommandBar({
       {!controller.dirty && videoOutdated ? (
         <p className={styles.outdatedHint} role="status">{strings.videoOutdatedHint}</p>
       ) : null}
-      <CommandFeedback feedback={controller.optimizeFeedback} success={strings.optimizeSuccess} />
       {allowVideoRegeneration && !controller.regenerationDialogOpen ? (
         <CommandFeedback feedback={controller.regenerateFeedback} success={strings.regenerateSuccess} />
       ) : null}

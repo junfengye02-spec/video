@@ -498,7 +498,7 @@ describe("App workbench integration", () => {
   it("uses the routed application entry and shows wallet/account actions", async () => {
     render(<App />);
 
-    expect(await screen.findByRole("heading", { name: "让想法入镜" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "我的项目" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /钱包 ¥1,000\.00/ })).toHaveAttribute("href", "/wallet");
     expect(screen.getByRole("link", { name: "订单" })).toHaveAttribute("href", "/orders");
     expect(screen.getByText("user@example.com")).toBeInTheDocument();
@@ -545,7 +545,7 @@ describe("App workbench integration", () => {
     });
     window.history.replaceState({}, "", "/projects/p1/storyboard");
     const rendered = render(<App />);
-    await screen.findByLabelText(zh.shotEditor.promptLabel);
+    await screen.findByRole("region", {name: "整集分镜总览"});
 
     fireEvent.click(screen.getByRole("button", { name: /退出|閫/ }));
     rendered.rerender(<App />);
@@ -1135,6 +1135,7 @@ describe("App workbench integration", () => {
     render(<App />);
 
     expect(await screen.findByLabelText("最终成片预览")).toHaveAttribute("src", "blob:old-final");
+    await waitFor(() => expect(screen.getByRole("button", { name: "重新制作" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "重新制作" }));
     const renderDialog = await screen.findByRole("dialog");
     fireEvent.click(

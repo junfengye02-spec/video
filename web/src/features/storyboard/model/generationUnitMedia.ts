@@ -10,6 +10,23 @@ export interface ShotGenerationUnitMedia {
   urls: string[];
 }
 
+type UnitDuration = Pick<GenerationExecutionUnit,
+  "timeline_duration_seconds" | "source_duration_seconds" | "requested_duration_seconds">;
+
+export function adoptedSeconds(unit: UnitDuration): number | null {
+  return [unit.timeline_duration_seconds, unit.source_duration_seconds]
+    .find((n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0) ?? null;
+}
+
+export function unitDurationLabel(unit: UnitDuration): string {
+  const adopted = adoptedSeconds(unit);
+  const requested = unit.requested_duration_seconds;
+  return [
+    adopted ? `采用 ${adopted} 秒` : null,
+    requested && requested !== adopted ? `请求 ${requested} 秒` : null,
+  ].filter(Boolean).join(" · ");
+}
+
 type MediaPathResolver = (path: string) => string | null;
 
 function segmentKeys(unit: GenerationExecutionUnit, shotId: string): string[] {

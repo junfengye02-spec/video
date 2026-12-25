@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from server.app.auth.models import AdminAuditLog
 from server.app.video_model_profiles import (
+    DurationOptions,
     VideoModelDurationConfiguration,
     VideoModelProfile,
     VideoOperation,
@@ -55,9 +56,7 @@ def bootstrap_verified_duration_settings(
             continue
         if (provider, model_id) in existing:
             continue
-        setting_id = hashlib.sha256(
-            f"{provider}\0{model_id}".encode("utf-8")
-        ).hexdigest()[:32]
+        setting_id = hashlib.sha256(f"{provider}\0{model_id}".encode()).hexdigest()[:32]
         db.add(
             VideoModelDurationSetting(
                 id=setting_id,
@@ -81,6 +80,7 @@ def _configuration(
         model_id=setting.model_id,
         call_duration_seconds=setting.call_duration_seconds,
         version=setting.version,
+        **(setting.duration_options or {}),
     )
 
 
@@ -91,6 +91,7 @@ def _setting_snapshot(setting: VideoModelDurationSetting) -> dict[str, object]:
         "model_id": setting.model_id,
         "call_duration_seconds": setting.call_duration_seconds,
         "version": setting.version,
+        **(setting.duration_options or {}),
         "profile_revision": video_model_profile(
             setting.model_id,
             "text_to_video",
@@ -107,7 +108,7 @@ def _compact_json(value: dict[str, object]) -> str:
 
 
 def _audit_object_id(provider: str, model_id: str) -> str:
-    return hashlib.sha256(f"{provider}\0{model_id}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{provider}\0{model_id}".encode()).hexdigest()
 
 
 class VideoModelDurationService:
@@ -191,6 +192,7 @@ class VideoModelDurationService:
         provider: str,
         model_id: str,
         call_duration_seconds: float,
+        options: DurationOptions | None = None,
         expected_version: int,
         updated_by: str,
         reason: str,
@@ -210,7 +212,18 @@ class VideoModelDurationService:
             raise ValueError("reason is invalid")
         if expected_version < 0:
             raise ValueError("expected_version must be non-negative")
+        rules = (
+            options.model_dump(
+                include=set(DurationOptions.model_fields), exclude_defaults=True
+            )
+            if options
+            else {}
+        )
         duration = float(call_duration_seconds)
+        if options and options.duration_mode == "supported_values":
+            duration = max(options.supported_duration_seconds)
+        elif options and options.duration_mode == "flexible":
+            duration = options.max_duration_seconds
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("call_duration_seconds must be a finite positive number")
 
@@ -225,6 +238,7 @@ class VideoModelDurationService:
                 provider=provider,
                 model_id=model_id,
                 call_duration_seconds=duration,
+                duration_options=rules,
                 version=1,
                 updated_by=updated_by,
                 created_at=now,
@@ -250,6 +264,7 @@ class VideoModelDurationService:
                 )
                 .values(
                     call_duration_seconds=duration,
+                    duration_options=rules,
                     version=expected_version + 1,
                     updated_by=updated_by,
                     updated_at=now,

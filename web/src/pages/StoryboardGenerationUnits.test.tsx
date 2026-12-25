@@ -347,8 +347,8 @@ describe("Storyboard generation-unit mock E2E", () => {
     const durationComparison = screen.getByLabelText("生成计划时长对比");
     expect(within(durationComparison).getByText("内容建议时长")).toBeInTheDocument();
     expect(within(durationComparison).getByText("模型请求时长")).toBeInTheDocument();
-    expect(within(durationComparison).getByText("原生总时长")).toBeInTheDocument();
-    expect(screen.getAllByText("内容建议 10 秒")).toHaveLength(3);
+    expect(within(durationComparison).getByText("成片采用时长").nextElementSibling).toHaveTextContent("30 秒");
+    expect(screen.getAllByText("采用 10 秒")).toHaveLength(3);
     expect(screen.getAllByText("请求 10 秒")).toHaveLength(3);
     expect(screen.queryByText(/最多 .* 节拍/)).not.toBeInTheDocument();
     expect(screen.getAllByText("叙事节拍 1").length).toBeGreaterThan(0);
@@ -360,6 +360,22 @@ describe("Storyboard generation-unit mock E2E", () => {
       generation_unit_ids: omni.generation_units.map((candidate) => candidate.id),
       idempotency_key: expect.stringMatching(/^generation-units:/),
     }));
+  });
+
+  it("distinguishes adopted time from requested time in the summary and unit rows", async () => {
+    const sourceShots = shots();
+    const trimmed = plan(sourceShots, "omni_flash-10s", [2, 2, 2], 10, {
+      timeline_total_duration_seconds: 24,
+      target_duration_seconds: 24,
+    });
+    trimmed.generation_units[0].timeline_duration_seconds = 4;
+    renderPage(sourceShots, { onPreviewGenerationPlan: vi.fn(async () => trimmed) });
+    expect(await screen.findByText("6 个叙事节拍 / 3 个视频生成单元 / 预计 24 秒")).toBeVisible();
+    const comparison = within(screen.getByLabelText("生成计划时长对比"));
+    expect(comparison.getByText("成片采用时长").nextElementSibling).toHaveTextContent("24 秒");
+    expect(comparison.getByText("模型请求时长").nextElementSibling).toHaveTextContent("30 秒");
+    expect(screen.getByText("采用 4 秒")).toBeVisible();
+    expect(screen.getAllByText("请求 10 秒")).toHaveLength(3);
   });
 
   it("blocks Sora 36 seconds until the server returns an accept-longer plan", async () => {
@@ -615,6 +631,24 @@ describe("Storyboard generation-unit mock E2E", () => {
     expect(submit).toHaveBeenCalledTimes(1);
   });
 
+  it("never offers regeneration of an unrelated completed unit on an unfinished shot", () => {
+    const sourceShots = shots();
+    const completed = unit([sourceShots[1]], 1, "omni_flash-10s", 10, {
+      status: "complete", output_path: "unit2.mp4",
+    });
+    renderPage(sourceShots, {
+      generationExecution: {
+        version: "1.0", project_id: "p1", updated_at: "2026-07-24T00:00:00Z",
+        active_generation_unit_ids: [completed.id],
+        generation_units: [executionUnit(completed, { active: true })],
+      },
+      resolveGenerationUnitPath: path => `/media/${path}`,
+    });
+    expect(screen.getByTestId("generation-unit-filmstrip")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "重新生成此单元" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "视频单元 01" })).not.toBeInTheDocument();
+  });
+
   it("renders and previews every completed generation unit independently", async () => {
     const sourceShots = shots(5);
     const completedUnits = Array.from({ length: 9 }, (_, index) => {
@@ -623,6 +657,7 @@ describe("Storyboard generation-unit mock E2E", () => {
         : [sourceShots[index % sourceShots.length]];
       const candidate = unit(source, index + 1, "omni_flash-10s", 10, {
         id: `completed-unit-${index + 1}`,
+        timeline_duration_seconds: 4,
         status: "complete",
         output_asset_id: `asset-${index + 1}`,
         output_path: `assets/video/units/completed-unit-${index + 1}/v1.mp4`,
@@ -667,6 +702,7 @@ describe("Storyboard generation-unit mock E2E", () => {
     ));
     expect(inspector).toBeDefined();
     expect(within(inspector as HTMLElement).getByText("分镜 04、分镜 05")).toBeVisible();
+    expect(within(inspector as HTMLElement).getByText(/采用 4 秒.*请求 10 秒/)).toBeVisible();
     fireEvent.click(within(inspector as HTMLElement).getByRole("button", { name: "重新生成此单元" }));
     expect(within(inspector as HTMLElement).getByRole("button", { name: "已加入重生成计划" })).toBeDisabled();
   });

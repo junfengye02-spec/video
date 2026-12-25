@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import {
   Navigate,
   Outlet,
@@ -462,6 +462,13 @@ function StoryboardRoute() {
       shot.version,
     )
   ), [snapshot]);
+  const shotParam = new URLSearchParams(location.search).get("shot");
+  const initialShot = snapshot?.storyboard.shots.find(shot => shot.id === shotParam)?.id;
+  const openedShot = useRef<string>();
+  useEffect(() => {
+    if (initialShot && openedShot.current !== initialShot) selectShot(initialShot);
+    openedShot.current = initialShot;
+  }, [initialShot, selectShot]);
   const plannedShotCount = typeof location.state?.plannedShotCount === "number"
     ? location.state.plannedShotCount
     : null;
@@ -535,6 +542,9 @@ function StoryboardRoute() {
 
   return (
     <StoryboardPage
+      key={snapshot.project.id}
+      snapshot={snapshot}
+      initialShot={initialShot}
       projectId={snapshot.project.id}
       assets={assets}
       characters={snapshot.series_bible.characters ?? []}

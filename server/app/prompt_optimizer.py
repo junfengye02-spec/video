@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import requests
@@ -10,12 +11,16 @@ from server.app.billing.execution import (
     finalize_billed_sync_result,
     retry_payment_required_quote,
 )
-from server.app.model_output_normalization import normalize_shot_language, parse_model_json
+from server.app.lianjing import ASSET_TEMPLATES, instructions
+from server.app.lianjing.versions import published_templates
+from server.app.model_output_normalization import (
+    normalize_shot_language,
+    parse_model_json,
+)
 from server.app.provider.newapi import PreparedNewApiRequest
 from server.app.settings import DEFAULT_SYAPI_BASE_URL
 
-
-_ASSET_KIND_INSTRUCTIONS = {
+_REVIEW_INSTRUCTIONS = {
     "character": (
         "Create a short-drama character turnaround/model sheet with coordinated front, "
         "three-quarter, profile, and back full-body views. Keep the same face and identity, "
@@ -75,9 +80,10 @@ def _build_user_message(source_text: str, context: dict[str, Any] | None = None)
             "visual composition, lighting, color, materials, depth, and atmosphere only when they "
             "support the original request."
         )
-        asset_kind_instruction = _ASSET_KIND_INSTRUCTIONS.get(context.get("asset_kind"))
-        if asset_kind_instruction:
-            lines.append(asset_kind_instruction)
+        if context.get("reference_purpose") == "review":
+            lines.append(_REVIEW_INSTRUCTIONS.get(context.get("asset_kind"), "Review board."))
+        else:
+            lines.append("Primary reference: a single view, one subject, no contact sheet or grid.")
         lines.append(
             "Do not add unrelated objects, captions, labels, logos, or watermarks. "
             "Return only the revised prompt text."
@@ -94,6 +100,13 @@ def prepare_prompt_optimization_request(
     model: str,
     context: dict[str, Any] | None = None,
 ) -> PreparedNewApiRequest:
+    options = context or {}
+    if options.get("target") == "asset":
+        stages = (ASSET_TEMPLATES.get(options.get("asset_kind"), 5),)
+    elif options.get("mode") == "shot_json":
+        stages = (11, 18)
+    else:
+        stages = (18,)
     return PreparedNewApiRequest.json(
         "POST",
         "/v1/chat/completions",
@@ -102,7 +115,7 @@ def prepare_prompt_optimization_request(
             "messages": [
                 {
                     "role": "system",
-                    "content": (
+                    "content": instructions(*stages) + (
                         "You optimize prompts for OpenMontage. Keep the user's intent while improving clarity. "
                         "When structured JSON is requested, output only a schema-compliant JSON object."
                     ),
@@ -153,6 +166,7 @@ def _normalize_structured_shot_language(value: Any) -> dict[str, Any] | None:
     return cleaned or None
 
 
+@published_templates
 def optimize_text_prompt_billed(
     *, db, newapi, settings, media_store, user_id: str, project_id: str,
     source_text: str, model: str, context: dict[str, Any] | None = None,
@@ -217,22 +231,7 @@ def optimize_text_prompt(
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         },
-        json={
-            "model": model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You optimize prompts for OpenMontage. Keep the user's intent while improving clarity. "
-                        "When structured JSON is requested, output only a schema-compliant JSON object."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": _build_user_message(source_text, context=context),
-                },
-            ],
-        },
+        json=json.loads(prepare_prompt_optimization_request(source_text, model, context).content),
         timeout=60,
     )
     response.raise_for_status()

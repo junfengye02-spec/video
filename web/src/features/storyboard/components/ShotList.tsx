@@ -19,6 +19,8 @@ import styles from "./ShotList.module.css";
 
 export interface ShotListProps {
   active?: boolean;
+  controlsOnly?: boolean;
+  hideGenerationControls?: boolean;
   shots: Shot[];
   selectedShotId: string | null;
   resolveShotMedia: (shot: Shot) => string | null;
@@ -49,6 +51,8 @@ export interface ShotListProps {
 
 export function ShotList({
   active = true,
+  controlsOnly = false,
+  hideGenerationControls = false,
   shots,
   selectedShotId,
   resolveShotMedia,
@@ -99,13 +103,14 @@ export function ShotList({
   ]);
   return (
     <nav className={styles.root} aria-label={strings.storyboardPage.shotListLabel}>
-      <header className={styles.header}>
+      {!controlsOnly && <header className={styles.header}>
         <div>
           <span>{strings.storyboardPage.shotListLabel}</span>
           <strong>{shots.length}</strong>
         </div>
         <p>{shots.length ? strings.storyboardPage.shotRangeLabel(1, shots.length, shots.length) : null}</p>
-      </header>
+      </header>}
+      {(!hideGenerationControls || (episodeOptions.length > 1 && selectedEpisodeNumber != null)) ? (
       <div className={styles.generationControls}>
         {episodeOptions.length > 1 && selectedEpisodeNumber != null ? (
           <SelectMenu
@@ -116,49 +121,54 @@ export function ShotList({
             onValueChange={(value) => onEpisodeChange?.(value)}
           />
         ) : null}
-        <div ref={modelPickerRef}>
-          <GenerationModelPicker
-            capability="video"
-            disabled={submittingGeneration || confirmingGenerationPlan || !onGeneratePendingUnits}
-            label={strings.storyboardPage.videoModelLabel}
-            required
-            strings={strings.modelCatalog}
-            value={videoModel}
-            onChange={(model) => onVideoModelChange?.(model)}
-            onAvailabilityChange={setModelDurationConfigured}
-          />
-        </div>
-        <GenerationPlanPanel
-          confirmingPlan={confirmingGenerationPlan}
-          execution={generationExecution}
-          generationItems={generationUnitItems}
-          generationPlan={generationPlan}
-          modelDurationConfigured={modelDurationConfigured}
-          previewing={previewingGenerationPlan}
-          revisingStoryboard={revisingStoryboard}
-          regenerateUnitIds={regenerateUnitIds}
-          retryingItemId={retryingItemId}
-          shots={shots}
-          strings={strings.storyboardPage}
-          submitting={submittingGeneration}
-          onAcceptLonger={() => onAcceptLongerDuration?.()}
-          onChooseModel={() => {
-            const control = modelPickerRef.current?.querySelector<HTMLElement>("button, input, select");
-            control?.focus();
-            control?.click();
-          }}
-          onGenerate={() => onGeneratePendingUnits?.()}
-          onRegenerateUnit={(unitId) => onRegenerateUnit?.(unitId)}
-          onReviseStoryboard={() => onReviseStoryboard?.()}
-          onRetryItem={onRetryItem}
-        />
-        {generationError ? (
-          <div className={styles.generationError}>
-            <CommandErrorNotice error={generationError} />
-          </div>
+        {!hideGenerationControls ? (
+          <>
+            <div ref={modelPickerRef}>
+              <GenerationModelPicker
+                capability="video"
+                disabled={submittingGeneration || confirmingGenerationPlan || !onGeneratePendingUnits}
+                label={strings.storyboardPage.videoModelLabel}
+                required
+                strings={strings.modelCatalog}
+                value={videoModel}
+                onChange={(model) => onVideoModelChange?.(model)}
+                onAvailabilityChange={setModelDurationConfigured}
+              />
+            </div>
+            <GenerationPlanPanel
+              confirmingPlan={confirmingGenerationPlan}
+              execution={generationExecution}
+              generationItems={generationUnitItems}
+              generationPlan={generationPlan}
+              modelDurationConfigured={modelDurationConfigured}
+              previewing={previewingGenerationPlan}
+              revisingStoryboard={revisingStoryboard}
+              regenerateUnitIds={regenerateUnitIds}
+              retryingItemId={retryingItemId}
+              shots={shots}
+              strings={strings.storyboardPage}
+              submitting={submittingGeneration}
+              onAcceptLonger={() => onAcceptLongerDuration?.()}
+              onChooseModel={() => {
+                const control = modelPickerRef.current?.querySelector<HTMLElement>("button, input, select");
+                control?.focus();
+                control?.click();
+              }}
+              onGenerate={() => onGeneratePendingUnits?.()}
+              onRegenerateUnit={(unitId) => onRegenerateUnit?.(unitId)}
+              onReviseStoryboard={() => onReviseStoryboard?.()}
+              onRetryItem={onRetryItem}
+            />
+            {generationError ? (
+              <div className={styles.generationError}>
+                <CommandErrorNotice error={generationError} />
+              </div>
+            ) : null}
+          </>
         ) : null}
       </div>
-      {shots.length === 0 ? (
+      ) : null}
+      {controlsOnly ? null : shots.length === 0 ? (
         <p className={styles.empty}>{strings.storyboardPage.emptyShots}</p>
       ) : (
         <ol ref={listRef} className={styles.list} data-testid="shot-scroll-list">

@@ -2026,6 +2026,7 @@ dialog[aria-labelledby="resource-generate-title"] .resource-form {
 }
 
 .project-search {
+  font-weight: 400;
   width: min(230px, 32vw);
   color: var(--mise-muted);
 }

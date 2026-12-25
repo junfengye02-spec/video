@@ -224,6 +224,8 @@ export interface GenerationPromptSegment {
 }
 
 export interface GenerationUnit {
+  predecessor_unit_id?: string | null;
+  scene_id?: string | null;
   id: string;
   revision: number;
   status: GenerationUnitStatus;
@@ -559,6 +561,10 @@ export interface ShotContinuity {
   scene_state?: string;
 }
 export interface Shot {
+  can_end_unit?: boolean;
+  predecessor_shot_id?: string | null;
+  source_paragraphs?: number[];
+  dialogue?: { speaker: string; text: string; start_seconds?: number | null; end_seconds?: number | null; source: "native" | "dub" }[];
   id: string;
   scene_id: string;
   index: number;
@@ -610,6 +616,9 @@ export interface ShotRevision {
   updated_at: string;
 }
 export interface Storyboard {
+  review_issues?: ConsistencyIssue[];
+  template_versions?: Record<string, string>;
+  duration_policy?: "director" | "target" | "strict";
   shots: Shot[];
 }
 
@@ -807,6 +816,7 @@ export interface ShortDramaProjectResponse {
 }
 
 export interface DraftProjectRequest {
+  script_aspect_ratio?: "16:9" | "9:16" | "1:1" | "4:3";
   title: string;
   title_source?: "user" | "placeholder";
   project_type: ProjectType;
@@ -872,6 +882,7 @@ export interface RenderProjectRequest {
 }
 
 export interface PromptOptimizeRequest {
+  reference_purpose?: "primary" | "review";
   target: "project" | "shot" | "asset";
   target_id: string;
   source_text: string;

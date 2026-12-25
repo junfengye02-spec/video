@@ -14,8 +14,10 @@ export interface FinalRenderPanelProps {
   episodePlan?: EpisodeOutlineItem[];
   episodeOutputs?: RenderReportOutput[];
   activeEpisodeNumber?: number | null;
+  showInternalPath?: boolean;
   strings?: UIStrings["production"]["finalRender"];
   onDownload: () => Promise<void>;
+  onPlayableChange?: (url: string | null) => void;
 }
 
 export function FinalRenderPanel({
@@ -26,10 +28,12 @@ export function FinalRenderPanel({
   posterUrl = null,
   strings = getStrings("zh").production.finalRender,
   onDownload,
+  onPlayableChange,
   projectId = null,
   episodePlan = [],
   episodeOutputs = [],
   activeEpisodeNumber = null,
+  showInternalPath = false,
 }: FinalRenderPanelProps) {
   const downloadDisabled = !finalPath || downloading;
   const visibleFinalPath = finalPath?.startsWith("local://media/") ? null : finalPath;
@@ -38,7 +42,8 @@ export function FinalRenderPanel({
 
   useEffect(() => {
     setPreviewState("loading");
-  }, [finalRenderUrl]);
+    onPlayableChange?.(null);
+  }, [finalRenderUrl, onPlayableChange]);
 
   const handleDownload = async () => {
     if (downloadDisabled || downloadInFlightRef.current) {
@@ -94,8 +99,8 @@ export function FinalRenderPanel({
             aria-label={strings.previewLabel}
             className="final-video"
             controls
-            onError={() => setPreviewState("error")}
-            onLoadedData={() => setPreviewState("ready")}
+            onError={() => { setPreviewState("error"); onPlayableChange?.(null); }}
+            onLoadedData={() => { setPreviewState("ready"); onPlayableChange?.(finalRenderUrl); }}
             poster={posterUrl ?? undefined}
             preload="metadata"
             src={finalRenderUrl}
@@ -117,7 +122,7 @@ export function FinalRenderPanel({
           </div>
         ) : null}
       </div>
-      {visibleFinalPath ? (
+      {showInternalPath && visibleFinalPath ? (
         <p
           aria-label={`${strings.pathLabel}: ${visibleFinalPath}`}
           className="final-path"
@@ -126,15 +131,17 @@ export function FinalRenderPanel({
           {visibleFinalPath}
         </p>
       ) : null}
-      <button
-        className="secondary-button final-download-button async-action"
-        type="button"
-        disabled={downloadDisabled}
-        onClick={handleDownload}
-      >
-        <Download aria-hidden="true" size={16} />
-        {downloading ? strings.downloadingAction : strings.downloadAction}
-      </button>
+      <div className="production-delivery-actions">
+        <button
+          className={`${!downloadDisabled ? "primary-button" : "secondary-button"} final-download-button async-action`}
+          type="button"
+          disabled={downloadDisabled}
+          onClick={handleDownload}
+        >
+          <Download aria-hidden="true" size={16} />
+          {downloading ? strings.downloadingAction : strings.downloadAction}
+        </button>
+      </div>
       {isEpisodeRender ? (
         <div className="production-episode-renders">
           <h3>{strings.episodeListLabel}</h3>

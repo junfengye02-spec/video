@@ -178,10 +178,6 @@ export function useResourceLibraryController({
     () => filterAssets(visibleAssets, { kind, query, sourceType }),
     [kind, query, sourceType, visibleAssets],
   );
-  const selectableIds = useMemo(
-    () => new Set(filteredAssets.filter((asset) => projectAssetIds.has(asset.id)).map((asset) => asset.id)),
-    [filteredAssets, projectAssetIds],
-  );
   const latestResourceItems = useMemo(() => {
     const mapped = new Map<string, { batchId: string; item: TaskItem }>();
     for (const task of resourceTasks) {
@@ -192,10 +188,16 @@ export function useResourceLibraryController({
     }
     return mapped;
   }, [resourceTasks]);
+  const selectableIds = useMemo(() => new Set(filteredAssets.filter((asset) => {
+    const status = latestResourceItems.get(asset.id)?.item.status;
+    return projectAssetIds.has(asset.id) && asset.source_type !== "video_frame"
+      && asset.status === "ready" && (!status || status === "complete" || status === "cancelled");
+  }).map((asset) => asset.id)), [filteredAssets, projectAssetIds, latestResourceItems]);
   const hasActiveResourceTasks = resourceTasks.some((task) => [
     "queued",
     "running",
     "waiting_dependency",
+    "waiting_provider",
     "awaiting_payment",
   ].includes(task.status));
 
@@ -282,8 +284,7 @@ export function useResourceLibraryController({
     panelOpenerRef.current = opener;
     const plannedAsset = assetId
       ? projectAssets.find((asset) => asset.id === assetId && asset.planned)
-      : filteredAssets.find((asset) => asset.planned)
-        ?? projectAssets.find((asset) => asset.planned);
+      : filteredAssets.find((asset) => asset.planned && selectableIds.has(asset.id));
     setPanel({ mode: "generate", assetId: plannedAsset?.id });
   };
   const closePanel = () => {
@@ -318,7 +319,11 @@ export function useResourceLibraryController({
   };
 
   const handleGenerate = async (payload: GenerateImagesRequest) => {
-    if (operationPending || !onGenerateImages) return;
+    if (operationPending || generationPending || !onGenerateImages) return;
+    if (panel.mode === "generate" && panel.assetId && (!selectedGenerationAsset || !selectableIds.has(panel.assetId))) {
+      setGenerationError({kind:"message", message:"资产状态已变化，请关闭面板后重新选择。"});
+      return;
+    }
     const parameters = imageGenerationParameters(payload);
     const retryBillingJobId = pendingGenerationQuote
       && sameImageGenerationParameters(parameters, pendingGenerationQuote.parameters)
@@ -347,13 +352,7 @@ export function useResourceLibraryController({
   };
 
   const toggleResourceSelection = (assetId: string, selected: boolean) => {
-    if (!selectableIds.has(assetId) || [
-      "queued",
-      "running",
-      "waiting_dependency",
-      "awaiting_payment",
-      "failed",
-    ].includes(latestResourceItems.get(assetId)?.item.status ?? "")) return;
+    if (!selectableIds.has(assetId) || operationPending || generationPending) return;
     setSelectedResourceIds((current) => {
       const next = new Set(current);
       if (selected) next.add(assetId); else next.delete(assetId);
@@ -362,18 +361,14 @@ export function useResourceLibraryController({
   };
 
   const toggleAllResources = () => {
-    const available = [...selectableIds].filter((id) => ![
-      "queued",
-      "running",
-      "waiting_dependency",
-      "awaiting_payment",
-      "failed",
-    ].includes(latestResourceItems.get(id)?.item.status ?? ""));
-    setSelectedResourceIds(selectedResourceIds.size === available.length ? new Set() : new Set(available));
+    if (operationPending || generationPending) return;
+    setSelectedResourceIds([...selectableIds].every(id => selectedResourceIds.has(id))
+      ? new Set() : new Set(selectableIds));
   };
 
   const handleGenerateSelected = async (imageModel?: string) => {
-    if (!onGenerateImages || selectedResourceIds.size === 0) return;
+    if (!onGenerateImages || operationPending || generationPending || !selectedResourceIds.size
+      || [...selectedResourceIds].some(id => !selectableIds.has(id))) return;
     const first = projectAssets.find((asset) => selectedResourceIds.has(asset.id));
     if (!first) return;
     setGenerationPending(true);
@@ -401,6 +396,7 @@ export function useResourceLibraryController({
 
   const handleRetryResource = async (batchId: string, itemId: string) => {
     if (!onRetryTaskItem || retryingItemId) return;
+    setGenerationError(null);
     setRetryingItemId(itemId);
     try {
       const task = await onRetryTaskItem(batchId, itemId);
@@ -472,6 +468,6 @@ export function useResourceLibraryController({
     openDetail, openUpload, openGenerate, closePanel,
     handleBind, handleUpload, handleGenerate, handleOptimizePrompt,
     handleOptimizationInputChange, handleAddToProject, setDrawerDirty,
-    toggleResourceSelection, toggleAllResources, handleGenerateSelected, handleRetryResource,
+    setSelectedResourceIds, toggleResourceSelection, toggleAllResources, handleGenerateSelected, handleRetryResource,
   };
 }

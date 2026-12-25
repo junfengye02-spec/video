@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from copy import deepcopy
@@ -21,7 +22,7 @@ from server.app.generation_units.prompt import PROMPT_CONTRACT_VERSION
 from server.app.generation_units.publication import (
     generation_unit_billing_operation,
 )
-from server.app.openmontage_runner import generate_billed_generation_unit
+from server.app.openmontage_runner import VideoFrameContractUnsupported, generate_billed_generation_unit
 from server.app.projects.repository import ProjectRepository
 from server.app.provider.newapi import NewApiCallError, NewApiRateLimited
 from server.app.storage import WorkbenchStore
@@ -81,6 +82,7 @@ def execute_generation_unit_video(
         )
 
     frozen_unit = dict(payload["generation_unit"])
+    frozen_unit["request_preview"] = payload.get("request_preview")
     frozen_unit["source_shot_versions"] = dict(payload["source_shot_versions"])
     frozen_unit["profile_revision"] = str(payload["profile_revision"])
     context.report_progress(5)
@@ -107,6 +109,8 @@ def execute_generation_unit_video(
                         context.batch_snapshot.get("project_aspect_ratio") or "9:16"
                     ),
                 )
+    except VideoFrameContractUnsupported as exc:
+        raise PermanentTaskError(exc.code, exc.message) from None
     except PaymentRequiredQuote as exc:
         raise TaskAwaitingPayment(exc.job_id) from None
     except InsufficientBalance:
@@ -134,7 +138,6 @@ def execute_generation_unit_video(
         raise RetryableTaskError(
             "provider_pricing_unavailable",
             "Video provider pricing is temporarily unavailable",
-            retry_delay_seconds=0.25,
         ) from exc
     except ProviderGenerationFailed as exc:
         raise PermanentTaskError(
@@ -146,7 +149,6 @@ def execute_generation_unit_video(
         raise RetryableTaskError(
             "provider_call_failed",
             "Video provider call failed",
-            retry_delay_seconds=0.25,
         ) from exc
 
     context.report_progress(90)
@@ -235,13 +237,28 @@ def _load_and_validate_snapshot(
         or not isinstance(versions, dict)
         or not isinstance(frozen_source_segment_ids, list)
         or not isinstance(prompt_contract, dict)
-        or prompt_contract.get("version") != PROMPT_CONTRACT_VERSION
+        or prompt_contract.get("version")
+        != (PROMPT_CONTRACT_VERSION if "predecessor_unit_id" in raw_unit else 1)
         or not isinstance(payload.get("compiled_prompt"), str)
         or not payload["compiled_prompt"].strip()
     ):
         raise PermanentTaskError(
             "generation_unit_snapshot_invalid",
             "Frozen generation unit task inputs are invalid",
+        )
+    dependency = payload.get("dependency")
+    if "predecessor_unit_id" in raw_unit and (
+        raw_unit["predecessor_unit_id"]
+        != (
+            dependency.get("previous_generation_unit_id")
+            if isinstance(dependency, dict)
+            else None
+        )
+        or raw_unit.get("timeline_duration_seconds") != record.timeline_duration_seconds
+    ):
+        raise PermanentTaskError(
+            "generation_unit_snapshot_stale",
+            "Generation unit predecessor or out point changed",
         )
     source_ids = [str(value) for value in raw_unit.get("source_shot_ids") or []]
     source_beat_ids = [str(value) for value in raw_unit.get("source_beat_ids") or []]
@@ -355,7 +372,22 @@ def _apply_previous_unit_tail(
             or previous.status != "complete"
             or not previous.active
             or not previous.output_path
+            or not (
+                media_store.project_dir(context.project_id) / previous.output_path
+            ).is_file()
             or not isinstance(tail, dict)
+            or not tail.get("asset_id")
+            or tail.get("frame_version") != previous_revision
+            or tail.get("out_point_seconds", previous.timeline_duration_seconds)
+            != previous.timeline_duration_seconds
+            or (
+                previous.timeline_duration_seconds is not None
+                and not (
+                    0
+                    <= float(tail.get("sample_time_seconds", -1))
+                    < previous.timeline_duration_seconds
+                )
+            )
         ):
             raise TaskWaitingDependency(
                 PREVIOUS_GENERATION_UNIT_MISSING_CODE,
@@ -364,9 +396,14 @@ def _apply_previous_unit_tail(
     if not dependency.get("inherit_previous_tail"):
         return
     tail_path = str(tail.get("path") or "")
+    frame = media_store.project_dir(context.project_id) / tail_path
     if (
         not tail_path
-        or not (media_store.project_dir(context.project_id) / tail_path).is_file()
+        or not frame.is_file()
+        or (
+            tail.get("frame_sha256")
+            and hashlib.sha256(frame.read_bytes()).hexdigest() != tail["frame_sha256"]
+        )
     ):
         raise TaskWaitingDependency(
             PREVIOUS_GENERATION_UNIT_MISSING_CODE,
@@ -396,12 +433,14 @@ def _apply_previous_unit_tail(
     continuity = dict(source_shots[0].get("continuity") or {})
     continuity.update(
         {
+            "mode": "carry",
+            "inherit_previous_tail": True,
             "inherited_first_frame_asset_id": asset_id,
             "first_frame": {
                 "asset_id": asset_id,
                 "version": previous_revision,
                 "status": "ready",
-                "source": "generation_unit_tail",
+                "source": "inherited",
                 "origin_generation_unit_id": previous_id,
                 "origin_generation_unit_revision": previous_revision,
             },

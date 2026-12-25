@@ -1,0 +1,12 @@
+export const defaultsKey = "mise.episode.models.v1";
+export const initialModels = {text:"gpt-5.5", image:"gpt-image-2", video:"omni_flash-10s"};
+export function readModels() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(defaultsKey) ?? "{}");
+    const result = {...initialModels};
+    for (const key of Object.keys(result) as (keyof typeof result)[]) {
+      if (typeof stored?.[key] === "string" && stored[key].trim()) result[key] = stored[key];
+    }
+    return result;
+  } catch { return initialModels; }
+}

@@ -96,7 +96,8 @@ describe("ProjectsPage", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByRole("heading", { name: "让想法入镜" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "我的项目" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", {name:"灵感创作"}));
     fireEvent.click(screen.getByRole("tab", { name: "品牌叙事" }));
     fireEvent.click(screen.getByRole("button", { name: "创作设置" }));
     chooseSelectMenuOption("画幅", "9:16");
@@ -274,9 +275,9 @@ describe("ProjectsPage", () => {
         onProgress: expect.any(Function),
       }),
     ));
-    expect(await screen.findByRole("status", { name: "当前路径" })).toHaveTextContent(
+    await waitFor(() => expect(screen.getByRole("status", { name: "当前路径" })).toHaveTextContent(
       "/projects/p1/storyboard",
-    );
+    ));
   });
 
   it("does not overwrite a conflicting import when confirmation is cancelled", async () => {

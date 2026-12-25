@@ -794,7 +794,7 @@ describe("App routes", () => {
         window.history.pushState({}, "", destination);
         window.dispatchEvent(new PopStateEvent("popstate"));
       });
-      expect(await screen.findByRole("heading", { name: "让想法入镜" })).toBeInTheDocument();
+      expect(await screen.findByRole("heading", { name: destination === "/projects/new" ? "新建项目" : "我的项目" })).toBeInTheDocument();
 
       await act(async () => {
         pendingLoad.resolve({
@@ -917,6 +917,7 @@ describe("App routes", () => {
     });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     renderAppAt("/projects/p1/storyboard");
+    fireEvent.click(await screen.findByRole("button", {name: /^查看镜头 01/}));
     const prompt = await screen.findByLabelText<HTMLTextAreaElement>(zh.shotEditor.promptLabel);
     const resourcesLink = screen.getByRole("link", { name: zh.resources.title });
     const unload = new Event("beforeunload", { cancelable: true });
@@ -970,6 +971,7 @@ describe("App routes", () => {
     renderAppAt("/projects/p1/settings");
     await screen.findByLabelText(zh.continuity.worldview);
     fireEvent.click(screen.getByRole("link", { name: "分镜" }));
+    fireEvent.click(await screen.findByRole("button", {name: /^查看镜头 01/}));
     const prompt = await screen.findByLabelText(zh.shotEditor.promptLabel);
     fireEvent.change(prompt, { target: { value: "未保存的历史导航草稿" } });
 
@@ -993,7 +995,7 @@ describe("App routes", () => {
     });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     renderAppAt("/projects/p1/storyboard");
-    await screen.findByLabelText(zh.shotEditor.promptLabel);
+    await screen.findByRole("region", {name: "整集分镜总览"});
     fireEvent.click(screen.getByRole("link", { name: "全局设定" }));
     const worldview = await screen.findByLabelText(zh.continuity.worldview);
     fireEvent.change(worldview, { target: { value: "未保存的历史全局设定" } });
@@ -1091,7 +1093,8 @@ describe("App routes", () => {
     const opener = await screen.findByRole("button", {
       name: zh.resources.viewAsset("Reference asset"),
     });
-    await waitFor(() => expect(opener.querySelector("img")).toHaveAttribute("src", resolved));
+    const preview = await screen.findByRole("button", { name: "放大预览 Reference asset" });
+    await waitFor(() => expect(preview.querySelector("img")).toHaveAttribute("src", resolved));
     fireEvent.click(opener);
 
     const detail = screen.getByRole("dialog", { name: zh.resources.detailDialogTitle });
@@ -1208,7 +1211,7 @@ describe("App routes", () => {
     const finalDialog = screen.getByRole("dialog", { name: "确认最终蓝图" });
     fireEvent.click(within(finalDialog).getByRole("button", { name: "确认并进入分镜" }));
 
-    expect((await screen.findAllByText(zh.storyboardPage.shotListLabel)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("整集分镜总览")).length).toBeGreaterThan(0);
     expect(apiMocks.approveStoryboard).toHaveBeenCalledWith("p1");
     expect(window.location.pathname).toBe("/projects/p1/storyboard");
   });

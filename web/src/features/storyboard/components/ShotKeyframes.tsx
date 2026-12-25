@@ -1,4 +1,4 @@
-import { ImagePlus, RefreshCw, X } from "lucide-react";
+import { ChevronRight, ImagePlus, RefreshCw, X } from "lucide-react";
 import {
   useEffect,
   useMemo,
@@ -220,14 +220,24 @@ export function ShotKeyframes({
     ? strings.firstFrameSourceAi
     : strings.tailFrameSourceExtracted;
 
+  const summaryMeta = draft.continuity.stale
+    ? strings.frameStaleStatus
+    : explicitId || draft.continuity.last_frame_asset_id
+      ? [explicitId ? "已设首帧" : null, draft.continuity.last_frame_asset_id ? "已设尾帧" : null].filter(Boolean).join(" · ")
+      : "默认自动 · 按需展开";
+
   return (
     <section className={styles.section} aria-labelledby="shot-keyframes-title">
-      <div className={styles.sectionHeading}>
-        <h3 id="shot-keyframes-title">{strings.keyframesSectionTitle}</h3>
-        <span>{draft.continuity.stale ? strings.frameStaleStatus : strings.frameReadyStatus}</span>
-      </div>
-
-      <div className={styles.continuityControls}>
+      <details className={styles.disclosure}>
+        <summary className={styles.disclosureSummary}>
+          <span className={styles.disclosureTitle}>
+            <ChevronRight className={styles.disclosureChevron} size={15} aria-hidden="true" />
+            <h3 id="shot-keyframes-title">{strings.keyframesSectionTitle}</h3>
+          </span>
+          <span className={styles.disclosureMeta}>{summaryMeta}</span>
+        </summary>
+        <div className={styles.disclosureBody}>
+          <div className={styles.continuityControls}>
         <SelectMenu
             label={strings.continuityModeLabel}
             value={draft.continuity.mode}
@@ -359,6 +369,8 @@ export function ShotKeyframes({
           ) : null}
         </div>
       ) : null}
+        </div>
+      </details>
     </section>
   );
 }

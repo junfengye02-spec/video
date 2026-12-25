@@ -1,8 +1,9 @@
 import { ImageOff, LoaderCircle } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { AssetImageButton } from "./AssetImageButton";
 import type { UIStrings } from "../../i18n";
 
-function isVideoUrl(url: string): boolean {
+export function isVideoUrl(url: string): boolean {
   return /\.(?:mp4|mov|webm)(?:[?#]|$)/i.test(url);
 }
 
@@ -10,11 +11,13 @@ export function AssetMediaPreview({
   url,
   label,
   controls = false,
+  disabled,
   strings,
 }: {
   url: string;
   label: string;
   controls?: boolean;
+  disabled?: boolean;
   strings: UIStrings["resources"];
 }) {
   const [state, setState] = useState<"empty" | "loading" | "ready" | "failed">(
@@ -28,7 +31,7 @@ export function AssetMediaPreview({
     setState(url ? "loading" : "empty");
   }, [url]);
 
-  return (
+  const frame = (
     <span className="asset-media-frame" data-media-state={state}>
       {url && state !== "failed" ? (
         isVideoUrl(url) ? (
@@ -65,4 +68,6 @@ export function AssetMediaPreview({
       ) : null}
     </span>
   );
+  return !url || state === "failed" || isVideoUrl(url) ? frame :
+    <AssetImageButton disabled={disabled} url={url} label={label}>{frame}</AssetImageButton>;
 }

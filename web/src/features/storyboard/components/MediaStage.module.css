@@ -16,7 +16,7 @@
   gap: var(--space-5);
   padding: 0 var(--space-5);
   border-bottom: 1px solid var(--color-line);
-  background: rgb(243 243 241 / 86%);
+  background: color-mix(in srgb, var(--color-surface) 92%, var(--color-surface-raised));
 }
 
 .heading > div {
@@ -33,14 +33,14 @@
 
 .heading h2 {
   font-size: .875rem;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .heading > div > span {
-  color: var(--color-ink-faint);
+  color: var(--color-ink-muted);
   font-family: var(--font-mono);
-  font-size: .625rem;
-  letter-spacing: .04em;
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .heading p {
@@ -174,7 +174,7 @@
   background: rgb(17 18 20 / 42%);
   color: #ffffff;
   font-size: .8125rem;
-  font-weight: 650;
+  font-weight: 600;
   backdrop-filter: blur(2px);
 }
 
@@ -215,7 +215,8 @@
 
 .controls > span {
   font-family: var(--font-mono);
-  font-size: .625rem;
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 

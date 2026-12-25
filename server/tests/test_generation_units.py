@@ -26,6 +26,22 @@ from server.tests.test_api import (
 )
 
 
+def _fake_native_video_provider(monkeypatch):
+    # These integration scenarios explicitly simulate a provider with frame binding.
+    monkeypatch.setattr(
+        "server.app.openmontage_runner._newapi_provider_contracts",
+        lambda model: [
+            {
+                "supports": {
+                    "image_to_video": True,
+                    "first_last_frame_to_video": True,
+                    "reference_to_video": True,
+                }
+            }
+        ],
+    )
+
+
 def _v2_app(tmp_path):
     app = create_app(
         db_path=tmp_path / "workbench.db",
@@ -190,7 +206,10 @@ def test_protected_query_validates_versions_and_prefers_inflight_replacement(tmp
         assert [unit["id"] for unit in allowed_stale] == [replacement.id]
 
 
-def test_preview_can_replace_a_unit_after_its_storyboard_shot_changes(tmp_path):
+def test_preview_can_replace_a_unit_after_its_storyboard_shot_changes(
+    tmp_path, monkeypatch
+):
+    _fake_native_video_provider(monkeypatch)
     app = _v2_app(tmp_path)
     with TestClient(app) as client:
         project_id, storyboard = _project(app, client)
@@ -248,6 +267,7 @@ def test_preview_can_replace_a_unit_after_its_storyboard_shot_changes(tmp_path):
 def test_render_readiness_rejects_active_units_from_an_older_shot_version(
     tmp_path, monkeypatch
 ):
+    _fake_native_video_provider(monkeypatch)
     from server.app import main as main_module
 
     app = _v2_app(tmp_path)
@@ -488,7 +508,8 @@ def test_v2_preview_reads_only_authoritative_inputs_and_confirmation_rebuilds(tm
         assert bypass.status_code == 422
 
 
-def test_v2_submit_is_strict_idempotent_and_detects_stale_plan(tmp_path):
+def test_v2_submit_is_strict_idempotent_and_detects_stale_plan(tmp_path, monkeypatch):
+    _fake_native_video_provider(monkeypatch)
     app = _v2_app(tmp_path)
     with TestClient(app) as client:
         project_id, storyboard = _project(app, client, mergeable=True)
@@ -607,6 +628,7 @@ def test_v2_submit_is_strict_idempotent_and_detects_stale_plan(tmp_path):
 def test_overlong_preview_uses_project_cache_and_submit_is_cache_only(
     tmp_path, monkeypatch
 ):
+    _fake_native_video_provider(monkeypatch)
     from server.app import main as main_module
     from server.app.video_model_settings.service import VideoModelDurationService
 
@@ -851,10 +873,13 @@ def test_overlong_preview_uses_project_cache_and_submit_is_cache_only(
         assert stale_target_detail["reason"] == "authoritative_inputs_changed"
 
 
-def test_same_model_regeneration_stages_a_new_unit_revision(tmp_path):
+def test_same_model_regeneration_stages_a_new_unit_revision(tmp_path, monkeypatch):
+    _fake_native_video_provider(monkeypatch)
     app = _v2_app(tmp_path)
     with TestClient(app) as client:
         project_id, storyboard = _project(app, client, mergeable=True)
+        # Inspect staging deterministically, without a racing worker claiming the revision.
+        assert app.state.task_worker.stop()
         initial_plan = _preview(client, project_id, storyboard).json()
         initial_unit_ids = [unit["id"] for unit in initial_plan["generation_units"]]
         initial = client.post(

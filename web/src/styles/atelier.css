@@ -1,0 +1,148 @@
+/*
+ * mise studio — Atelier global polish layer
+ * Loaded after legacy stylesheets to harmonize typography, scrollbars,
+ * focus states, tabular numerals, and tonal surface hierarchy.
+ */
+
+:root {
+  accent-color: var(--color-accent, #1a5fd1);
+}
+
+/* Crisp scrollbars across browsers */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(26 29 33 / 18%) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: rgb(26 29 33 / 18%);
+  background-clip: content-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgb(26 29 33 / 30%);
+  background-clip: content-box;
+}
+
+/* Consistent tabular figures for numbers, durations, counts, and currency */
+time,
+progress,
+input[type="number"],
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Harmonize legacy global form controls */
+:where(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+  border-color: var(--color-line-strong, rgb(26 29 33 / 14%));
+  border-radius: var(--radius-2, 8px);
+  background: var(--color-surface-raised, #ffffff);
+  color: var(--color-ink, #1a1d21);
+  font-size: 0.875rem;
+  transition:
+    border-color var(--duration-fast, 140ms) var(--ease-standard, ease),
+    box-shadow var(--duration-fast, 140ms) var(--ease-standard, ease),
+    background-color var(--duration-fast, 140ms) var(--ease-standard, ease);
+}
+
+:where(input:not([type="checkbox"]):not([type="radio"]), select, textarea):focus-visible {
+  border-color: var(--color-accent, #1a5fd1);
+  box-shadow: 0 0 0 3px var(--color-focus-ring, rgb(26 95 209 / 20%));
+  outline: none;
+}
+
+/* Harmonize legacy eyebrow labels away from harsh uppercase micro-text */
+.eyebrow,
+.rail-label {
+  color: var(--color-ink-muted, #68707d);
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  text-transform: none;
+}
+
+/* Harmonize legacy toast styling with quiet light obsidian pill */
+.toast-region {
+  border: 1px solid rgb(255 255 255 / 10%);
+  border-radius: var(--radius-3, 12px);
+  background: var(--color-ink, #1a1d21);
+  box-shadow: var(--shadow-floating);
+  color: #ffffff;
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+/* Harmonize legacy status pills — quiet flat tags */
+.status-pill {
+  border-radius: var(--radius-1, 5px);
+  padding: 2px 7px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.status-ready,
+.status-complete {
+  background: var(--color-success-soft, #e8f5ee);
+  color: var(--color-success, #18794e);
+}
+
+.status-generating {
+  background: var(--color-accent-soft, #e9f0fc);
+  color: var(--color-accent-strong, #154ca8);
+}
+
+.status-failed {
+  background: var(--color-danger-soft, #fdeeec);
+  color: var(--color-danger, #b42318);
+}
+
+/* Harmonize logo wordmark weight for clean PingFang SC / SF Pro pairing */
+.mise-logo-wordmark {
+  font-size: 14px;
+  letter-spacing: -0.015em;
+}
+
+.mise-logo-wordmark strong {
+  font-weight: 600;
+}
+
+.mise-logo-wordmark span {
+  font-size: 12.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+/* Harmonize legacy command buttons with precision studio radii */
+.mise-command,
+.primary-button,
+.secondary-button {
+  min-height: 34px;
+  padding: 0 13px;
+  border-radius: var(--radius-2, 7px);
+  font-weight: 500;
+}
+
+/* Ensure legacy primary/secondary buttons match director blue system */
+.primary-button:hover:not(:disabled) {
+  background: var(--color-accent-strong, #164da6);
+  transform: none;
+}
+
+.secondary-button:hover:not(:disabled) {
+  background: var(--color-surface, #fafbfc);
+  border-color: rgb(24 26 31 / 20%);
+  transform: none;
+}

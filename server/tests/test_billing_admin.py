@@ -11,7 +11,6 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
 
 os.environ.setdefault("AUTH_HMAC_SECRET", "x" * 32)
 
@@ -42,11 +41,12 @@ NOW = datetime(2026, 7, 12, 4, 5, 6, tzinfo=timezone.utc)
 
 
 @pytest.fixture
-def db():
+def db(tmp_path):
+    # Background dispatchers must not roll back the fixture's DBAPI transaction.
+    # Use independent connections to the same isolated database.
     engine = create_engine(
-        "sqlite+pysqlite:///:memory:",
+        f"sqlite+pysqlite:///{(tmp_path / 'billing.sqlite3').as_posix()}",
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
     with Session(engine, expire_on_commit=False) as session:

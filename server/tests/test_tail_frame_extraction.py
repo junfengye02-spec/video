@@ -106,3 +106,18 @@ def test_failed_extraction_preserves_existing_tail_frame(tmp_path):
 
     assert existing.read_bytes() == before
 
+
+
+def test_adopted_out_point_uses_last_pts_strictly_before_cut(tmp_path):
+    video = _video_with_black_tail(tmp_path)
+    request = dict(video_path=video, output_dir=tmp_path, shot_id="s1", video_version=1)
+    first = extract_tail_frame(**request, out_point_seconds=0.55)
+    assert first.sample_time_seconds == 0.5
+    second = extract_tail_frame(**request, out_point_seconds=0.5)
+    assert second.sample_time_seconds == 0.4
+    assert second.duration_seconds == 1.0
+    assert not second.reused
+    with pytest.raises(ValueError, match="shorter"):
+        extract_tail_frame(**request, out_point_seconds=1.5)
+    with pytest.raises(ValueError, match="non-black"):
+        extract_tail_frame(**request, out_point_seconds=1.0)

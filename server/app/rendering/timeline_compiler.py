@@ -121,6 +121,16 @@ def compile_legacy_edit_timeline(
             clip.source_out_seconds - clip.source_in_seconds,
             source_rate,
         )
+        if storyboard.get("duration_policy") == "strict" and clip.generation_unit_id:
+            # Round shared cut points once. Rounding each length independently
+            # can insert a blank frame or overlap the following unit.
+            end = clip.timeline_start_seconds + clip.timeline_duration_seconds
+            duration_frames = _frames(end, output_rate) - start_frames
+            # Express an unretimed unit trim in output ticks, even when the
+            # media frame rate differs. The reference keeps its native rate.
+            if clip.source_in_seconds == 0 and clip.playback_rate == 1:
+                source_rate = output_rate
+                source_duration_frames = duration_frames
         timeline_clip = TimelineClip(
             id=clip.id,
             media_reference_id=reference_id,
@@ -288,6 +298,12 @@ def compile_render_plan_from_timeline(
                 source_height=int(media.get("video_height") or 0),
                 source_in_seconds=source_in,
                 source_out_seconds=source_out,
+                duration_policy=(
+                    "explicit_trim"
+                    if source_in > 0
+                    or source_out < float(media["duration_seconds"]) - 0.001
+                    else "full_source"
+                ),
                 source_handle_before_seconds=handle_before,
                 source_handle_after_seconds=handle_after,
                 timeline_start_seconds=timeline.output.time(cursor_frames).seconds(),

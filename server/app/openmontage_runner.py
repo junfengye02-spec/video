@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import re
 import json
 import mimetypes
 import os
@@ -57,7 +59,7 @@ from server.app.rendering import (
     generation_unit_timeline_assets,
 )
 from server.app.rendering.probe import probe_media
-from server.app.video_model_profiles import operation_for_shot, video_model_profile
+from server.app.video_model_profiles import operation_for_shot, request_duration_seconds, video_model_profile
 from tools.video._shared import probe_output
 
 RenderRuntime = Literal["remotion", "hyperframes", "ffmpeg"]
@@ -179,18 +181,9 @@ def _generation_duration_seconds(
         desired = None
     if desired is not None and desired <= 0:
         desired = None
-    if profile.duration_mode == "supported_values" and profile.supported_duration_seconds:
-        values = sorted(profile.supported_duration_seconds)
-        if desired is None:
-            return values[0]
-        return min(values, key=lambda value: (abs(value - desired), value))
-    if profile.duration_mode == "flexible":
-        if desired is None:
-            desired = profile.min_duration_seconds
-        if desired is not None:
-            minimum = profile.min_duration_seconds or desired
-            maximum = profile.max_duration_seconds or desired
-            return min(max(desired, minimum), maximum)
+    legal_duration = request_duration_seconds(profile, desired)
+    if legal_duration is not None:
+        return legal_duration
     raise VideoFrameContractUnsupported("verified_duration_contract", "unknown")
 
 
@@ -538,6 +531,8 @@ def build_video_selector_inputs(
     asset_lookup: dict[str, dict[str, Any]],
     providers: list[Any] | None = None,
     project_aspect_ratio: str | None = None,
+    pending_first_frame: bool = False,
+    bind_extra_references: bool = False,
     db=None,
 ) -> dict[str, Any]:
     ordinary_references = resolve_shot_reference_image_paths(
@@ -553,6 +548,8 @@ def build_video_selector_inputs(
     ) = resolve_shot_keyframe_paths(
         project_dir, shot, asset_lookup
     )
+    if pending_first_frame:
+        first_frame_path = first_frame_asset_id = "pending:predecessor"
     provider_contracts = (
         providers
         if providers is not None
@@ -590,7 +587,9 @@ def build_video_selector_inputs(
         inputs["referenced_asset_ids"] = (
             [first_frame_asset_id] if first_frame_asset_id else []
         )
-    elif operation == "reference_to_video":
+    if operation == "reference_to_video" or (
+        bind_extra_references and operation in {"image_to_video", "first_last_frame_to_video"}
+    ):
         reference_image_paths: list[str] = []
         referenced_asset_ids: list[str] = []
         frame_roles: list[str] = []
@@ -658,10 +657,12 @@ def build_video_selector_inputs(
         if reference_image_paths:
             inputs["reference_image_paths"] = reference_image_paths
             inputs["referenced_asset_ids"] = referenced_asset_ids
-        if frame_roles:
-            inputs["frame_reference_roles"] = frame_roles
         if asset_reference_roles:
             inputs["asset_reference_roles"] = asset_reference_roles
+        if operation != "reference_to_video":
+            return inputs
+        if frame_roles:
+            inputs["frame_reference_roles"] = frame_roles
         if first_frame_path and last_frame_path:
             inputs["degraded_from_operation"] = "first_last_frame_to_video"
         elif first_frame_path:
@@ -1404,6 +1405,189 @@ def generate_billed_shot(
     }
 
 
+def _unit_request_inputs(
+    *,
+    project_dir: str | Path,
+    generation_unit: dict[str, Any],
+    source_shots: list[dict[str, Any]],
+    compiled_prompt: str,
+    series_bible: dict[str, Any],
+    project_aspect_ratio: str | None,
+    preview: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    model = generation_unit["model_id"]
+    profile = generation_unit.get("profile") or {}
+    providers = _newapi_provider_contracts(model)
+    if profile.get("verification_status") is not None:
+        verified = profile["verification_status"] == "verified"
+        start = verified and profile.get("supports_start_frame", False)
+        providers = [
+            {
+                "supports": {
+                    "image_to_video": start,
+                    "first_last_frame_to_video": start
+                    and profile.get("supports_end_frame", False),
+                    "reference_to_video": True,
+                },
+                "max_reference_images": profile.get("max_reference_images"),
+            }
+        ]
+    assets = {
+        str(asset["id"]): asset
+        for asset in series_bible.get("assets", [])
+        if isinstance(asset, dict) and asset.get("id")
+    }
+    shot = _generation_unit_request_shot(
+        generation_unit=generation_unit,
+        source_shots=source_shots,
+        compiled_prompt=compiled_prompt,
+    )
+    # The synthetic unit ID cannot match reverse links stored on assets.
+    # Resolve them against each original shot before constructing the request.
+    for source in source_shots:
+        for aid in resolve_shot_asset_ids(source, assets):
+            if aid not in shot["asset_ids"]:
+                shot["asset_ids"].append(aid)
+    predecessor = generation_unit.get("predecessor_unit_id")
+    inherited = bool(
+        predecessor and not shot["continuity"].get("explicit_user_first_frame_asset_id")
+    )
+    selector = build_video_selector_inputs(
+        project_dir=project_dir,
+        shot=shot,
+        prompt=compiled_prompt,
+        video_model=model,
+        output_path=Path(project_dir)
+        / "assets"
+        / "video"
+        / "units"
+        / generation_unit["id"]
+        / f"v{generation_unit['revision']}.mp4",
+        asset_lookup=assets,
+        providers=providers,
+        project_aspect_ratio=project_aspect_ratio,
+        pending_first_frame=preview and inherited,
+        bind_extra_references=(
+            profile.get("verification_status") == "verified"
+            and (profile.get("max_reference_images") or 0) > 1
+        ),
+    )
+    operation = selector["operation"]
+    # During preview the start frame is a dependency slot, even if a concrete
+    # end frame is already bound. Validate the same pair used at dispatch.
+    if preview and inherited:
+        shot["continuity"].update(
+            mode="carry",
+            inherit_previous_tail=True,
+            inherited_first_frame_asset_id="pending:predecessor",
+        )
+    error = None
+    try:
+        require_native_video_frame_contract(shot, selector)
+    except VideoFrameContractUnsupported:
+        error = VIDEO_FRAME_CONTRACT_UNSUPPORTED_CODE
+    native_modes = {"image_to_video", "first_last_frame_to_video"}
+    if "predecessor_unit_id" in generation_unit and (
+        selector.get("degraded_from_operation")
+        or (inherited and operation not in native_modes)
+        or (
+            generation_unit["operation"] in native_modes
+            and operation != generation_unit["operation"]
+        )
+    ):
+        error = VIDEO_FRAME_CONTRACT_UNSUPPORTED_CODE
+    paths = _selector_image_paths(selector)
+    roles = {
+        row["image_index"]: row for row in selector.get("asset_reference_roles", [])
+    }
+    image_rows = []
+    encoded = []
+    for index, path in enumerate(paths):
+        role = roles.get(index + 1)
+        if role:
+            asset_id = role["asset_id"]
+            purpose = role["kind"]
+        else:
+            asset_id = selector["referenced_asset_ids"][index]
+            purpose = "end_frame" if index else "start_frame"
+        deferred = inherited and index == 0
+        data = None if preview and deferred else Path(path).read_bytes()
+        if not preview:
+            mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+            encoded.append(
+                f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+            )
+        image_rows.append(
+            {
+                "image_index": index + 1,
+                "role": purpose,
+                "asset_id": None if deferred else asset_id,
+                "sha256": None if deferred else hashlib.sha256(data).hexdigest(),
+            }
+        )
+    selector["encoded_images"] = encoded
+    if operation == "first_last_frame_to_video" and len(paths) < 2:
+        error = "frame_reference_missing"
+    if "predecessor_unit_id" in generation_unit:
+        for asset_id in shot.get("asset_ids") or []:
+            asset = assets.get(str(asset_id)) or {}
+            if (
+                asset.get("required")
+                and asset_id not in selector.get("referenced_asset_ids", [])
+            ) or (
+                asset.get("reference_images")
+                and not any(
+                    _resolve_project_reference_image(Path(project_dir), ref)
+                    for ref in asset["reference_images"]
+                )
+            ):
+                error = "reference_image_missing"
+        if operation == "first_last_frame_to_video" and any(
+            segment.get("transition") == "cut"
+            for segment in (generation_unit.get("prompt_segments") or [])[1:]
+        ):
+            error = "frame_interpolation_cut_conflict"
+        indices = re.findall(
+            r"(?:图|Image\s*#?)\s*(\d+)", compiled_prompt, re.IGNORECASE
+        )
+        if any(not 1 <= int(n) <= len(paths) for n in indices):
+            error = "reference_image_index_invalid"
+        if not error and image_rows:
+            bindings = [
+                f"Image {row['image_index']}: {row['role']}"
+                + (
+                    f" ({roles[row['image_index']]['label']})"
+                    if row["image_index"] in roles
+                    else ""
+                )
+                for row in image_rows
+            ]
+            selector["prompt"] = "\n".join([*bindings, compiled_prompt])
+    elif selector.get("frame_reference_roles") and not error:
+        selector["prompt"] = _reference_guided_frame_prompt(compiled_prompt, selector)
+    return selector, {
+        "unit_id": generation_unit["id"],
+        "model": model,
+        "operation": operation,
+        "prompt": selector["prompt"],
+        "size": selector["size"],
+        "seconds": selector["duration"],
+        "images": image_rows,
+        "predecessor_unit_id": predecessor,
+        "status": "blocked"
+        if error
+        else "waiting_dependency"
+        if predecessor
+        else "ready",
+        "error": error,
+    }
+
+
+def preview_generation_unit_request(**kwargs: Any) -> dict[str, Any]:
+    _, summary = _unit_request_inputs(**kwargs, preview=True)
+    return summary
+
+
 def generate_billed_generation_unit(
     *,
     db,
@@ -1439,43 +1623,21 @@ def generate_billed_generation_unit(
     ):
         raise NewApiCallError("generation unit execution snapshot is invalid")
 
-    project_path = Path(project_dir)
-    asset_lookup = {
-        str(asset.get("id")): asset
-        for asset in series_bible.get("assets", [])
-        if isinstance(asset, dict) and asset.get("id")
-    }
-    request_shot = _generation_unit_request_shot(
+    selector_inputs, summary = _unit_request_inputs(
+        project_dir=project_dir,
         generation_unit=generation_unit,
         source_shots=source_shots,
         compiled_prompt=compiled_prompt,
-    )
-    selector_inputs = build_video_selector_inputs(
-        project_dir=project_path,
-        shot=request_shot,
-        prompt=compiled_prompt,
-        video_model=model_id,
-        output_path=(
-            project_path
-            / "assets"
-            / "video"
-            / "units"
-            / unit_id
-            / f"v{revision}.mp4"
-        ),
-        asset_lookup=asset_lookup,
-        providers=_newapi_provider_contracts(model_id),
+        series_bible=series_bible,
         project_aspect_ratio=project_aspect_ratio,
     )
-    require_native_video_frame_contract(request_shot, selector_inputs)
-    prompt = str(selector_inputs.get("prompt") or compiled_prompt)
-    if selector_inputs.get("frame_reference_roles"):
-        prompt = _reference_guided_frame_prompt(compiled_prompt, selector_inputs)
-        selector_inputs["prompt"] = prompt
-    images = [
-        _reference_image_data_uri(path)
-        for path in _selector_image_paths(selector_inputs)
-    ]
+    expected = generation_unit.get("request_preview")
+    if summary["error"] or (expected and expected != summary):
+        raise VideoFrameContractUnsupported(
+            generation_unit["operation"], summary["operation"]
+        )
+    prompt = summary["prompt"]
+    images = selector_inputs.pop("encoded_images")
     request = prepare_video_generation_request(
         model=model_id,
         prompt=prompt,
@@ -1646,6 +1808,7 @@ def generate_billed_generation_unit(
         "provider_operation": selector_inputs["operation"],
         "requested_duration_seconds": requested_duration,
         "source_duration_seconds": published.source_duration_seconds,
+        "timeline_duration_seconds": published.timeline_duration_seconds,
         "referenced_asset_ids": selector_inputs.get("referenced_asset_ids", []),
         "publication_status": "published",
     }

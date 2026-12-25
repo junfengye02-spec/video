@@ -57,6 +57,7 @@ export function useProductionController({
     "queued",
     "running",
     "waiting_dependency",
+    "waiting_provider",
     "awaiting_payment",
   ].includes(activeJob.status));
   const renderDisabled = shotCount === 0 || rendering || serverRendering || preparing || submitting;
@@ -103,7 +104,17 @@ export function useProductionController({
     }
   };
 
+  const recover = async (action: () => Promise<void>) => {
+    setCommandError(null);
+    try {
+      await action();
+    } catch (error) {
+      setCommandError(commandErrorFrom(error, { fallback: errorStrings.renderFallback, onSessionExpired, walletAvailableUnits }));
+    }
+  };
+
   return {
+    recover,
     strings,
     commandError,
     confirmation,

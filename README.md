@@ -274,7 +274,7 @@ python -m alembic current
 python -m alembic check
 ```
 
-Revision `003` refuses to run while any unowned project remains. Authentication reserves migration revisions `001-009`; the previous billing/task deployment handoff covered `010-019`, with video-model duration settings at `019`; generation-unit segment coverage extends the current chain through `020`.
+Revision `003` refuses to run while any unowned project remains. Authentication reserves migration revisions `001-009`; the previous billing/task deployment handoff covered `010-019`, with video-model duration settings at `019`; generation-unit segment coverage is at `020`, model duration options at `021`, durable episode runs at `022`, and prompt revision history at `023`. See [episode production](docs/episode-production.md).
 
 For a phase-two database rollback, stop application writes, deploy the matching older application, and run `python -m alembic downgrade 002`. Restore the pre-migration PostgreSQL/SQLite/artifact backups if the ownership import itself must be reversed. Do not downgrade only the database while newer application instances are still serving traffic.
 
@@ -286,7 +286,7 @@ Use a maintenance window or an atomic application rollout so the contract-2 web 
 
 ```bash
 # 1. Keep GENERATION_UNITS_V2=false while deploying the contract-2 server.
-python -m alembic upgrade 020
+python -m alembic upgrade 023
 python -m alembic current
 python -m alembic check
 

@@ -15,7 +15,7 @@ from sqlalchemy.pool import StaticPool
 from server.app.auth.models import User
 from server.app.billing.models import GenerationJob
 from server.app.db.base import Base
-from server.app.projects.models import ProjectRecord
+from server.app.projects.models import EpisodeItem, EpisodeRun, ProjectRecord
 from server.app.wallet import service as wallet_service
 from server.app.wallet.models import WalletAccount, WalletEntry, WalletHold
 from server.app.wallet.provisioning import WalletProvisioner
@@ -947,3 +947,116 @@ def test_postgres_concurrent_resizes_keep_hold_and_wallet_equal(
         assert wallet is not None and hold is not None
         assert wallet.held_units == hold.amount_units
         assert hold.amount_units in target_amounts
+
+def test_postgres_concurrent_jobs_cannot_overbook_episode_budget(
+    postgres_engine: Engine,
+) -> None:
+    user_id, job_ids = seed_postgres_wallet_graph(
+        postgres_engine, balance_units=1_000_000, job_count=2
+    )
+    run_id = uuid.uuid4().hex
+    with Session(postgres_engine) as db:
+        project_id = db.get(GenerationJob, job_ids[0]).project_id
+        db.add(EpisodeRun(
+            id=run_id, owner_user_id=user_id, idempotency_key=run_id,
+            fingerprint="a" * 64, options={"budget_units": 100_000}, status="running",
+        ))
+        db.flush()
+        db.add(EpisodeItem(
+            project_id=project_id, run_id=run_id, position=0, title="test",
+            script="雨夜", stage="videos",
+        ))
+        db.commit()
+
+    def attempt(index: int) -> bool:
+        with Session(postgres_engine) as db:
+            try:
+                wallet_service.create_hold(
+                    db, user_id=user_id, job_id=job_ids[index], amount_units=80_000,
+                    expires_at=utcnow() + timedelta(hours=1),
+                )
+                db.commit()
+                return True
+            except wallet_service.InsufficientBalance as error:
+                assert "episode budget" in str(error)
+                db.rollback()
+                return False
+
+    assert sorted(run_threaded(2, attempt)) == [False, True]
+    with Session(postgres_engine) as db:
+        assert wallet_service.episode_run_cost(db, run_id) == (80_000, 0)
+        assert db.scalar(select(func.count(WalletHold.id))) == 1
+
+
+@pytest.mark.parametrize(
+    "options", [{}, {"budget_units": None}, {"budget_units": 110_000}]
+)
+def test_episode_optional_budget_never_bypasses_wallet_or_ledger(
+    db_session, user, funded_wallet, child_job, options
+):
+    db = db_session
+    run = EpisodeRun(
+        id="b" * 32,
+        owner_user_id=user.id,
+        idempotency_key="budget-test",
+        fingerprint="a" * 64,
+        options=options,
+        status="running",
+    )
+    db.add(run)
+    db.flush()
+    db.add(
+        EpisodeItem(
+            run_id=run.id,
+            project_id=child_job.project_id,
+            position=0,
+            title="test",
+            script="test",
+            stage="planning",
+        )
+    )
+    db.commit()
+    params = {
+        "user_id": user.id,
+        "job_id": child_job.id,
+        "expires_at": utcnow() + timedelta(minutes=5),
+    }
+    with pytest.raises(wallet_service.InsufficientBalance):
+        wallet_service.create_hold(db, amount_units=150_001, **params)
+    wallet_service.create_hold(db, amount_units=100_000, **params)
+    assert wallet_service.episode_run_cost(db, run.id) == (100_000, 0)
+    assert (
+        wallet_service.resize_active_hold(db, job_id=child_job.id, amount_units=150_001)
+        == "insufficient_funds"
+    )
+    assert (
+        wallet_service.capture_hold(db, child_job.id, amount_units=150_001)
+        == "payment_required"
+    )
+    if options.get("budget_units") is not None:
+        assert (
+            wallet_service.resize_active_hold(
+                db, job_id=child_job.id, amount_units=120_000
+            )
+            == "insufficient_funds"
+        )
+        assert (
+            wallet_service.capture_hold(db, child_job.id, amount_units=120_000)
+            == "payment_required"
+        )
+        final = 110_000
+    else:
+        assert (
+            wallet_service.resize_active_hold(
+                db, job_id=child_job.id, amount_units=120_000
+            )
+            == "resized"
+        )
+        final = 140_000
+    for _ in range(2):
+        assert (
+            wallet_service.capture_hold(db, child_job.id, amount_units=final)
+            == "captured"
+        )
+    assert wallet_service.episode_run_cost(db, run.id) == (0, final)
+    assert funded_wallet.balance_units == 150_000 - final

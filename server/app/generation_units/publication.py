@@ -6,7 +6,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from server.app.assets.service import MediaAssetRepository, compatible_asset_record
@@ -20,6 +20,7 @@ from server.app.generation_units.service import GenerationUnitService
 from server.app.media_files import relative_project_path
 from server.app.projects.models import ProjectRecord
 from server.app.storage import WorkbenchStore
+from server.app.tasks.models import TaskItem
 from server.app.tasks.service import TaskService
 
 
@@ -94,6 +95,10 @@ def publish_generation_unit_video_result(
         raise InvalidGenerationUnitPublication(
             "generation unit publication binding is invalid"
         )
+    if record.status == "complete" and not record.active:
+        # Reconciliation of an archived version must never reactivate it.
+        db.rollback()
+        return True
     if (
         record.status == "complete"
         and record.active
@@ -102,8 +107,14 @@ def publish_generation_unit_video_result(
         and (media_store.project_dir(project_id) / record.output_path).is_file()
     ):
         db.rollback()
-        _synchronize_publication_artifacts(media_store, db, record)
+        _sync_adopted_artifacts(media_store, db, record)
         return True
+    task = db.get(TaskItem, record.task_item_id)
+    frozen = (task.input_snapshot.get("generation_unit") or {}) if task else {}
+    # Already-submitted legacy jobs keep their original full-source policy.
+    out_point = (
+        record.timeline_duration_seconds if "predecessor_unit_id" in frozen else None
+    )
     db.commit()
 
     staged_path = media_store.staged_video_path(result_locator)
@@ -120,6 +131,7 @@ def publish_generation_unit_video_result(
         output_dir=tail_dir,
         shot_id=unit_id,
         video_version=revision,
+        out_point_seconds=out_point,
     )
     relative_path = f"assets/video/units/{unit_id}/v{revision}.mp4"
     destination = media_store.project_dir(project_id) / relative_path
@@ -167,6 +179,17 @@ def publish_generation_unit_video_result(
         media_store.inspect_staged_artifact,
     )._require_claim_locked(current_job, claim)
 
+    if db.scalar(
+        select(VideoGenerationUnit.revision).where(
+            VideoGenerationUnit.project_id == project_id,
+            VideoGenerationUnit.id == unit_id,
+            VideoGenerationUnit.revision > revision,
+            VideoGenerationUnit.active.is_(True),
+        )
+    ) is not None:
+        db.rollback()
+        return True
+
     repository = MediaAssetRepository(db, media_store)
     tail_path = relative_project_path(
         media_store.project_dir(project_id), extraction.path
@@ -210,8 +233,11 @@ def publish_generation_unit_video_result(
         "asset_id": tail_asset.id,
         "path": tail_path,
         "media_sha256": extraction.video_sha256,
+        "frame_sha256": hashlib.sha256(extraction.path.read_bytes()).hexdigest(),
         "sample_time_seconds": extraction.sample_time_seconds,
         "frame_version": revision,
+        "out_point_seconds": out_point or extraction.duration_seconds,
+        "semantic_review": "unverified",
     }
     diagnostics["publication"] = {
         "status": "published",
@@ -225,28 +251,59 @@ def publish_generation_unit_video_result(
     current.output_asset_id = output_asset_id
     current.output_path = relative_path
     current.source_duration_seconds = extraction.duration_seconds
-    current.timeline_duration_seconds = extraction.duration_seconds
+    current.timeline_duration_seconds = out_point or extraction.duration_seconds
     current.diagnostics_json = diagnostics
     project.updated_at = datetime.now(timezone.utc)
     db.commit()
 
-    _synchronize_tail_asset(
-        media_store=media_store,
-        project_id=project_id,
-        unit=current,
-        asset=compatible_asset_record(
-            tail_asset,
+    _sync_adopted_artifacts(media_store, db, current)
+    return True
+
+
+def _sync_adopted_artifacts(
+    media_store: WorkbenchStore,
+    db: Session,
+    current: VideoGenerationUnit,
+) -> None:
+    from server.app.assets.models import MediaAsset
+
+    project_id = current.project_id
+    # Serialize project file merges, including when a worker restarts after commit.
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(
+            update(ProjectRecord)
+            .where(ProjectRecord.id == project_id)
+            .values(updated_at=ProjectRecord.updated_at)
+        )
+    else:
+        db.scalar(
+            select(ProjectRecord.id)
+            .where(ProjectRecord.id == project_id)
+            .with_for_update()
+        )
+    db.refresh(current)
+    if not current.active:
+        db.rollback()
+        return
+    tail = (current.diagnostics_json or {}).get("tail_frame") or {}
+    tail_asset = db.get(MediaAsset, tail["asset_id"]) if tail.get("asset_id") else None
+    if tail_asset and tail_asset.origin_project_id == project_id:
+        _synchronize_tail_asset(
+            media_store=media_store,
             project_id=project_id,
-            storage_path=tail_path,
-        ),
-    )
+            unit=current,
+            asset=compatible_asset_record(
+                tail_asset,
+                project_id=project_id,
+                storage_path=tail_asset.storage_path,
+            ),
+        )
     _synchronize_publication_artifacts(media_store, db, current)
     TaskService(db).release_external_generation_unit_dependencies(
         project_id=project_id,
-        previous_generation_unit_id=unit_id,
-        previous_generation_unit_revision=revision,
+        previous_generation_unit_id=current.id,
+        previous_generation_unit_revision=current.revision,
     )
-    return True
 
 
 def _intent_matches(intent: Any, unit: VideoGenerationUnit) -> bool:
@@ -328,7 +385,23 @@ def _synchronize_publication_artifacts(
             metadata["active"] = (
                 metadata.get("revision") == unit.revision and unit.active
             )
-    record = {
+    record = generation_unit_video_asset(unit)
+    assets = [item for item in assets if item.get("id") != unit.output_asset_id]
+    assets.append(record)
+    manifest["assets"] = assets
+    metadata = dict(manifest.get("metadata") or {})
+    metadata["generation_units_v2"] = True
+    manifest["metadata"] = metadata
+    media_store.write_artifact(unit.project_id, "asset_manifest.json", manifest)
+    write_generation_execution_snapshot(
+        workbench=media_store,
+        snapshot=GenerationUnitService(db).snapshot(unit.project_id),
+    )
+
+
+
+def generation_unit_video_asset(unit: VideoGenerationUnit) -> dict[str, Any]:
+    return {
         "id": unit.output_asset_id,
         "type": "video",
         "path": unit.output_path,
@@ -349,6 +422,7 @@ def _synchronize_publication_artifacts(
         "generation_summary": "Generated as one authoritative video generation unit.",
         "metadata": {
             "generation_unit_id": unit.id,
+            "timeline_duration_seconds": unit.timeline_duration_seconds,
             "source_shot_ids": list(unit.source_shot_ids_json),
             "source_beat_ids": list(unit.source_beat_ids_json),
             "source_segment_ids": list(unit.source_segment_ids_json or []),
@@ -365,14 +439,3 @@ def _synchronize_publication_artifacts(
             "status": unit.status,
         },
     }
-    assets = [item for item in assets if item.get("id") != unit.output_asset_id]
-    assets.append(record)
-    manifest["assets"] = assets
-    metadata = dict(manifest.get("metadata") or {})
-    metadata["generation_units_v2"] = True
-    manifest["metadata"] = metadata
-    media_store.write_artifact(unit.project_id, "asset_manifest.json", manifest)
-    write_generation_execution_snapshot(
-        workbench=media_store,
-        snapshot=GenerationUnitService(db).snapshot(unit.project_id),
-    )

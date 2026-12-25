@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -16,17 +16,17 @@ from server.app.provider.newapi import (
     NewApiCallError,
     NewApiClient,
 )
+from server.app.video_model_profiles import DurationOptions
 from server.app.video_model_settings.models import VideoModelDurationSetting
 from server.app.video_model_settings.service import (
     VideoModelDurationConflict,
     VideoModelDurationService,
 )
 
-
 router = APIRouter(prefix="/api/admin", tags=["admin-video-models"])
 
 
-class UpdateVideoModelDurationRequest(BaseModel):
+class UpdateVideoModelDurationRequest(DurationOptions):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     call_duration_seconds: float = Field(gt=0)
@@ -57,7 +57,7 @@ class DeleteVideoModelDurationRequest(BaseModel):
         return value
 
 
-class VideoModelDurationSettingResponse(BaseModel):
+class VideoModelDurationSettingResponse(DurationOptions):
     provider: str
     model_id: str
     configuration_status: Literal["configured", "unconfigured"]
@@ -79,7 +79,9 @@ class AdminVideoModelDurationListResponse(BaseModel):
     models: list[AdminVideoModelDurationItem]
 
 
-def _require_admin_csrf(current: CurrentUser = Depends(require_csrf)) -> CurrentUser:
+def _require_admin_csrf(
+    current: Annotated[CurrentUser, Depends(require_csrf)],
+) -> CurrentUser:
     if current.role != "admin":
         raise HTTPException(status_code=403, detail="Administrator access required")
     return current
@@ -109,6 +111,7 @@ def _setting_response(
         configuration_status="configured",
         call_duration_seconds=setting.call_duration_seconds,
         version=setting.version,
+        **(setting.duration_options or {}),
         profile_revision=service.effective_profile_revision(
             setting.model_id,
             "text_to_video",
@@ -124,9 +127,9 @@ def _setting_response(
     response_model=AdminVideoModelDurationListResponse,
 )
 def list_video_model_duration_settings(
-    _current: CurrentUser = Depends(require_admin),
-    db: Session = Depends(get_db),
-    newapi: NewApiClient = Depends(get_newapi_client),
+    _current: Annotated[CurrentUser, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_db)],
+    newapi: Annotated[NewApiClient, Depends(get_newapi_client)],
 ) -> AdminVideoModelDurationListResponse:
     service = VideoModelDurationService(db)
     settings = service.list(provider="newapi")
@@ -170,8 +173,8 @@ def list_video_model_duration_settings(
 def update_video_model_duration_setting(
     model_id: str,
     body: UpdateVideoModelDurationRequest,
-    current: CurrentUser = Depends(_require_admin_csrf),
-    db: Session = Depends(get_db),
+    current: Annotated[CurrentUser, Depends(_require_admin_csrf)],
+    db: Annotated[Session, Depends(get_db)],
 ) -> VideoModelDurationSettingResponse:
     service = VideoModelDurationService(db)
     try:
@@ -179,6 +182,7 @@ def update_video_model_duration_setting(
             provider="newapi",
             model_id=model_id,
             call_duration_seconds=body.call_duration_seconds,
+            options=body,
             expected_version=body.expected_version,
             updated_by=current.id,
             reason=body.reason,
@@ -222,9 +226,9 @@ def update_video_model_duration_setting(
 def delete_video_model_duration_setting(
     model_id: str,
     body: DeleteVideoModelDurationRequest,
-    current: CurrentUser = Depends(_require_admin_csrf),
-    db: Session = Depends(get_db),
-    newapi: NewApiClient = Depends(get_newapi_client),
+    current: Annotated[CurrentUser, Depends(_require_admin_csrf)],
+    db: Annotated[Session, Depends(get_db)],
+    newapi: Annotated[NewApiClient, Depends(get_newapi_client)],
 ) -> None:
     service = VideoModelDurationService(db)
     existing = service.get(provider="newapi", model_id=model_id)

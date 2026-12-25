@@ -3,7 +3,32 @@ import { authRequest } from "../../auth/api";
 export type VideoModelCatalogStatus = "available" | "missing_from_catalog";
 export type VideoModelConfigurationStatus = "configured" | "unconfigured";
 
-export interface AdminVideoModelDurationItem {
+export type DurationMode = "fixed" | "flexible" | "supported_values";
+export type Operation = "text_to_video" | "image_to_video" | "first_last_frame_to_video" | "extend";
+
+export interface DurationRule {
+  duration_mode?: DurationMode;
+  min_duration_seconds?: number | null;
+  max_duration_seconds?: number | null;
+  step_duration_seconds?: number | null;
+  supported_duration_seconds?: number[];
+}
+
+export interface OperationRule extends DurationRule {
+  call_duration_seconds: number;
+  verification_status: "pending" | "verified" | "unsupported";
+  max_narrative_beats_per_unit: number;
+  max_reference_images?: number | null;
+  supports_multi_shot_prompt: boolean;
+  supports_start_frame: boolean;
+  supports_end_frame: boolean;
+}
+
+interface DurationOptions extends DurationRule {
+  operation_rules?: Partial<Record<Operation, OperationRule>>;
+}
+
+export interface AdminVideoModelDurationItem extends DurationOptions {
   provider: string;
   model_id: string;
   catalog_status: VideoModelCatalogStatus;
@@ -27,7 +52,7 @@ export interface AdminVideoModelCatalog {
   models: AdminVideoModelDurationItem[];
 }
 
-export interface UpdateAdminVideoModelDurationRequest {
+export interface UpdateAdminVideoModelDurationRequest extends DurationOptions {
   call_duration_seconds: number;
   expected_version: number;
   reason: string;
@@ -88,7 +113,21 @@ function videoModelSetting(value: unknown): AdminVideoModelDurationSetting {
   if (configurationStatus !== "configured" && configurationStatus !== "unconfigured") {
     throw new Error("Invalid configuration_status in video model administration response");
   }
+  const mode = record.duration_mode ?? "fixed";
+  if (mode !== "fixed" && mode !== "supported_values" && mode !== "flexible") {
+    throw new Error("Invalid duration_mode");
+  }
+  const values = record.supported_duration_seconds ?? [];
+  if (!Array.isArray(values) || !values.every((v) => Number.isFinite(v) && v > 0)) {
+    throw new Error("Invalid supported durations");
+  }
   const item: AdminVideoModelDurationSetting = {
+    duration_mode: mode,
+    min_duration_seconds: nullablePositiveNumber(record, "min_duration_seconds"),
+    max_duration_seconds: nullablePositiveNumber(record, "max_duration_seconds"),
+    step_duration_seconds: nullablePositiveNumber(record, "step_duration_seconds"),
+    supported_duration_seconds: values,
+    operation_rules: asObject(record.operation_rules ?? {}),
     provider: requiredString(record, "provider"),
     model_id: requiredString(record, "model_id"),
     configuration_status: configurationStatus,

@@ -9,11 +9,15 @@ from enum import Enum
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+from server.app.billing.models import GenerationJob
+from server.app.core.config import VideoConcurrencyLimits
 
 from server.app.events import EventBus
 from server.app.tasks.schemas import TaskItemSubmit, TaskSubmitRequest
-from server.app.tasks.service import TaskClaim, TaskService, TaskStateError
+from server.app.tasks.service import VIDEO_TASK_TYPES, TaskClaim, TaskService, TaskStateError
 
 
 logger = logging.getLogger("server.app.tasks.worker")
@@ -154,6 +158,7 @@ class TaskWorker:
         self.session_factory = session_factory
         self.events = events
         self.max_concurrency = max_concurrency
+        self.video_limits = VideoConcurrencyLimits()
         self.poll_interval_seconds = poll_interval_seconds
         self.lease_seconds = lease_seconds
         self.retry_base_seconds = retry_base_seconds
@@ -226,7 +231,9 @@ class TaskWorker:
             with self.session_factory() as db:
                 TaskService(db, self.events).recover_orphaned(self.worker_id)
             self._executor = ThreadPoolExecutor(
-                max_workers=self.max_concurrency,
+                # Reserve a bounded second set of threads for local publication
+                # after the provider has finished and its slot is free.
+                max_workers=self.max_concurrency * 2,
                 thread_name_prefix="openmontage-task",
             )
             self._thread = threading.Thread(
@@ -258,12 +265,12 @@ class TaskWorker:
         executor = self._executor
         if executor is None:
             return
-        futures: set[Future[None]] = set()
+        futures: dict[Future[None], TaskClaim] = {}
         try:
             while True:
                 done = {future for future in futures if future.done()}
                 for future in done:
-                    futures.remove(future)
+                    del futures[future]
                     try:
                         future.result()
                     except Exception:
@@ -277,12 +284,37 @@ class TaskWorker:
                     continue
 
                 claimed = False
-                while len(futures) < self.max_concurrency and not self._stop.is_set():
+                while (
+                    len(futures) < self.max_concurrency * 2 and not self._stop.is_set()
+                ):
                     try:
                         with self.session_factory() as db:
+                            if len(futures) >= self.max_concurrency:
+                                jobs = [
+                                    task.billing_job_id or task.settlement_key
+                                    for task in futures.values()
+                                    if task.task_type in VIDEO_TASK_TYPES
+                                ]
+                                if not jobs:
+                                    break
+                                publishing = list(
+                                    db.scalars(
+                                        select(GenerationJob.id).where(
+                                            GenerationJob.id.in_(jobs),
+                                            GenerationJob.status == "billed",
+                                        )
+                                    )
+                                )
+                                if (
+                                    len(futures) - len(publishing)
+                                    >= self.max_concurrency
+                                ):
+                                    break
                             claim = TaskService(db, self.events).claim_next(
                                 worker_id=self.worker_id,
                                 supported_task_types=self.supported_task_types,
+                                video_concurrency=self.max_concurrency,
+                                video_limits=self.video_limits,
                                 lease_seconds=self.lease_seconds,
                             )
                     except Exception:
@@ -293,7 +325,7 @@ class TaskWorker:
                     if claim is None:
                         break
                     claimed = True
-                    futures.add(executor.submit(self._execute, claim))
+                    futures[executor.submit(self._execute, claim)] = claim
                 if not claimed:
                     self._wake.wait(self.poll_interval_seconds)
                     self._wake.clear()

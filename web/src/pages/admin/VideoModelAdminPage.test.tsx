@@ -180,3 +180,42 @@ describe("VideoModelAdminPage", () => {
     expect(screen.getByText("removed/model-v1 \u5df2\u5220\u9664\u3002")).toBeInTheDocument();
   });
 });
+
+it("reviews a stepped range and keeps the configured maximum separate from shot timing", async () => {
+  render(<VideoModelAdminPage />);
+  const id = catalog.models[0].model_id;
+  fireEvent.change(await screen.findByLabelText(id + " · 时长模式"), { target: { value: "flexible" } });
+  for (const [label, value] of [["最短秒数", "4"], ["最长秒数", "15"], ["步长", "1"]]) {
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  }
+  fireEvent.click(screen.getAllByRole("button", { name: "复核变更" })[0]);
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText(/4–15/)).toBeInTheDocument();
+  fireEvent.change(dialog.getByLabelText("变更原因"), { target: { value: "已验证范围" } });
+  fireEvent.click(dialog.getByRole("button", { name: "保存时长" }));
+  await waitFor(() => expect(serviceMocks.updateAdminVideoModelDuration).toHaveBeenCalledWith(id, {
+    call_duration_seconds: 15, expected_version: 3, reason: "已验证范围",
+    duration_mode: "flexible", min_duration_seconds: 4, max_duration_seconds: 15, step_duration_seconds: 1,
+  }));
+});
+
+it("stores discrete image-mode capabilities without replacing the default rule", async () => {
+  render(<VideoModelAdminPage />);
+  const id = catalog.models[0].model_id;
+  fireEvent.change(await screen.findByLabelText(id + " · 输入模式"), { target: { value: "image_to_video" } });
+  fireEvent.change(screen.getByLabelText(id + " · 时长模式"), { target: { value: "supported_values" } });
+  fireEvent.change(screen.getByLabelText("档位秒数，逗号分隔"), { target: { value: "10，5, 5" } });
+  fireEvent.change(screen.getByLabelText("验证状态"), { target: { value: "verified" } });
+  fireEvent.click(screen.getByLabelText("首帧绑定"));
+  fireEvent.click(screen.getAllByRole("button", { name: "复核变更" })[0]);
+  const dialog = within(screen.getByRole("dialog"));
+  fireEvent.change(dialog.getByLabelText("变更原因"), { target: { value: "首帧验证" } });
+  fireEvent.click(dialog.getByRole("button", { name: "保存时长" }));
+  await waitFor(() => expect(serviceMocks.updateAdminVideoModelDuration).toHaveBeenCalledWith(id, {
+    call_duration_seconds: 10, expected_version: 3, reason: "首帧验证",
+    operation_rules: { image_to_video: expect.objectContaining({
+      duration_mode: "supported_values", supported_duration_seconds: [5, 10],
+      supports_start_frame: true, verification_status: "verified",
+    }) },
+  }));
+});

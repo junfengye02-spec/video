@@ -1,4 +1,5 @@
-import { ArrowUp, Film, Megaphone, Settings2, Sparkles } from "lucide-react";
+import { readModels } from "../../features/episodes/modelDefaults";
+import { ArrowUp, Clapperboard, Film, Megaphone, Settings2, Sparkles } from "lucide-react";
 import { useState, type FormEvent, type ReactNode } from "react";
 import type {
   DraftProjectRequest,
@@ -13,6 +14,8 @@ import {
   type CommandError,
 } from "../feedback/DomainErrorBoundary";
 import { Button, Popover, SelectMenu, Surface, Tabs, type TabItem } from "../../shared/ui";
+import type { Run } from "../../features/episodes/episodeBatch";
+import { EpisodeStudio } from "../../features/episodes/EpisodeStudio";
 import styles from "./ProjectComposer.module.css";
 
 type VideoMode = "brand" | "concept" | "story";
@@ -55,6 +58,8 @@ export interface ProjectComposerProps {
   onSessionExpired?: () => void;
   walletAvailableUnits?: number | null;
   autoFocus?: boolean;
+  startWithScript?: boolean;
+  onCreated?: (run: Run) => void;
 }
 
 export function buildInitialIdea(
@@ -69,19 +74,20 @@ export function buildInitialIdea(
 }
 
 export function ProjectComposer({
-  autoFocus = false,
+  autoFocus = false, startWithScript = false, onCreated,
   onCreateDraft,
   onSessionExpired,
   onStarted,
   walletAvailableUnits = null,
 }: ProjectComposerProps) {
   const strings = getStrings("zh").newProjectPage;
+  const [scriptMode, setScriptMode] = useState(startWithScript);
   const [title, setTitle] = useState("");
   const [message, setMessage] = useState("");
   const [projectType, setProjectType] = useState<ProjectType>("single_video");
   const [mode, setMode] = useState<VideoMode>("story");
   const [aspectRatio, setAspectRatio] = useState("16:9");
-  const [textModel, setTextModel] = useState("gpt-5.5");
+  const [textModel, setTextModel] = useState(() => readModels().text);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<CommandError | null>(null);
 
@@ -115,12 +121,22 @@ export function ProjectComposer({
     }
   }
 
+  if (scriptMode) {
+    return <EpisodeStudio onCreated={onCreated} script={message} title={title} textModel={textModel}
+      onScript={setMessage} onTitle={setTitle} onTextModel={setTextModel} onBack={() => setScriptMode(false)} />;
+  }
+
   return (
     <form
       className={styles.form}
       aria-label={copy.formLabel}
       onSubmit={(event) => void handleSubmit(event)}
     >
+      <div className={styles.startMode}>
+        <span>已有完整剧本？</span>
+        <Button type="button" variant="secondary" icon={<Clapperboard size={16} />}
+          disabled={creating} onClick={() => setScriptMode(true)}>剧本成片 · 支持多集</Button>
+      </div>
       <Surface className={styles.surface} tone="raised">
         <label className={styles.message}>
           <span className="sr-only">{copy.composerLabel}</span>

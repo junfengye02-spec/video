@@ -197,6 +197,9 @@ describe("ProductionPage", () => {
       />,
     );
 
+    const range = screen.getByText("调整合成范围").closest("details")!;
+    expect(range.open).toBe(false);
+    fireEvent.click(screen.getByText("调整合成范围"));
     const secondShot = await screen.findByRole("checkbox", { name: "选择第 2 镜：分镜 2" });
     expect(secondShot).toBeChecked();
     fireEvent.click(secondShot);
@@ -303,6 +306,62 @@ describe("ProductionPage", () => {
 
     fireEvent.click(within(dialog).getByRole("button", { name: "确认并开始制作" }));
     await waitFor(() => expect(onRender).toHaveBeenCalledTimes(1));
+  });
+
+  it("distinguishes ready media from a deliverable and clears a stale confirmation", async () => {
+    const preparation = {
+      project_id: "p1",
+      shot_summary: { total: 2, reusable: 2, to_generate: 0, completed: 2 },
+      estimated_units: null,
+      available_units: 1000,
+      estimate_status: "not_required" as const,
+      output: {
+        format: "mp4", resolution: "720x1280", aspect_ratio: "9:16", duration_seconds: 10,
+        render_runtime: "ffmpeg" as const,
+      },
+      continuity: { characters: 1, locations: 1, props: 0, bound_assets: 2 },
+      readiness: { ready: true, selected_shot_ids: ["shot-1","shot-2"], reusable_shot_ids: ["shot-1","shot-2"], blockers: [] },
+      active_job: null,
+    };
+    const onRender = vi.fn();
+    const props = {...productionProps, production: preparation, onRender, onPrepareRender: vi.fn().mockResolvedValue(preparation)};
+    const page = render(<ProductionPage {...props} />);
+    expect(screen.getByText("素材已齐，可以合成")).toBeInTheDocument();
+    expect(screen.queryByText(/可交付/)).not.toBeInTheDocument();
+    const hero = screen.getByRole("region", {name: "下一步"});
+    fireEvent.click(within(hero).getByRole("button", {name: zh.renderAction}));
+    const dialog = await screen.findByRole("dialog", {name: zh.confirmation.title});
+    expect(dialog).toHaveTextContent("暂无可靠报价");
+    expect(screen.getByRole("button", {name: zh.renderAction})).toBeDisabled();
+    page.rerender(<ProductionPage {...props} shots={props.shots.map(shot => ({...shot, version: shot.version + 1}))} />);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(onRender).not.toHaveBeenCalled();
+    page.rerender(<ProductionPage {...props} finalPath="renders/final.mp4" />);
+    expect(screen.getByText("成片已生成 · 可交付")).toBeInTheDocument();
+    expect(screen.queryByText(/素材已齐/)).not.toBeInTheDocument();
+    page.rerender(<ProductionPage {...props} finalRenderUrl="blob:expired" />);
+    fireEvent.error(screen.getByLabelText(zh.finalRender.previewLabel));
+    expect(screen.queryByText(/可交付/)).not.toBeInTheDocument();
+  });
+
+  it("contains failed item retry errors and clears them after successful recovery", async () => {
+    const retry = vi.fn().mockRejectedValueOnce(new Error("原任务暂时不可重试")).mockResolvedValue({});
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    render(<ProductionPage {...productionProps} onRetryTaskItem={retry} onRefresh={refresh} production={{
+      shot_summary: {total:1,reusable:0,to_generate:1,completed:0},
+      continuity:{characters:0,locations:0,props:0,bound_assets:0},
+      output:{format:"mp4",resolution:"720x1280",aspect_ratio:"9:16",duration_seconds:4,render_runtime:"ffmpeg"},
+      active_job: {id:"task", status:"partial_failure",updated_at:"",billing_job_id:null,estimated_units:null,
+                   task_item_id:"failed-item",retryable:true},
+    }} />);
+    fireEvent.click(screen.getByRole("button",{name:zh.retryTaskAction}));
+    expect(await screen.findByText("原任务暂时不可重试")).toBeVisible();
+    expect(refresh).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button",{name:zh.retryTaskAction}));
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    expect(retry).toHaveBeenLastCalledWith("task","failed-item");
+    expect(screen.queryByText("原任务暂时不可重试")).not.toBeInTheDocument();
+    expect(productionProps.onRender).not.toHaveBeenCalled();
   });
 
   it("locks the failure recovery action while the authoritative refresh is pending", async () => {
@@ -524,7 +583,9 @@ describe("ProductionPage", () => {
     render(<ProductionPage {...productionProps} finalPath={longPath} />);
 
     expect(screen.queryByLabelText("最终成片预览")).not.toBeInTheDocument();
-    expect(screen.getByText(longPath)).toHaveClass("final-path");
+    const records = screen.getByText("制作记录").closest("details")!;
+    expect(records.open).toBe(false);
+    expect(within(records).getByText(longPath)).toHaveClass("final-path");
     expect(screen.getByText(longPath)).toHaveStyle({ overflowWrap: "anywhere" });
     expect(screen.getByRole("button", { name: "下载最终成片" })).toBeEnabled();
   });

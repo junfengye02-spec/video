@@ -9,6 +9,7 @@ from server.app.billing import models as billing_models  # noqa: F401
 from server.app.core.config import get_settings
 from server.app.db.base import Base
 from server.app.generation_units import models as generation_unit_models  # noqa: F401
+from server.app.lianjing import versions as template_models  # noqa: F401
 from server.app.payments import models as payment_models  # noqa: F401
 from server.app.projects import models as project_models  # noqa: F401
 from server.app.tasks import models as task_models  # noqa: F401

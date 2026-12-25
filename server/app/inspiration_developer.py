@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import base64
 from collections.abc import Mapping
 from pathlib import Path
@@ -12,12 +11,13 @@ from server.app.billing.execution import (
     finalize_billed_sync_result,
     retry_payment_required_quote,
 )
+from server.app.lianjing import instructions
+from server.app.lianjing.versions import published_templates
 from server.app.model_output_normalization import parse_model_json
 from server.app.models import CreativeBrief, InspirationMessage
 from server.app.provider.newapi import PreparedNewApiRequest
 
-
-SYSTEM_PROMPT = """You are the creative producer inside OpenMontage.
+INSPIRATION_SCHEMA = """You are the creative producer inside OpenMontage.
 Develop the user's rough video idea through a concise conversation before any storyboard is made.
 Preserve the user's intent. Ask no more than two high-impact questions in one reply, and do not
 repeat questions already answered. When there is enough information to plan a coherent video,
@@ -35,10 +35,8 @@ story without omissions. Each beat must contain id, index, summary, recommended_
 duration_range_seconds as [minimum, maximum], can_merge_with_next, must_complete_action,
 must_preserve_emotion, and cannot_split_reason. Beat durations are narrative pacing guidance only;
 derive them from the target duration and content complexity, and do not include video-provider
-request parameters in the brief. Each narrative beat is exactly one storyboard shot, so keep every
-beat between 4 and 10 seconds. Never put a 10+ second action or emotional arc into one beat; split
-it into multiple ordered beats with distinct progress, handoff, or reaction states. Set
-must_complete_action or must_preserve_emotion only when the user explicitly requires that action
+request parameters in the brief. One beat can span multiple shots. Preserve natural timing.
+Set must_complete_action or must_preserve_emotion only when the user explicitly requires that action
 or emotion to remain continuous. Set cannot_split_reason only when one of those explicit hard
 constraints is true; otherwise cannot_split_reason must be null. Narrative importance by itself
 does not make a beat indivisible.
@@ -60,7 +58,7 @@ Do not create a storyboard, shot list, character prompt, scene prompt, or prop p
 Do not return markdown fences or commentary outside the JSON object."""
 
 
-MAX_NARRATIVE_BEAT_SECONDS = 10.0
+SYSTEM_PROMPT = instructions(2) + INSPIRATION_SCHEMA
 
 
 def prepare_inspiration_request(
@@ -91,7 +89,7 @@ def prepare_inspiration_request(
             "temperature": 0.6,
             "stream": True,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": instructions(2) + INSPIRATION_SCHEMA},
                 {
                     "role": "system",
                     "content": (
@@ -105,6 +103,7 @@ def prepare_inspiration_request(
     )
 
 
+@published_templates
 def develop_inspiration_billed(
     *,
     db,
@@ -433,63 +432,24 @@ def _clean_narrative_beats(
         cannot_split_reason = str(raw.get("cannot_split_reason") or "").strip()
         if not (must_complete_action or must_preserve_emotion):
             cannot_split_reason = ""
-        chunk_count = max(
-            1,
-            math.ceil(recommended / MAX_NARRATIVE_BEAT_SECONDS),
+        result.append(
+            {
+                "id": beat_id,
+                "index": len(result) + 1,
+                "summary": summary,
+                "recommended_duration_seconds": round(recommended, 3),
+                "duration_range_seconds": (
+                    round(minimum, 3),
+                    round(maximum, 3),
+                ),
+                "can_merge_with_next": _bool_value(
+                    raw.get("can_merge_with_next"), default=index < len(raw_beats)
+                ),
+                "must_complete_action": must_complete_action,
+                "must_preserve_emotion": must_preserve_emotion,
+                "cannot_split_reason": cannot_split_reason or None,
+            }
         )
-        if chunk_count == 1:
-            result.append(
-                {
-                    "id": beat_id,
-                    "index": len(result) + 1,
-                    "summary": summary,
-                    "recommended_duration_seconds": round(recommended, 3),
-                    "duration_range_seconds": (
-                        round(minimum, 3),
-                        round(maximum, 3),
-                    ),
-                    "can_merge_with_next": _bool_value(
-                        raw.get("can_merge_with_next"), default=index < len(raw_beats)
-                    ),
-                    "must_complete_action": must_complete_action,
-                    "must_preserve_emotion": must_preserve_emotion,
-                    "cannot_split_reason": cannot_split_reason or None,
-                }
-            )
-            continue
-
-        chunk_duration = recommended / chunk_count
-        for chunk_index in range(1, chunk_count + 1):
-            chunk_id = f"{beat_id}-{chunk_index}"
-            while chunk_id in used_ids:
-                chunk_id = f"{chunk_id}-part"
-            used_ids.add(chunk_id)
-            is_last = chunk_index == chunk_count
-            result.append(
-                {
-                    "id": chunk_id,
-                    "index": len(result) + 1,
-                    "summary": f"{summary} (part {chunk_index}/{chunk_count})",
-                    "recommended_duration_seconds": round(chunk_duration, 3),
-                    "duration_range_seconds": (
-                        round(chunk_duration * 0.8, 3),
-                        round(chunk_duration * 1.2, 3),
-                    ),
-                    "can_merge_with_next": (
-                        True
-                        if not is_last
-                        else _bool_value(
-                            raw.get("can_merge_with_next"),
-                            default=index < len(raw_beats),
-                        )
-                    ),
-                    "must_complete_action": must_complete_action if is_last else False,
-                    "must_preserve_emotion": must_preserve_emotion if is_last else False,
-                    "cannot_split_reason": cannot_split_reason if is_last else None,
-                }
-            )
-    for index, beat in enumerate(result, start=1):
-        beat["index"] = index
     return result if ready_to_confirm or result else []
 
 

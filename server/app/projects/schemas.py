@@ -41,6 +41,7 @@ class ProjectCreateRequest(CredentialFreeRequest):
     title_source: Literal["user", "placeholder"] | None = None
     project_type: ProjectType = "single_video"
     prompt: str = Field(default="", max_length=10000)
+    script_aspect_ratio: Literal["9:16", "16:9", "1:1", "4:3"] | None = None
 
 
 class ProjectResponse(BaseModel):

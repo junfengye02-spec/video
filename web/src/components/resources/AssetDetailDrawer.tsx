@@ -126,6 +126,7 @@ export function AssetDetailDrawer({
                 key={`${url}-${index}`}
                 url={url}
                 controls
+                disabled={panelLocked}
                 label={`${asset.label} ${strings.referenceImageLabel(index + 1)}`}
                 strings={strings}
               />
@@ -143,6 +144,7 @@ export function AssetDetailDrawer({
                 key={`${url}-${index}`}
                 url={url}
                 controls
+                disabled={panelLocked}
                 label={`${asset.label} ${strings.mediaItemLabel(index + 1)}`}
                 strings={strings}
               />

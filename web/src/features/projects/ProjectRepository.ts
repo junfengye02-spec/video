@@ -46,6 +46,8 @@ export type CreateProjectInput = Pick<
 
 export type PlanStoryboardInput = Pick<ShortDramaProjectRequest, "prompt" | "project_type"> & {
   text_model?: string;
+  video_model?: string;
+  prompt_profile?: "standard" | "lianjing";
   control_end_frames?: boolean;
 };
 

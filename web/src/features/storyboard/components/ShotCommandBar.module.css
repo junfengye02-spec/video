@@ -5,8 +5,8 @@
   margin: 0;
   padding: var(--space-3) var(--space-4) var(--space-4);
   border-top: 1px solid var(--color-line-strong);
-  background: rgb(251 251 250 / 94%);
-  box-shadow: 0 -10px 28px rgb(29 29 31 / 5%);
+  background: color-mix(in srgb, var(--color-surface-raised) 94%, var(--color-canvas));
+  box-shadow: 0 -8px 24px rgb(26 29 33 / 5%);
   backdrop-filter: blur(14px) saturate(120%);
 }
 
@@ -17,9 +17,9 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  color: var(--color-accent);
-  font-size: .6875rem;
-  font-weight: 650;
+  color: var(--color-accent-strong);
+  font-size: .75rem;
+  font-weight: 600;
 }
 
 .saveState[data-state="dirty"],
@@ -48,7 +48,7 @@
 .success,
 .compactSuccess {
   margin: 0;
-  font-size: .6875rem;
+  font-size: .75rem;
   line-height: 1.45;
 }
 
@@ -60,9 +60,10 @@
   margin: 0;
   padding: 8px 10px;
   border-left: 2px solid var(--color-warning);
+  border-radius: 0 var(--radius-1) var(--radius-1) 0;
   background: var(--color-warning-soft);
-  color: #714f16;
-  font-size: .6875rem;
+  color: var(--color-warning);
+  font-size: .75rem;
   line-height: 1.5;
 }
 
@@ -99,9 +100,9 @@
 
 .shotIdentity {
   margin: calc(-1 * var(--space-2)) 0 0;
-  color: var(--color-ink-faint);
+  color: var(--color-ink-muted);
   font-family: var(--font-mono);
-  font-size: .6875rem;
+  font-size: .75rem;
 }
 
 .impactList,
@@ -124,7 +125,7 @@
 .bindingSummary dt {
   color: var(--color-ink-muted);
   font-size: .75rem;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .impactList dd,
@@ -146,7 +147,7 @@
   margin: 0;
   color: var(--color-ink);
   font-size: .8125rem;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .draftWarning,
@@ -154,8 +155,9 @@
   margin: 0;
   padding: 10px 12px;
   border-left: 2px solid var(--color-warning);
+  border-radius: 0 var(--radius-1) var(--radius-1) 0;
   background: var(--color-warning-soft);
-  color: #714f16;
+  color: var(--color-warning);
   font-size: .75rem;
   line-height: 1.55;
 }

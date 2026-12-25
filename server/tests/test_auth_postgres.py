@@ -11,6 +11,8 @@ from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, sleep
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 import fakeredis
 import pytest
 from fastapi import HTTPException
@@ -585,7 +587,8 @@ def test_postgres_16_migration_blocks_unowned_projects(tmp_path):
             [sys.executable, "-m", "alembic", "current"], env=env
         )
         assert current_head.returncode == 0, current_head.stderr
-        assert current_head.stdout.strip() == "012 (head)"
+        head = ScriptDirectory.from_config(Config(str(ROOT_DIR / "alembic.ini"))).get_current_head()
+        assert current_head.stdout.strip() == f"{head} (head)"
         check = _run([sys.executable, "-m", "alembic", "check"], env=env)
         assert check.returncode == 0, check.stderr
         assert "No new upgrade operations detected" in check.stdout

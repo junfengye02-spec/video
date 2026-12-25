@@ -54,6 +54,7 @@ def test_asset_prompt_optimization_request_is_kind_specific(
             "target_id": "image-generation-draft",
             "mode": "text",
             "asset_kind": asset_kind,
+            "reference_purpose": "review",
         },
     )
 
@@ -275,3 +276,13 @@ def test_optimize_text_prompt_structured_mode_normalizes_fenced_array_response(m
     assert result["shot_language"]["camera_movement"] == "dolly_in"
     assert result["shot_language"]["lens_mm"] == 50
     assert result["shot_language"]["color_temperature"] == "mixed"
+
+
+def test_primary_reference_uses_one_view():
+    request = prepare_prompt_optimization_request(
+        "林岚", "fake", {"target":"asset", "asset_kind":"character"}
+    )
+    system, user = json.loads(request.content)["messages"]
+    assert "角色定妆与造型派生" in system["content"]
+    assert "single view" in user["content"]
+    assert "turnaround" not in user["content"]

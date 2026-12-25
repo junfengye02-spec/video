@@ -114,7 +114,7 @@ def test_storyboard_request_includes_confirmed_narrative_beat_contract():
     payload = json.loads(request.content)
     user_prompt = payload["messages"][1]["content"]
     assert "beat-1" in user_prompt
-    assert "exactly one storyboard shot per narrative beat" in user_prompt
+    assert "exactly one storyboard shot per narrative beat" not in user_prompt
     assert "requested_duration_seconds" not in user_prompt
 
 

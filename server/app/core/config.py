@@ -7,6 +7,8 @@ from typing import Annotated, Literal
 from urllib.parse import urlparse
 
 from pydantic import (
+    BaseModel,
+    ConfigDict,
     EmailStr,
     Field,
     SecretStr,
@@ -16,6 +18,18 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy.engine import make_url
+
+
+ConcurrencyLimit = Annotated[int, Field(gt=0, strict=True)]
+
+
+class VideoConcurrencyLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    provider: ConcurrencyLimit | None = None
+    user: ConcurrencyLimit | None = None
+    batch: ConcurrencyLimit | None = None
+    models: dict[str, ConcurrencyLimit] = Field(default_factory=dict)
 
 
 class AppSettings(BaseSettings):
@@ -88,6 +102,11 @@ class AppSettings(BaseSettings):
     billing_default_multiplier_bps: int | None = Field(default=None, gt=0, strict=True)
     billing_worker_heartbeat_ttl_seconds: int = Field(default=15, gt=0, strict=True)
     generation_units_v2: bool = False
+    task_max_concurrency: ConcurrencyLimit = 4
+    video_concurrency_limits: VideoConcurrencyLimits = Field(
+        default_factory=VideoConcurrencyLimits,
+        validation_alias="VIDEO_CONCURRENCY_LIMITS_JSON",
+    )
 
     def __init__(self, **values):
         try:
@@ -122,6 +141,7 @@ class AppSettings(BaseSettings):
         "billing_max_video_bytes",
         "billing_default_multiplier_bps",
         "billing_worker_heartbeat_ttl_seconds",
+        "task_max_concurrency",
         mode="before",
     )
     @classmethod

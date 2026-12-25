@@ -7,7 +7,7 @@
 .content {
   border-radius: var(--radius-3);
   background: var(--color-surface);
-  box-shadow: var(--shadow-panel);
+  box-shadow: none;
 }
 
 .raised {
@@ -17,9 +17,9 @@
 }
 
 .floating {
-  border-color: rgb(255 255 255 / 55%);
+  border-color: var(--color-line-strong);
   border-radius: var(--radius-4);
   background: var(--color-surface-floating);
   box-shadow: var(--shadow-floating);
-  backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
 }

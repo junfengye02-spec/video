@@ -1,30 +1,292 @@
 .shell {
+  --rail-width: 228px;
+  --rail-bg: var(--color-canvas-deep, #f0f1f4);
+  --rail-hover: rgb(24 26 31 / 5%);
+  --rail-active: rgb(24 26 31 / 7%);
+  --rail-active-ink: var(--color-ink, #181a1f);
+  --rail-line: var(--color-line, rgb(24 26 31 / 7%));
+  --rail-line-strong: var(--color-line-strong, rgb(24 26 31 / 13%));
+  --rail-ink: var(--color-ink, #181a1f);
+  --rail-muted: var(--color-ink-secondary, #454b54);
+  --rail-faint: var(--color-ink-muted, #666d78);
+  --rail-accent: var(--color-accent, #1b5ec7);
+  --workspace-bg: var(--color-canvas, #f6f7f8);
+
+  display: grid;
   min-height: 100vh;
+  grid-template-columns: var(--rail-width) minmax(0, 1fr);
   overflow-x: clip;
-  background: var(--color-canvas);
+  background: var(--workspace-bg);
+  color: var(--rail-ink);
 }
 
-.topbar {
-  background: rgb(251 251 250 / 88%);
-  backdrop-filter: blur(18px) saturate(140%);
-  transition: background-color var(--duration-ui) var(--ease-standard);
+.sidebar:global(.workbench-topbar) {
+  position: sticky;
+  z-index: var(--z-topbar, 30);
+  top: 0;
+  display: flex;
+  width: var(--rail-width);
+  height: 100dvh;
+  min-height: 100vh;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 16px 12px 14px;
+  overflow-y: auto;
+  border-right: 1px solid var(--rail-line);
+  border-bottom: 0;
+  background: var(--rail-bg);
+  backdrop-filter: none;
+  box-shadow: none;
+  color: var(--rail-ink);
+  scrollbar-width: thin;
+  scrollbar-color: rgb(26 29 33 / 16%) transparent;
 }
 
-.content {
+.sidebarBrandRow:global(.workbench-topbar-leading) {
+  display: flex;
   min-width: 0;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  padding: 2px 8px 14px;
 }
 
-.content[data-full-bleed="true"] {
+.brand:global(.workbench-brand) {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  align-self: flex-start;
+  border-radius: var(--radius-2, 8px);
+  color: var(--rail-ink);
+  text-decoration: none;
+  transition: opacity var(--duration-fast, 140ms) var(--ease-standard, ease);
+}
+
+.brand:global(.workbench-brand) :global(.mise-logo-wordmark) span {
+  color: var(--rail-faint);
+}
+
+.brand:global(.workbench-brand):hover {
+  opacity: 0.86;
+}
+
+.breadcrumb:global(.workbench-breadcrumb) {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 4px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--rail-line);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.breadcrumb:global(.workbench-breadcrumb) a,
+.breadcrumb:global(.workbench-breadcrumb) span {
+  color: var(--rail-muted);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.breadcrumb:global(.workbench-breadcrumb) a {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-1, 5px);
+  color: var(--rail-muted);
+  transition:
+    background-color var(--duration-fast, 140ms) var(--ease-standard, ease),
+    color var(--duration-fast, 140ms) var(--ease-standard, ease);
+}
+
+.breadcrumb:global(.workbench-breadcrumb) a:hover {
+  background: var(--rail-hover);
+  color: var(--rail-ink);
+}
+
+.breadcrumb:global(.workbench-breadcrumb) :global(.workbench-project-context) {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.breadcrumb:global(.workbench-breadcrumb) :global(.workbench-project-context) strong {
+  overflow: hidden;
+  color: var(--rail-ink);
+  font-size: 13px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.breadcrumb:global(.workbench-breadcrumb) :global(.workbench-project-context) span {
+  overflow: hidden;
+  color: var(--rail-faint);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebarFooter:global(.workbench-topbar-actions) {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-end;
+  gap: 2px;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--rail-line);
+}
+
+.sidebarFooter:global(.workbench-topbar-actions) a,
+.sidebarFooter:global(.workbench-topbar-actions) button,
+.sidebarFooter:global(.workbench-topbar-actions) :global(.workbench-account) {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  min-height: 32px;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-2, 7px);
+  background: transparent;
+  color: var(--rail-muted);
+  font-size: 13px;
+  font-weight: 400;
+  text-decoration: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition:
+    background-color var(--duration-fast, 140ms) var(--ease-standard, ease),
+    color var(--duration-fast, 140ms) var(--ease-standard, ease),
+    border-color var(--duration-fast, 140ms) var(--ease-standard, ease);
+}
+
+.sidebarFooter:global(.workbench-topbar-actions) a[href="/wallet"] {
+  border-color: transparent;
+  background: transparent;
+  color: var(--rail-ink);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  box-shadow: none;
+}
+
+.sidebarFooter:global(.workbench-topbar-actions) a[href="/wallet"]:hover {
+  background: var(--rail-hover);
+  color: var(--rail-ink);
+}
+
+.sidebarFooter:global(.workbench-topbar-actions) a:hover,
+.sidebarFooter:global(.workbench-topbar-actions) button:hover:not(:disabled) {
+  background: var(--rail-hover);
+  color: var(--rail-ink);
+}
+
+.sidebarFooter:global(.workbench-topbar-actions) :global(.workbench-account) {
+  display: flex;
+  color: var(--rail-faint);
+  font-size: 12.5px;
+  font-weight: 400;
+  cursor: default;
+}
+
+.sidebarFooter:global(.workbench-topbar-actions) button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.body:global(.workbench-body) {
+  min-width: 0;
+  min-height: 100vh;
+  background: var(--workspace-bg);
+}
+
+.content:global(.workbench-content) {
+  min-width: 0;
+  padding: 28px clamp(20px, 3vw, 44px) 48px;
+}
+
+.content[data-full-bleed="true"]:global(.workbench-content) {
   padding: 0;
 }
 
-.mobileMenu:not([hidden]) {
-  animation: shared-scale-fade-in var(--duration-ui) var(--ease-out) both;
-  transform-origin: top right;
+@media (max-width: 1240px) {
+  .shell {
+    --rail-width: 220px;
+  }
+
+  .sidebarFooter:global(.workbench-topbar-actions) :global(.workbench-account),
+  .sidebarFooter:global(.workbench-topbar-actions) a[href="/orders"] {
+    display: flex;
+  }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .mobileMenu:not([hidden]) {
-    animation: none;
+@media (max-width: 820px) {
+  .shell {
+    display: block;
+  }
+
+  .sidebar:global(.workbench-topbar) {
+    position: sticky;
+    z-index: 40;
+    top: 0;
+    display: grid;
+    width: 100%;
+    height: var(--mise-topbar-height, 56px);
+    min-height: var(--mise-topbar-height, 56px);
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    padding: 0 12px;
+    overflow: visible;
+    border-right: 0;
+    border-bottom: 1px solid var(--rail-line);
+    box-shadow: none;
+  }
+
+  .sidebarBrandRow:global(.workbench-topbar-leading) {
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    padding: 0;
+  }
+
+  .breadcrumb:global(.workbench-breadcrumb) {
+    padding: 4px 8px;
+    border-radius: var(--radius-2, 8px);
+  }
+
+  .sidebar :global(.workbench-topbar-navigation),
+  .sidebarFooter:global(.workbench-topbar-actions) {
+    display: none;
+  }
+
+  .body:global(.workbench-body) {
+    min-height: calc(100vh - var(--mise-topbar-height, 56px));
+  }
+
+  .content:global(.workbench-content) {
+    padding: 20px 16px 36px;
+  }
+}
+
+@media (max-width: 520px) {
+  .brand:global(.workbench-brand) :global(.mise-logo-wordmark span) {
+    display: none;
+  }
+
+  .breadcrumb:global(.workbench-breadcrumb) :global(.workbench-project-context) {
+    max-width: min(44vw, 156px);
   }
 }

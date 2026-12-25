@@ -42,20 +42,21 @@
   gap: var(--space-2);
   color: var(--color-ink);
   font-size: .875rem;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .header strong {
-  color: var(--color-ink-faint);
+  color: var(--color-ink-muted);
   font-size: .75rem;
-  font-weight: 600;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 .header p {
   margin: 0;
   overflow: hidden;
-  color: var(--color-ink-faint);
-  font-size: .6875rem;
+  color: var(--color-ink-muted);
+  font-size: .75rem;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -116,9 +117,9 @@
 }
 
 .list button[aria-pressed="true"] {
-  border-color: var(--color-line-strong);
-  background: rgb(255 255 255 / 74%);
-  box-shadow: var(--shadow-control), inset 0 1px 0 rgb(255 255 255 / 82%);
+  border-color: color-mix(in srgb, var(--color-accent) 30%, transparent);
+  background: var(--color-accent-soft);
+  box-shadow: none;
 }
 
 .thumbnail {
@@ -160,17 +161,17 @@
 .titleRow strong {
   overflow: hidden;
   font-size: .8125rem;
-  font-weight: 650;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .index {
   flex: 0 0 auto;
-  color: var(--color-ink-faint);
+  color: var(--color-ink-muted);
   font-family: var(--font-mono);
-  font-size: .625rem;
-  letter-spacing: .04em;
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .beat {
@@ -190,8 +191,9 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  color: var(--color-ink-faint);
-  font-size: .6875rem;
+  color: var(--color-ink-muted);
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .status {
@@ -200,7 +202,7 @@
   align-items: center;
   gap: 4px;
   color: var(--color-ink-muted);
-  font-size: .6875rem;
+  font-size: .75rem;
   white-space: nowrap;
 }
 
@@ -243,7 +245,7 @@
 
 .dependencyMessage {
   color: var(--color-danger);
-  font-size: .6875rem;
+  font-size: .75rem;
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
@@ -251,19 +253,19 @@
 .list .retryAction {
   display: inline-flex;
   width: auto;
-  min-height: 26px;
+  min-height: 28px;
   grid-column: 1;
   grid-template-columns: none;
   justify-self: end;
   gap: 5px;
   margin: -2px 8px 4px 0;
-  padding: 4px 7px;
+  padding: 4px 8px;
   border-color: var(--color-line-strong);
   border-radius: var(--radius-1);
   background: var(--color-surface-raised);
   color: var(--color-danger);
-  font-size: .6875rem;
-  font-weight: 650;
+  font-size: .75rem;
+  font-weight: 600;
 }
 
 .list .retryAction:disabled {

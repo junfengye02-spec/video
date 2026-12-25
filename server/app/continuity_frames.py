@@ -504,12 +504,51 @@ def _candidate_sample_times(duration: float, fps: float) -> list[tuple[int, floa
     return candidates
 
 
+def _frame_before_cut(path: Path, out_point_seconds: float) -> tuple[int, float]:
+    """Use presentation order rather than estimating variable frame times from FPS."""
+    ffprobe = resolve_command_path("ffprobe")
+    if ffprobe is None:
+        raise ValueError("video could not be probed: ffprobe is unavailable")
+    result = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=best_effort_timestamp_time",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    try:
+        if result.returncode:
+            raise ValueError
+        frames = json.loads(result.stdout)["frames"]
+        start = float(frames[0]["best_effort_timestamp_time"])
+        return max(
+            (index, time)
+            for index, frame in enumerate(frames)
+            if 0
+            <= (time := round(float(frame["best_effort_timestamp_time"]) - start, 6))
+            < out_point_seconds
+        )
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise ValueError("video frame timestamps could not be probed") from None
+
+
 def extract_tail_frame(
     *,
     video_path: str | Path,
     output_dir: str | Path,
     shot_id: str,
     video_version: int,
+    out_point_seconds: float | None = None,
 ) -> TailFrameExtraction:
     source = Path(video_path)
     plan = plan_tail_frame_extraction(
@@ -519,6 +558,10 @@ def extract_tail_frame(
         video_version=video_version,
     )
     probe = _probe_frame_source(source)
+    if out_point_seconds is not None and (
+        not 0 < out_point_seconds <= float(probe["duration_seconds"]) + 0.001
+    ):
+        raise ValueError("video is shorter than the adopted out point")
     video_sha256 = plan.video_sha256
     plan.path.parent.mkdir(parents=True, exist_ok=True)
     output = plan.path
@@ -532,6 +575,7 @@ def extract_tail_frame(
         if (
             metadata.get("video_sha256") == video_sha256
             and metadata.get("video_version") == video_version
+            and metadata.get("out_point_seconds") == out_point_seconds
             and _is_usable_frame(
                 output,
                 width=int(probe["width"]),
@@ -564,17 +608,25 @@ def extract_tail_frame(
     os.close(descriptor)
     Path(temporary).unlink(missing_ok=True)
     try:
-        for backtrack_frames, sample_time in _candidate_sample_times(
-            float(probe["duration_seconds"]), float(probe["fps"])
-        ):
+        if out_point_seconds is None:
+            candidates = _candidate_sample_times(
+                float(probe["duration_seconds"]), float(probe["fps"])
+            )
+        else:
+            # A fallback to an earlier clear frame would silently change the cut.
+            frame_index, timestamp = _frame_before_cut(source, out_point_seconds)
+            candidates = [(1, timestamp)]
+        for backtrack_frames, sample_time in candidates:
+            frame_args = (
+                ["-ss", f"{sample_time:.6f}", "-i", str(source)]
+                if out_point_seconds is None
+                else ["-i", str(source), "-vf", f"select=eq(n\\,{frame_index})"]
+            )
             process = subprocess.run(
                 [
                     ffmpeg,
                     "-y",
-                    "-ss",
-                    f"{sample_time:.6f}",
-                    "-i",
-                    str(source),
+                    *frame_args,
                     "-frames:v",
                     "1",
                     "-an",
@@ -598,6 +650,7 @@ def extract_tail_frame(
                 "video_version": video_version,
                 "video_sha256": video_sha256,
                 "sample_time_seconds": round(sample_time, 6),
+                "out_point_seconds": out_point_seconds,
                 "duration_seconds": float(probe["duration_seconds"]),
                 "fps": float(probe["fps"]),
                 "width": int(probe["width"]),
