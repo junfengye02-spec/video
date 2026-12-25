@@ -605,6 +605,8 @@ def test_failed_generation_unit_retry_rotates_refunded_execution_at_hard_limit(
                     provider_method="POST",
                     provider_route="/v1/videos",
                     status="failed_no_charge",
+                    provider_reference_type="task",
+                    provider_reference_id="task_generation_unit_refunded",
                     quote_id="quote-generation-unit-no-charge",
                     quote_expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
                     quote_estimated_quota=1,
@@ -649,6 +651,38 @@ def test_failed_generation_unit_retry_rotates_refunded_execution_at_hard_limit(
         db.commit()
 
         service = TaskService(db)
+        response = service.batch_response(
+            service.require_owned_batch(batch_id, ALICE.id, PROJECT_ID),
+            include_items=True,
+        )
+        # A legacy job status alone cannot prove the provider refunded it.
+        assert response.items[0].retryable is False
+        with pytest.raises(TaskStateError) as refused:
+            service.retry_owned_item(
+                batch_id=batch_id, item_id=item.id, owner_user_id=ALICE.id, project_id=PROJECT_ID
+            )
+        assert refused.value.code == "video_refund_unconfirmed"
+        db.rollback()
+        db.add(
+            CostReceipt(
+                id="c" * 32,
+                job_id=old_job_id,
+                reference_type="task",
+                reference_id="task_generation_unit_refunded",
+                model="omni_flash-10s",
+                status="refunded",
+                quota=1,
+                refunded_quota=1,
+                quota_per_unit=Decimal("1"),
+                pricing_version="test-v1",
+                cost_currency="USD",
+                cost_amount_micro=0,
+                settled_at=datetime.now(timezone.utc),
+                raw_canonical_json="{}",
+                raw_sha256="a" * 64,
+            )
+        )
+        db.commit()
         response = service.batch_response(
             service.require_owned_batch(batch_id, ALICE.id, PROJECT_ID),
             include_items=True,
