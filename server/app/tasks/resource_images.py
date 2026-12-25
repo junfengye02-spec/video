@@ -15,6 +15,7 @@ from server.app.billing.service import ProviderPricingUnavailable
 from server.app.provider.image_generation import generate_billed_project_image
 from server.app.provider.newapi import NewApiCallError, NewApiRateLimited
 from server.app.storage import WorkbenchStore
+from server.app.tasks.service import image_settlement_key
 from server.app.tasks.worker import (
     RetryableTaskError,
     TaskAwaitingPayment,
@@ -51,10 +52,11 @@ def execute_resource_image(
                     count=int(payload["count"]),
                     size=str(payload["size"]),
                     quality=str(payload["quality"]),
+                    aspect_ratio=payload.get("aspect_ratio"),
                     billing_job_id=context.billing_job_id,
-                    # The task item id is a stable, valid GenerationJob id.  It
-                    # makes worker recovery resume the original provider charge.
-                    settlement_key=context.item_id,
+                    settlement_key=image_settlement_key(
+                        context.item_id, context.settlement_key
+                    ),
                 )
     except PaymentRequiredQuote as exc:
         raise TaskAwaitingPayment(exc.job_id) from None

@@ -1,3 +1,4 @@
+import { defaultVideoModel } from "../../generation/defaults";
 import type { ContinuityPlan } from "../../../domain/types";
 
 const EMPTY_SOUND = {
@@ -11,8 +12,8 @@ const EMPTY_SOUND = {
 
 const DEFAULT_GENERATION_PREFERENCES = {
   image_model: "gpt-image-2",
-  video_model: "omni_flash-10s",
-  image_size: "1024x1024",
+  video_model: defaultVideoModel,
+  image_size: "auto",
   image_quality: "standard",
   aspect_ratio: "16:9",
 };

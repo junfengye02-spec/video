@@ -810,3 +810,35 @@ def test_initial_zero_price_quote_creates_no_child_hold_or_execution(billing_con
     assert db.scalar(select(func.count(GenerationJob.id))) == 0
     assert db.scalar(select(func.count(WalletHold.id))) == 0
     assert [event[0] for event in client.events] == ["quote"]
+
+
+@pytest.mark.parametrize(
+    "size,ratio,expected",
+    [
+        ("auto", "9:16", "720x1280"),
+        ("auto", "16:9", "1280x720"),
+        ("auto", "4:3", "1024x768"),
+        ("2K", "9:16", "1440x2560"),
+        ("4K", "16:9", "3840x2160"),
+        ("1536x1024", None, "1536x1024"),
+    ],
+)
+def test_reference_image_quote_preserves_project_canvas(size, ratio, expected):
+    import json
+
+    request = prepare_image_generation_request("gpt-image-2", "frame", 1, size, "standard", ratio)
+    payload = json.loads(request.content)
+    assert payload["size"] == expected
+    assert "aspect_ratio" not in payload
+
+
+def test_grok_image_quote_uses_model_quality_and_url_results():
+    import json
+
+    request = prepare_image_generation_request(
+        "grok-imagine-image-quality", "frame", 1, "1K", "high", "9:16",
+    )
+    payload = json.loads(request.content)
+    assert payload["size"] == "720x1280"
+    assert payload["response_format"] == "url"
+    assert "quality" not in payload

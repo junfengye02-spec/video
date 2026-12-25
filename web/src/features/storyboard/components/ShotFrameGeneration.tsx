@@ -1,3 +1,4 @@
+import { defaultVideoModel } from "../../generation/defaults";
 import { Sparkles } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AssetGenerationDrawer } from "../../../components/resources/AssetGenerationDrawer";
@@ -58,6 +59,7 @@ function sameGenerationParameters(
     && left.model === right.model
     && left.count === right.count
     && left.size === right.size
+    && left.aspect_ratio === right.aspect_ratio
     && left.quality === right.quality
     && left.shot_id === right.shot_id
     && left.frame_target === right.frame_target;
@@ -109,12 +111,6 @@ function continuityImagePrompt(
   ].join("。 ");
 }
 
-function imageSizeForAspectRatio(aspectRatio: string): string {
-  if (aspectRatio === "9:16") return "1024x1536";
-  if (aspectRatio === "16:9" || aspectRatio === "4:3") return "1536x1024";
-  return "1024x1024";
-}
-
 export function ShotFrameGeneration({
   busy,
   draft,
@@ -147,8 +143,8 @@ export function ShotFrameGeneration({
       || "1:1";
     return {
       image_model: generationPreferences?.image_model || "gpt-image-2",
-      video_model: generationPreferences?.video_model || "omni_flash-10s",
-      image_size: imageSizeForAspectRatio(aspectRatio),
+      video_model: generationPreferences?.video_model || defaultVideoModel,
+      image_size: generationPreferences?.image_size || "auto",
       image_quality: generationPreferences?.image_quality || "standard",
       aspect_ratio: aspectRatio,
     };
@@ -248,6 +244,7 @@ export function ShotFrameGeneration({
       model: payload.model,
       count: 1,
       size: payload.size,
+      ...(payload.aspect_ratio ? { aspect_ratio: payload.aspect_ratio } : {}),
       quality: payload.quality,
       shot_id: capturedShotId,
       frame_target: submittedTarget,

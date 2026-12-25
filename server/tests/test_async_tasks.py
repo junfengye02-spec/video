@@ -188,9 +188,8 @@ def _items(factory, batch_id: str) -> list[TaskItem]:
         )
 
 
-def _add_billing_parent_and_child(factory) -> tuple[str, str]:
+def _add_billing_parent_and_child(factory, *, billing_child_id="c" * 32) -> tuple[str, str]:
     billing_job_id = "b" * 32
-    billing_child_id = "c" * 32
     with factory() as db:
         db.add_all(
             [
@@ -390,6 +389,92 @@ def test_manual_retry_uses_reserved_final_attempt_and_hides_exhausted_retry(
             include_items=True,
         )
         assert response.items[0].retryable is False
+
+
+@pytest.mark.parametrize(
+    ("job_status", "owner", "expected"),
+    [
+        ("provider_result_missing_no_charge", ALICE.id, "failed"),
+        ("payment_required", ALICE.id, "awaiting_payment"),
+        ("payment_required_quote", ALICE.id, "awaiting_payment"),
+        ("billed", ALICE.id, "queued"),
+        ("billed", BOB.id, "waiting_provider"),
+    ],
+)
+def test_recover_legacy_image_binds_only_owned_job_once(
+    task_store, job_status, owner, expected
+):
+    batch_id, _ = _submit(task_store, _request(task_type="resource_image.generate"))
+    item = _items(task_store, batch_id)[0]
+    assert item.settlement_key == item.id
+    _add_billing_parent_and_child(task_store, billing_child_id=item.id)
+    with task_store() as db:
+        job = db.get(GenerationJob, item.id)
+        job.operation = "image_generation"
+        job.user_id = owner
+        job.status = job_status
+        if job_status == "billed":
+            job.result_staged = True
+            job.result_locator = "image.png"
+            job.result_sha256 = "a" * 64
+            job.result_visible = True
+        stored = db.get(TaskItem, item.id)
+        stored.status = "waiting_provider"
+        stored.settlement_key = f"task:{item.id}"
+        stored.attempt_count = 1
+        db.commit()
+
+        service = TaskService(db)
+        assert service.recover_orphaned("worker") == int(owner == ALICE.id)
+        assert service.recover_orphaned("worker") == 0
+        db.refresh(stored)
+        assert stored.status == expected
+        assert stored.billing_job_id == (item.id if owner == ALICE.id else None)
+        assert stored.attempt_count == (0 if expected == "queued" else 1)
+        assert stored.settlement_key == f"task:{item.id}"
+
+
+def test_reconciled_storyboard_rotates_only_on_manual_retry(task_store):
+    _, job_id = _add_billing_parent_and_child(task_store)
+    batch_id, _ = _submit(
+        task_store,
+        _request(
+            task_type="storyboard.plan",
+            items=[{"idempotency_key": "plan", "settlement_key": job_id, "input": {}}],
+        ),
+    )
+    item = _items(task_store, batch_id)[0]
+    with task_store() as db:
+        job = db.get(GenerationJob, job_id)
+        job.capability = "text"
+        job.operation = "storyboard_generation"
+        job.provider_method = "POST"
+        job.provider_route = "/v1/chat/completions"
+        job.status = "provider_result_missing_no_charge"
+        stored = db.get(TaskItem, item.id)
+        stored.billing_job_id = job_id
+        stored.status = "waiting_provider"
+        stored.attempt_count = 1
+        db.commit()
+
+        service = TaskService(db)
+        assert service.recover_orphaned("worker") == 1
+        db.refresh(stored)
+        assert stored.status == "failed"
+        assert stored.retryable
+        assert stored.billing_job_id == stored.settlement_key == job_id
+        assert db.get(TaskBatch, batch_id).error_code == "provider_result_missing_no_charge"
+        retried = service.retry_owned_item(
+            batch_id=batch_id,
+            item_id=item.id,
+            owner_user_id=ALICE.id,
+            project_id=PROJECT_ID,
+        )
+        assert retried.status == "queued"
+        assert retried.billing_job_id is None
+        assert retried.settlement_key != job_id
+        assert len(retried.settlement_key) == 32
+        assert db.get(GenerationJob, job_id).status == "provider_result_missing_no_charge"
 
 
 def test_failed_resource_image_retry_rotates_terminal_no_charge_settlement(

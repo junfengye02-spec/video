@@ -250,6 +250,7 @@ def test_billed_newapi_request_separates_boundary_and_character_image_roles(tmp_
     _write_keyframe(tmp_path, "last.png")
     _write_keyframe(tmp_path, "ordinary.png")
     request = prepare_billed_shot_request(
+        video_model="omni_flash-10s",
         project_dir=tmp_path,
         shot={
             "id": "s2",
@@ -293,6 +294,7 @@ def test_billed_newapi_request_guides_single_start_frame(tmp_path):
     _write_keyframe(tmp_path, "first.png")
 
     request = prepare_billed_shot_request(
+        video_model="omni_flash-10s",
         project_dir=tmp_path,
         shot={
             "id": "s2",
@@ -328,6 +330,7 @@ def test_billed_start_frame_assigns_scene_and_prop_images_narrow_roles(tmp_path)
     _write_keyframe(tmp_path, "case.png")
 
     request = prepare_billed_shot_request(
+        video_model="omni_flash-10s",
         project_dir=tmp_path,
         shot={
             "id": "s2",
@@ -380,6 +383,7 @@ def test_billed_request_includes_all_assets_linked_back_to_the_current_shot(tmp_
     _write_keyframe(tmp_path, "other-shot.png")
 
     request = prepare_billed_shot_request(
+        video_model="omni_flash-10s",
         project_dir=tmp_path,
         shot={
             "id": "s2",
@@ -683,7 +687,7 @@ def test_build_pipeline_inputs_uses_fixed_model_duration_over_legacy_storyboard_
         ]
     }
 
-    result = build_pipeline_inputs({"characters": []}, storyboard)
+    result = build_pipeline_inputs({"characters": []}, storyboard, video_model="omni_flash-10s")
 
     scenes = result["scene_plan"]["scenes"]
     assert [(scene["start_seconds"], scene["end_seconds"]) for scene in scenes] == [
@@ -713,7 +717,7 @@ def test_scoped_edit_decisions_remove_unselected_cuts_and_rebase_the_timeline():
             {"id": "s3", "index": 3, "duration_seconds": 3, "characters": []},
         ]
     }
-    inputs = build_pipeline_inputs({"characters": []}, storyboard)
+    inputs = build_pipeline_inputs({"characters": []}, storyboard, video_model="omni_flash-10s")
 
     scoped = _scope_edit_decisions_to_storyboard(
         inputs["edit_decisions"],
@@ -735,7 +739,7 @@ def test_build_pipeline_inputs_does_not_distribute_brief_duration_across_shots()
     }
 
     result = build_pipeline_inputs(
-        {"characters": []}, storyboard, target_duration_seconds=12
+        {"characters": []}, storyboard, video_model="omni_flash-10s", target_duration_seconds=12
     )
 
     assert [cut["timeline_duration_seconds"] for cut in result["edit_decisions"]["cuts"]] == [10, 10, 10]
@@ -752,7 +756,7 @@ def test_build_pipeline_inputs_does_not_mix_legacy_duration_with_fixed_model_dur
     }
 
     result = build_pipeline_inputs(
-        {"characters": []}, storyboard, target_duration_seconds=12
+        {"characters": []}, storyboard, video_model="omni_flash-10s", target_duration_seconds=12
     )
 
     assert [cut["timeline_duration_seconds"] for cut in result["edit_decisions"]["cuts"]] == [10, 10]

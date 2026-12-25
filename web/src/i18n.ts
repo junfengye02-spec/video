@@ -528,6 +528,7 @@ export interface UIStrings {
     imageModelLabel: string;
     videoModelLabel: string;
     imageSizeLabel: string;
+    autoImageSize: string;
     imageQualityLabel: string;
     aspectRatioLabel: string;
     episodeHeading: (episodeNumber: number, title: string) => string;
@@ -601,6 +602,9 @@ export interface UIStrings {
     modelLabel: string;
     countLabel: string;
     sizeLabel: string;
+    autoImageSize: string;
+    aspectRatioLabel: string;
+    grokTaskHint: string;
     qualityLabel: string;
     sizeLabels: Record<"1024x1024" | "1536x1024" | "1024x1536", string>;
     qualityLabels: Record<"standard" | "high", string>;
@@ -1384,6 +1388,7 @@ const STRINGS: Record<Locale, UIStrings> = {
       imageModelLabel: "Default image model",
       videoModelLabel: "Default video model",
       imageSizeLabel: "Default image size",
+      autoImageSize: "Auto (standard tier)",
       imageQualityLabel: "Default image quality",
       aspectRatioLabel: "Default aspect ratio",
       episodeHeading: (episodeNumber, title) => `Episode ${episodeNumber}${title ? `: ${title}` : ""}`,
@@ -1474,6 +1479,9 @@ const STRINGS: Record<Locale, UIStrings> = {
       modelLabel: "Model",
       countLabel: "Quantity",
       sizeLabel: "Size",
+      autoImageSize: "Auto (standard tier)",
+      aspectRatioLabel: "Aspect ratio",
+      grokTaskHint: "Grok bills per task. A task may return multiple images.",
       qualityLabel: "Quality",
       sizeLabels: {
         "1024x1024": "Square (1024 x 1024)",
@@ -2313,6 +2321,7 @@ const STRINGS: Record<Locale, UIStrings> = {
       imageModelLabel: "\u9ed8\u8ba4\u56fe\u50cf\u6a21\u578b",
       videoModelLabel: "\u9ed8\u8ba4\u89c6\u9891\u6a21\u578b",
       imageSizeLabel: "\u9ed8\u8ba4\u56fe\u50cf\u5c3a\u5bf8",
+      autoImageSize: "自动（普通档）",
       imageQualityLabel: "\u9ed8\u8ba4\u56fe\u50cf\u8d28\u91cf",
       aspectRatioLabel: "\u9ed8\u8ba4\u753b\u5e45",
       episodeHeading: (episodeNumber, title) =>
@@ -2404,6 +2413,9 @@ const STRINGS: Record<Locale, UIStrings> = {
       modelLabel: "\u6a21\u578b",
       countLabel: "\u6570\u91cf",
       sizeLabel: "\u5c3a\u5bf8",
+      autoImageSize: "自动（普通档）",
+      aspectRatioLabel: "画幅比例",
+      grokTaskHint: "Grok 按任务计费，每个任务可能返回多张图片。",
       qualityLabel: "\u8d28\u91cf",
       sizeLabels: {
         "1024x1024": "\u65b9\u5f62\uff081024 x 1024\uff09",

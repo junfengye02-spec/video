@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
@@ -10,8 +13,11 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 import requests
+from pydantic import ValidationError
 
 from server.app.billing.execution import (
+    ProviderResultPending,
+    ProviderResultUnavailable,
     StagedProviderResult,
     execute_billed_provider_call,
     finalize_billed_sync_result,
@@ -27,10 +33,7 @@ from server.app.lianjing import (
     template_versions,
 )
 from server.app.lianjing.versions import published_templates
-from server.app.model_output_normalization import (
-    complete_shot_language,
-    parse_model_json,
-)
+from server.app.model_output_normalization import complete_shot_language
 from server.app.models import (
     EpisodeOutlineItem,
     NarrativeBeat,
@@ -50,69 +53,87 @@ class StoryboardGenerationResult:
     value: dict[str, Any]
 
 
-PLAN_SCHEMA = """Create a production-ready short-drama plan as JSON only.
-Return one JSON object with series_bible, continuity_plan, and storyboard. The series_bible must include title, mode,
-project_brief, worldview, main_arc, style_lock, visual_rules, characters, and assets.
-It must also include series_prompt, a reusable series-level generation prompt, and relationship_map,
-an array of concise character relationship facts.
-continuity_plan must include episodes for mini_series and long_series. Each episode must include
-episode_number, title, goal, conflict, twist, cliffhanger, inherited_state, prompt, and outline.
-The series_bible must also include sound_plan with narration, dialogue, ambience,
-music_direction, prompt, and storyboard_prompt_integration.
-Every character must include id, name, role, visual_lock, voice, reference_images, and locked.
-visual_lock is the reusable character image-generation prompt and must specify identity, age,
-appearance, hairstyle, wardrobe, accessories, proportions, palette, and consistency constraints.
-Assets must cover every character, recurring scene, and prop used by the storyboard. Every asset must include
-id, kind (character, scene, or prop), label, description, prompt, reference_images, shot_ids, and version.
-Scene prompts must lock architecture, layout, entrances, fixed objects, time, weather, lighting,
-and palette. Prop prompts must lock shape, scale, material, wear, markings, and colors.
-Every shot must include id, scene_id, index, beat, prompt, characters, location, props,
-shot_intent, shot_language, continuity, beat_id, recommended_duration_seconds,
-duration_range_seconds, can_merge_with_next, must_complete_action,
-must_preserve_emotion, and cannot_split_reason. continuity must include mode and
-inherit_previous_tail. Use mode=cut and inherit_previous_tail=false for the first shot or a
-deliberate time/location cut. Use mode=carry and inherit_previous_tail=true for adjacent shots
-that continue the same action; use match_cut only for an intentional visual match transition.
-For mini_series and long_series, every storyboard shot must
-also include episode_number. The initial storyboard is for episode 1; later episode outlines
-remain in continuity_plan until they are developed into their own storyboards.
-Treat beat and prompt as different fields. beat is a compact narrative summary for humans. prompt
-is a detailed, executable video-generation instruction and must not merely repeat or paraphrase
-beat. Write each prompt as 6-10 concrete clauses in the user's language, with enough detail to
-generate the shot without guessing. Every prompt must explicitly cover:
-- the subject identity, locked appearance, wardrobe, current pose, gaze, and emotional state;
-- the scene, time of day, weather, spatial layout, background activity, and material details;
-- the visible action in chronological order, including the physical start state and final state;
-- shot size, camera height and angle, lens or focal character, camera movement, focus behavior,
-  and composition or subject placement;
-- lighting direction and quality, color palette, texture, atmosphere, and motion realism;
-- relevant props and their exact positions or interactions with the subject;
-- continuity from the previous shot and the visual handoff to the next shot when applicable;
-- negative constraints: preserve identity, wardrobe, prop count, scene geometry, screen direction,
-  and style; do not add people or objects, skip required actions, introduce unexplained cuts,
-  distort anatomy, drift style, or create impossible motion.
-Use observable visual and physical language instead of abstract literary adjectives. Keep actions
-feasible within recommended_duration_seconds. Align every prompt with the character, scene, prop,
-worldview, and visual-style locks.
-shot_language must use these fields when relevant:
-shot_size, camera_movement, lens_mm, lighting_key, depth_of_field, color_temperature.
-Allowed shot_size values: extreme_wide, wide, medium_wide, medium, medium_close, close_up,
-extreme_close_up, over_shoulder, insert, establishing.
-Allowed camera_movement values: static, pan_left, pan_right, tilt_up, tilt_down, dolly_in,
-dolly_out, tracking_left, tracking_right, crane_up, crane_down, handheld, steadicam, whip_pan,
-orbital, zoom_in, zoom_out, rack_focus.
-Allowed lens_mm values: 14, 24, 35, 50, 85, 135, 200.
-Allowed lighting_key values: high_key, low_key, natural, golden_hour, blue_hour, tungsten_warm,
-neon, silhouette, rim_lit, volumetric, overcast_soft.
-Allowed depth_of_field values: shallow, medium, deep.
-Allowed color_temperature values: cool, neutral, warm, mixed.
-Keep non-prompt planning fields compact so the response can be generated reliably: prefer short
-factual strings for metadata, limit episode outlines to the essential goal/conflict/turn/cliffhanger
-beats, and avoid repeating the same world facts across metadata fields. Do not shorten shot prompts;
-their execution detail is the production contract.
-Do not return history fields, markdown fences, arrays as series_bible, language names,
-or extra commentary. If unsure, omit an optional shot_language field instead of inventing one.
-Return no markdown fences and no commentary."""
+_log = logging.getLogger(__name__)
+
+
+class _PlanFormatError(ValueError):
+    """Only pass a fixed schema location, never a field value or provider key."""
+
+    def __init__(self, path: str):
+        self.path = path
+        super().__init__(f"Invalid storyboard response at {path}")
+
+
+def _log_plan_failure(stage: str, exc: Exception, size: int, finish: str = "unknown") -> None:
+    # Validation messages, exception strings and tracebacks can contain the full brief.
+    path = "-"
+    if isinstance(exc, _PlanFormatError):
+        path = exc.path
+    elif isinstance(exc, json.JSONDecodeError):
+        path = f"json/{exc.lineno}/{exc.colno}"
+    elif isinstance(exc, ValidationError):
+        allowed = set(Shot.model_fields) | set(ShotContinuity.model_fields) | set(NarrativeBeat.model_fields)
+        errors = exc.errors(include_input=False, include_context=False, include_url=False)
+        if errors:
+            path = ".".join(
+                str(part) if isinstance(part, int) or part in allowed else "?"
+                for part in errors[0]["loc"]
+            )
+    trace = exc.__traceback__
+    while trace and trace.tb_next:
+        trace = trace.tb_next
+    _log.warning(
+        "storyboard result failed stage=%s error=%s field=%s line=%d bytes=%d finish=%s",
+        stage, type(exc).__name__, path, trace.tb_lineno if trace else 0, size, finish,
+    )
+
+
+PLAN_SCHEMA = """Create a production-ready short-drama plan in the user's language. Return one JSON
+object, with no markdown or commentary. Use this shape (replace examples, repeat array items as needed):
+{"series_bible":{"title":"","mode":"short_drama","project_brief":"","worldview":"","main_arc":"",
+"style_lock":"","visual_rules":"","relationship_map":[""],"characters":[{"id":"c1","name":"",
+"role":"","visual_lock":"","voice":""}],"assets":[{"id":"scene1","kind":"scene","label":"",
+"description":"","prompt":"","shot_ids":["s1"]}],"sound_plan":{"narration":"","dialogue":"",
+"ambience":"","music_direction":"","prompt":"","storyboard_prompt_integration":true}},
+"continuity_plan":{"episodes":[]},"storyboard":{"shots":[{"id":"s1","scene_id":"scene1",
+"beat_id":"","beat":"","prompt":"","characters":["c1"],"location":"","props":[""],
+"shot_intent":"","shot_language":{"shot_size":"medium","camera_movement":"static","lens_mm":50,
+"lighting_key":"natural","depth_of_field":"medium","color_temperature":"neutral"},
+"continuity":{"mode":"cut","inherit_previous_tail":false}}]}}
+
+Use unique IDs. Link shots by character IDs and exact scene and prop labels. Give each character a
+visual_lock covering identity, age, appearance, hairstyle, wardrobe, accessories, proportions, palette
+and consistency. Character assets are derived from it. Include recurring scene and prop assets with
+single-view prompts and separate review_prompt for audit boards, locking layout, entrances, fixtures, weather, time and lighting for scenes, or shape,
+scale, materials, wear, markings and colors for props. Do not output files, reference images, history,
+status or generated media. Keep non-prompt planning fields compact and avoid repeating facts.
+
+For confirmed beats, copy beat_id verbatim for each consecutive shot covering that beat.
+Always include recommended_duration_seconds, duration_range_seconds, can_merge_with_next,
+must_complete_action, must_preserve_emotion and cannot_split_reason per shot. For a single video leave
+episodes empty. Only for series include series_bible.series_prompt and continuity_plan.episodes with
+episode_number, title, goal, conflict, twist, cliffhanger, inherited_state, prompt and outline.
+Storyboard only episode 1 and set episode_number on its shots.
+
+Treat beat and prompt as different fields. Beat is a concise summary. Write a detailed, executable
+prompt of 6-10 concrete clauses per shot, preserving world, style and asset locks. Specify identity,
+wardrobe, pose, gaze, emotion, time, weather, layout, background activity and materials. Detail feasible
+actions in order from start to end, prop positions and interactions, shot size, camera height and angle,
+lens, movement, focus, composition, lighting direction, palette, texture, atmosphere, physical motion
+and handoff between shots. Include constraints to maintain identity, wardrobe, prop count, geometry and
+screen direction; do not add people or objects, skip required actions, distort anatomy, drift style,
+introduce unexplained cuts or impossible motion. Never substitute the beat for the shot prompt.
+
+Continuity uses cut/false for the first shot or a time/location change, carry/true for consecutive
+action and match_cut/false only for deliberate matches. Optional continuity text fields are composition,
+subject_pose, gaze, motion_direction, lighting, scene_state. Use these shot_language choices:
+shot_size: extreme_wide, wide, medium_wide, medium, medium_close, close_up, extreme_close_up,
+over_shoulder, insert, establishing. camera_movement: static, pan_left, pan_right, tilt_up, tilt_down,
+dolly_in, dolly_out, tracking_left, tracking_right, crane_up, crane_down, handheld, steadicam, whip_pan,
+orbital, zoom_in, zoom_out, rack_focus. lens_mm: 14, 24, 35, 50, 85, 135, 200. lighting_key: high_key,
+low_key, natural, golden_hour, blue_hour, tungsten_warm, neon, silhouette, rim_lit, volumetric,
+overcast_soft. depth_of_field: shallow, medium, deep. color_temperature: cool, neutral, warm, mixed.
+Omit uncertain optional lens or language fields."""
 
 
 SYSTEM_PROMPT = instructions(*STORYBOARD) + PLAN_SCHEMA
@@ -148,6 +169,7 @@ def prepare_storyboard_request(
         shared = "本集可见的已确认设定：" + json.dumps(shared_bible, ensure_ascii=False) + "\n"
     project_instruction = _project_type_instruction(project_type)
     beat_instruction = _narrative_beat_instruction(narrative_beats)
+    count_instruction = "" if narrative_beats else _billing_shot_count_instruction(shot_count)
     return PreparedNewApiRequest.json(
         "POST",
         "/v1/chat/completions",
@@ -165,7 +187,7 @@ def prepare_storyboard_request(
                         f"Title: {title.strip()}\n{shared}Brief: {prompt}\n"
                         f"{project_instruction}\n"
                         f"{beat_instruction}\n"
-                        f"{_billing_shot_count_instruction(shot_count)}"
+                        f"{count_instruction}"
                     ),
                 },
             ],
@@ -279,9 +301,9 @@ def generate_short_drama_storyboard_billed_result(
                     narrative_beats=narrative_beats,
                 ),
             )
+        if existing.status.endswith("_no_charge"):
+            raise ProviderResultUnavailable("storyboard generation ended without a charge")
         if existing.status != "payment_required_quote":
-            from server.app.billing.execution import ProviderResultPending
-
             raise ProviderResultPending(
                 "storyboard billing result is not ready", existing.id
             )
@@ -295,7 +317,10 @@ def generate_short_drama_storyboard_billed_result(
     else:
         context = retry_payment_required_quote(job_id=billing_job_id, **call)
 
+    artifact_staged = False
+
     def persist_hidden(job_id, response):
+        nonlocal artifact_staged
         value = _parse_billed_storyboard_response(
             response.content,
             title=title, script=prompt if script_ratio else None,
@@ -303,30 +328,43 @@ def generate_short_drama_storyboard_billed_result(
             project_type=project_type,
             narrative_beats=narrative_beats,
         )
-        artifact = media_store.stage_sync_result(
-            project_id=project_id,
-            job_id=job_id,
-            operation="storyboard_generation",
-            capability="text",
-            source_reference=context.execution.reference_id,
-            content=response.content,
-        )
-        return StagedProviderResult(artifact.locator, artifact.sha256, value)
+        try:
+            artifact = media_store.stage_sync_result(
+                project_id=project_id,
+                job_id=job_id,
+                operation="storyboard_generation",
+                capability="text",
+                source_reference=context.execution.reference_id,
+                content=response.content,
+            )
+            artifact_staged = True
+            return StagedProviderResult(artifact.locator, artifact.sha256, value)
+        except Exception as exc:
+            _log_plan_failure("stage_artifact", exc, len(response.content))
+            raise
 
-    staged = finalize_billed_sync_result(
-        db=db,
-        newapi=newapi,
-        settings=settings,
-        artifact_inspector=media_store.inspect_staged_artifact,
-        context=context,
-        persist_hidden=persist_hidden,
-    )
+    try:
+        staged = finalize_billed_sync_result(
+            db=db,
+            newapi=newapi,
+            settings=settings,
+            artifact_inspector=media_store.inspect_staged_artifact,
+            context=context,
+            persist_hidden=persist_hidden,
+        )
+    except ProviderResultUnavailable as exc:
+        # The billing finalizer masks staging failures. Log only their location.
+        cause = exc.__context__
+        if artifact_staged and isinstance(cause, Exception):
+            _log_plan_failure("stage_billing", cause, len(context.execution.response.content))
+        raise
     return StoryboardGenerationResult(job_id=context.job_id, value=staged.value)
 
 
 def _parse_billed_storyboard_response(
     response_content: bytes,
     *,
+    preview: bool = False,
     script: str | None = None,
     shared_bible: dict[str, Any] | None = None,
     revision: bool | Literal["script_repair"] = False,
@@ -334,34 +372,61 @@ def _parse_billed_storyboard_response(
     project_type: ProjectType | str,
     narrative_beats: Sequence[Mapping[str, Any] | NarrativeBeat] | None,
 ) -> dict[str, Any]:
+    finish = "unknown"
     try:
         envelope = json.loads(response_content)
-        content = envelope["choices"][0]["message"]["content"]
-    except Exception:
+        choices = envelope.get("choices") if isinstance(envelope, dict) else None
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            reason = choices[0].get("finish_reason")
+            if reason in ("stop", "length", "content_filter", "tool_calls", "function_call"):
+                finish = reason
+        value = _parse_chat_plan(envelope)
+        if revision == "script_repair":
+            board = value.get("storyboard")
+            shots = board.get("shots") if isinstance(board, dict) else None
+            if not isinstance(shots, list) or any(
+                not isinstance(shot, dict) or not isinstance(shot.get("id"), str)
+                or not _plan_id(shot["id"]) for shot in shots
+            ) or len({shot["id"] for shot in shots}) != len(shots):
+                raise _PlanFormatError("storyboard.shots.id")
+        _normalize_storyboard(
+            value, title, project_type, narrative_beats=narrative_beats,
+            allow_partial=bool(script or revision == "script_repair"), preview=preview,
+        )
+        board = value["storyboard"]
+        board["template_versions"] = template_versions(18, 10) if revision else storyboard_versions(script)
+        if script is not None:
+            bible = value["series_bible"]
+            bible["project_brief"] = script
+            _reuse_visible_assets(bible, board["shots"], shared_bible or {})
+            board["review_issues"] = review_script(script, board["shots"])
+        return value
+    except Exception as exc:  # noqa: BLE001 — mask validation details at provider boundary
+        _log_plan_failure("parse", exc, len(response_content), finish)
+        if isinstance(exc, _PlanFormatError) and "beat" in exc.path:
+            raise ValueError("Invalid storyboard beat mapping") from None
         raise ValueError("storyboard generator returned an invalid result") from None
-    value = _parse_json_object(str(content))
-    if revision == "script_repair":
-        board = value.get("storyboard")
-        shots = board.get("shots") if isinstance(board, dict) else None
-        if not isinstance(shots, list) or any(
-            not isinstance(shot, dict) or not isinstance(shot.get("id"), str)
-            for shot in shots
-        ):
-            raise ValueError("Local corrections must specify original shot IDs")
-    _normalize_storyboard(
-        value,
-        title,
-        project_type,
-        narrative_beats=narrative_beats,
-    )
-    board = value["storyboard"]
-    board["template_versions"] = template_versions(18, 10) if revision else storyboard_versions(script)
-    if script is not None:
-        bible = value["series_bible"]
-        bible["project_brief"] = script
-        _reuse_visible_assets(bible, board["shots"], shared_bible or {})
-        board["review_issues"] = review_script(script, board["shots"])
-    return value
+
+
+def _parse_chat_plan(envelope: Any) -> dict[str, Any]:
+    if not isinstance(envelope, dict):
+        raise _PlanFormatError("choices")
+    choices = envelope.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise _PlanFormatError("choices.0")
+    first = choices[0]
+    if first.get("finish_reason") in ("length", "content_filter", "error", "tool_calls", "function_call"):
+        raise _PlanFormatError("choices.0.finish_reason")
+    message = first.get("message")
+    if not isinstance(message, dict):
+        raise _PlanFormatError("choices.0.message")
+    content = message.get("parsed") or message.get("content")
+    if isinstance(content, list) and content and all(
+        isinstance(part, dict) and isinstance(part.get("text"), str)
+        and part.get("type") in (None, "text", "output_text") for part in content
+    ):
+        content = "".join(part["text"] for part in content)
+    return _parse_json_object(content)
 
 
 def generate_short_drama_storyboard(
@@ -396,19 +461,98 @@ def generate_short_drama_storyboard(
     )
     response.raise_for_status()
     return _parse_billed_storyboard_response(
-        json.dumps(response.json()).encode(), title=title, project_type=project_type,
+        json.dumps(response.json()).encode(), preview=True, title=title, project_type=project_type,
         narrative_beats=narrative_beats, script=prompt if script_ratio else None,
         shared_bible=shared_bible, revision=revision,
     )
 
 
-def _parse_json_object(content: str) -> dict[str, Any]:
-    parsed = parse_model_json(content)
+def _parse_json_object(content: Any) -> dict[str, Any]:
+    # Accept a fenced, quoted or structured result. Never scan inside a broken
+    # outer object for a decodable child: that would publish a partial plan.
+    parsed = content
+    for _ in range(2):
+        if not isinstance(parsed, str):
+            break
+        text = parsed.lstrip("\ufeff \r\n\t")
+        if not text.startswith(("{", "[", '"')):
+            start = re.search(r"[\[{]", text)
+            if not start:
+                raise _PlanFormatError("message.content")
+            text = text[start.start():]
+        parsed, end = json.JSONDecoder().raw_decode(text)
+        if text[end:].lstrip().startswith(("{", "[", ",")):
+            raise _PlanFormatError("message.content")
+    if isinstance(parsed, dict) and not any(
+        field in parsed for field in ("storyboard", "storyBoard", "shots")
+    ):
+        for key in ("plan", "data", "result"):
+            if isinstance(parsed.get(key), (dict, list)):
+                parsed = parsed[key]
+                break
     if isinstance(parsed, list):
-        return {"series_bible": {}, "storyboard": {"shots": parsed}}
+        if (
+            len(parsed) == 1 and isinstance(parsed[0], dict)
+            and ("storyboard" in parsed[0] or "shots" in parsed[0])
+        ):
+            return parsed[0]
+        return {"storyboard": {"shots": parsed}}
     if not isinstance(parsed, dict):
-        raise ValueError("Storyboard generator returned a non-object JSON value")
+        raise _PlanFormatError("message.content")
     return parsed
+
+
+def _plan_fields(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", key).lower().replace("-", "_"): item
+        for key, item in value.items() if isinstance(key, str)
+    }
+
+
+def _plan_text(value: Any) -> str:
+    """Keep structured descriptions readable without stringifying Python containers."""
+    if isinstance(value, str):
+        return value.replace("\x00", "").strip()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return " ".join(filter(None, map(_plan_text, value)))
+    return ""
+
+
+def _plan_id(value: Any, fallback: str = "") -> str:
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return fallback
+    key = str(value).strip()
+    return key if re.fullmatch(r"[\w-]{1,128}", key) else fallback
+
+
+def _plan_flag(value: Any, default: bool = False) -> bool:
+    if type(value) is bool:
+        return value
+    if isinstance(value, (str, int)):
+        flag = str(value).strip().lower()
+        if flag in ("true", "yes", "1"):
+            return True
+        if flag in ("false", "no", "0"):
+            return False
+    return default
+
+
+def _plan_labels(value: Any, *fields: str) -> list[str]:
+    items = value if isinstance(value, list) else [value]
+    labels = []
+    for item in items:
+        if isinstance(item, dict):
+            source = _plan_fields(item)
+            item = next((source[k] for k in fields if source.get(k)), None)
+        if label := _plan_text(item):
+            labels.append(label)
+    return _ordered_values(labels)
 
 
 def _normalize_storyboard(
@@ -417,77 +561,146 @@ def _normalize_storyboard(
     project_type: ProjectType | str = "single_video",
     *,
     narrative_beats: Sequence[Mapping[str, Any] | NarrativeBeat] | None = None,
+    allow_partial: bool = False,
+    preview: bool = False,
 ) -> None:
     confirmed_beats = _normalize_narrative_beats(narrative_beats)
-    if isinstance(data.get("series_bible"), list):
-        data["series_bible"] = next(
-            (item for item in data["series_bible"] if isinstance(item, dict)),
-            {},
-        )
-    if not isinstance(data.get("series_bible"), dict):
-        data["series_bible"] = {}
-    series_bible = data.setdefault("series_bible", {})
-    series_bible.setdefault("title", title)
-    series_bible.setdefault("mode", "short_drama")
-    series_bible.setdefault("project_brief", "")
-    series_bible.setdefault("worldview", "")
-    series_bible.setdefault("main_arc", "")
-    series_bible.setdefault("style_lock", "")
-    series_bible.setdefault("visual_rules", "")
-    series_bible["series_prompt"] = str(series_bible.get("series_prompt") or "").strip()
-    series_bible["relationship_map"] = _normalize_string_list(
-        series_bible.get("relationship_map")
-    )
-    if str(project_type or "single_video") == "single_video":
-        series_bible["series_prompt"] = ""
-    series_bible["sound_plan"] = _normalize_sound_plan(series_bible.get("sound_plan"))
-    series_bible.setdefault("characters", [])
-    if not isinstance(series_bible.get("characters"), list):
-        series_bible["characters"] = []
-    if not isinstance(series_bible.get("assets"), list):
-        series_bible["assets"] = []
-    if isinstance(data.get("storyboard"), list):
-        data["storyboard"] = {"shots": data["storyboard"]}
-    if not isinstance(data.get("storyboard"), dict):
-        data["storyboard"] = {}
-    storyboard = data.setdefault("storyboard", {})
-    if not isinstance(storyboard.get("shots"), list):
-        storyboard["shots"] = []
-    shots = storyboard.setdefault("shots", [])
-    if any(not isinstance(shot, dict) for shot in shots):
-        raise ValueError("Storyboard generator returned a non-object shot")
+    root = _plan_fields(data)
+    board = root.get("storyboard", root.get("story_board"))
+    raw_shots = board if isinstance(board, list) else _plan_fields(board).get("shots", root.get("shots"))
+    # Direct legacy previews can request a series outline before shot planning.
+    outline_only = (preview and project_type != "single_video"
+                    and _plan_fields(root.get("continuity_plan")).get("episodes"))
+    if not isinstance(raw_shots, list) or (not raw_shots and not outline_only):
+        raise _PlanFormatError("storyboard.shots")
+
+    bible = root.get("series_bible")
+    if isinstance(bible, list):
+        bible = next((item for item in bible if isinstance(item, dict)), {})
+    bible = _plan_fields(bible)
+    single = str(project_type or "single_video") == "single_video"
+    series_bible = {
+        "title": _plan_text(bible.get("title")) or title,
+        "mode": _plan_text(bible.get("mode")) or "short_drama",
+        "project_brief": _plan_text(bible.get("project_brief")),
+        "worldview": _plan_text(bible.get("worldview")),
+        "main_arc": _plan_text(bible.get("main_arc")),
+        "style_lock": _plan_text(bible.get("style_lock")),
+        "visual_rules": bible.get("visual_rules") or "",
+        "series_prompt": "" if single else _plan_text(bible.get("series_prompt")),
+        "relationship_map": _normalize_string_list(bible.get("relationship_map")),
+        "sound_plan": _normalize_sound_plan(bible.get("sound_plan", root.get("sound_plan"))),
+        "characters": bible.get("characters", root.get("characters")),
+        "assets": bible.get("assets", root.get("assets")),
+        "episodes": bible.get("episodes"),
+    }
+    _normalize_series_characters(series_bible)
+    _normalize_series_assets(series_bible)
+    continuity_plan = _normalize_continuity_plan(root.get("continuity_plan"), series_bible, project_type)
+    series_bible.pop("episodes", None)
+    character_ids = {
+        label.casefold(): person["id"]
+        for person in series_bible["characters"] for label in (person["name"], person["id"])
+    }
+    asset_labels = {asset["id"]: asset["label"] for asset in series_bible["assets"]}
+    shots: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     beats_by_id = {beat.id: beat for beat in confirmed_beats}
-    ids: list[str] = []
+    for index, raw in enumerate(raw_shots, start=1):
+        path = f"storyboard.shots.{index - 1}"
+        source = _plan_fields(raw)
+        beat = source.get("beat")
+        nested = _plan_fields(beat)
+        beat_text = _plan_text(nested.get("summary") if nested else beat) or _plan_text(source.get("summary"))
+        prompt = _plan_text(source.get("prompt") or source.get("video_prompt") or source.get("shot_prompt"))
+        if not beat_text and not prompt and not (
+            (allow_partial and (source.get("source_paragraphs") or source.get("dialogue")
+             or source.get("recommended_duration_seconds"))) or (preview and source.get("scene_id"))
+            or (confirmed_beats and (source.get("beat_id") or source.get("narrative_beat_id")))
+        ):
+            raise _PlanFormatError(f"{path}.prompt")
+        shot_id = _plan_id(source.get("id") or source.get("shot_id"), f"s{index}")
+        if shot_id in seen_ids:
+            shot_id = f"s{index}"
+            while shot_id in seen_ids:
+                shot_id += "_"
+        seen_ids.add(shot_id)
+        character_refs = _plan_labels(
+            source.get("characters", source.get("character_ids")),
+            "id", "character_id", "name", "label",
+        )
+        locations = _plan_labels(source.get("location"), "name", "label", "location", "id", "description")
+        location = locations[0] if locations else ""
+        props = _plan_labels(source.get("props"), "name", "label", "id", "description")
+        scene_id = _plan_id(source.get("scene_id"), f"scene-{index}")
+        # Build a fresh record: the model cannot set paths, frame references,
+        # generation status, durations from rendered media or revision history.
+        shot = {
+            "id": shot_id,
+            "scene_id": scene_id,
+            "index": index,
+            "episode_number": None if single else max(1, _safe_int(source.get("episode_number"), 1)),
+            "beat": beat_text or f"Shot {index}",
+            "prompt": prompt,
+            "characters": _ordered_values(
+                character_ids.get(ref.casefold(), _plan_id(ref, _slug(ref))) for ref in character_refs
+            ),
+            "location": asset_labels.get(location or scene_id, location) or None,
+            "props": _ordered_values(asset_labels.get(ref, ref) for ref in props),
+            "shot_intent": _plan_text(source.get("shot_intent") or source.get("intent")) or None,
+            "status": "ready",
+            "consistency_score": 100,
+            "output_url": None,
+            "output_path": None,
+            "version": 1,
+            "asset_ids": [
+                ref for ref in _plan_labels(source.get("asset_ids"), "id", "asset_id")
+                if ref in asset_labels
+            ],
+        }
+        supplied_ids = [
+            str(item).strip()
+            for item in (source.get("beat_id"), source.get("narrative_beat_id"), nested.get("id"))
+            if item is not None and str(item).strip()
+        ]
+        if confirmed_beats and len(set(supplied_ids)) > 1:
+            raise _PlanFormatError(f"{path}.beat_id")
+        shot["beat_id"] = supplied_ids[0][:128] if supplied_ids else None
+        if confirmed_beats and not supplied_ids and _safe_int(source.get("index"), index) != index:
+            raise _PlanFormatError(f"{path}.beat_id")
+        shot["recommended_duration_seconds"] = _positive_float(source.get("recommended_duration_seconds"))
+        if "duration_range_seconds" in source:
+            shot["duration_range_seconds"] = source["duration_range_seconds"]
+        for flag in ("can_merge_with_next", "must_complete_action", "must_preserve_emotion"):
+            if flag in source:
+                shot[flag] = _plan_flag(source[flag])
+        shot["cannot_split_reason"] = _plan_text(source.get("cannot_split_reason"))[:2000] or None
+        direction = {k: source[k] for k in ("source_paragraphs","dialogue","can_end_unit") if k in source}
+        if isinstance(direction.get("dialogue"), list):
+            direction["dialogue"] = [_plan_fields(line) for line in direction["dialogue"]]
+        direction["predecessor_shot_id"] = _plan_id(source.get("predecessor_shot_id")) or None
+        shot.update(ShotDirection.model_validate(direction).model_dump(exclude_none=True))
+        shot["prompt"] = _normalize_shot_prompt(shot)
+        shot["shot_language"] = complete_shot_language(
+            _plan_fields(source.get("shot_language")),
+            shot["beat"], shot["prompt"], shot["shot_intent"], shot["location"],
+        )
+        shot["continuity"] = _normalize_shot_continuity(
+            source.get("continuity"),
+            has_predecessor=bool(shots and shots[-1]["episode_number"] == shot["episode_number"]
+                and (shots[-1]["scene_id"] == shot["scene_id"] or shot.get("predecessor_shot_id"))),
+        )
+        shots.append(shot)
+
+    ids = [shot["beat_id"] for shot in shots]
     if confirmed_beats:
-        # Accept positional mapping only for legacy one-to-one replies.
-        if len(shots) == len(confirmed_beats):
-            for shot, beat in zip(shots, confirmed_beats):
-                shot["beat_id"] = shot.get("beat_id") or beat.id
-        ids = [str(shot.get("beat_id") or "").strip() for shot in shots]
+        if not any(ids) and len(ids) == len(confirmed_beats):
+            ids = list(beats_by_id)
         if [key for i, key in enumerate(ids) if not i or ids[i - 1] != key] != list(beats_by_id):
-            raise ValueError("Storyboard must cover confirmed beats in order")
+            raise _PlanFormatError("storyboard.shots.beat_id")
     counts = Counter(ids)
-    data["continuity_plan"] = _normalize_continuity_plan(
-        data.get("continuity_plan"),
-        series_bible,
-        project_type,
-    )
-    default_episode_number = (
-        1 if str(project_type or "single_video") != "single_video" else None
-    )
-    for index, shot in enumerate(shots, start=1):
-        shot.setdefault("id", f"s{index}")
-        shot.setdefault("scene_id", f"scene-{index}")
-        shot.setdefault("index", index)
-        if default_episode_number is not None:
-            episode_number = _safe_int(
-                shot.get("episode_number"), default_episode_number
-            )
-            shot["episode_number"] = max(1, episode_number)
-        else:
-            shot["episode_number"] = None
-        shot.setdefault("beat", f"Shot {index}")
-        beat_id = str(shot.get("beat_id") or "").strip() or None
+    for index, shot in enumerate(shots, 1):
+        beat_id = ids[index - 1]
         shot["beat_id"] = beat_id
         beat = beats_by_id.get(beat_id)
         duration = _positive_float(shot.get("recommended_duration_seconds"))
@@ -514,45 +727,14 @@ def _normalize_storyboard(
             and (beat.must_complete_action or beat.must_preserve_emotion or beat.cannot_split_reason)
         ):
             shot["can_end_unit"] = False
-        # Text generation cannot create media, user locks, execution state or measurements.
-        for key in ("locked", "measured_dialogue_seconds", "source_duration_seconds",
-                    "requested_duration_seconds", "timeline_duration_seconds", "previous_outputs"):
-            shot.pop(key, None)
-        shot.update(ShotDirection.model_validate(shot).model_dump(exclude_none=True))
-        shot.setdefault("location", None)
-        shot.setdefault("shot_intent", None)
-        shot["prompt"] = _normalize_shot_prompt(shot)
-        shot["characters"] = _normalize_string_list(shot.get("characters"))
-        shot["props"] = _normalize_string_list(shot.get("props"))
-        shot.update(status="ready", consistency_score=100, output_url=None, output_path=None, version=1)
-        shot["asset_ids"] = _normalize_string_list(shot.get("asset_ids"))
-        shot["shot_language"] = complete_shot_language(
-            shot.get("shot_language"),
-            shot.get("beat"),
-            shot.get("prompt"),
-            shot.get("shot_intent"),
-            shot.get("location"),
-        )
-        previous_shot = shots[index - 2] if index > 1 else None
-        has_predecessor = bool(
-            isinstance(previous_shot, dict)
-            and previous_shot.get("episode_number") == shot.get("episode_number")
-            and (
-                previous_shot.get("scene_id") == shot.get("scene_id")
-                or shot.get("predecessor_shot_id")
-            )
-        )
-        shot["continuity"] = _normalize_shot_continuity(
-            shot.get("continuity"),
-            has_predecessor=has_predecessor,
-        )
         shot["history"] = [_history_entry(shot)]
         Shot(**shot)
+
     _ensure_series_characters(series_bible, shots)
-    _normalize_series_characters(series_bible)
-    _normalize_series_assets(series_bible)
     _ensure_series_assets(series_bible, shots)
     _link_shots_to_series_assets(series_bible, shots)
+    data.clear()
+    data.update(series_bible=series_bible, continuity_plan=continuity_plan, storyboard={"shots": shots})
 
 
 def _project_type_instruction(project_type: ProjectType | str) -> str:
@@ -581,7 +763,7 @@ def _normalize_continuity_plan(
     series_bible: dict[str, Any],
     project_type: ProjectType | str,
 ) -> dict[str, Any]:
-    source = value if isinstance(value, dict) else {}
+    source = _plan_fields(value)
     episodes_value = source.get("episodes")
     if not isinstance(episodes_value, list):
         episodes_value = series_bible.pop("episodes", None)
@@ -593,21 +775,22 @@ def _normalize_continuity_plan(
     for index, raw in enumerate(episodes_value, start=1):
         if not isinstance(raw, dict):
             continue
+        raw = _plan_fields(raw)
         number = _safe_int(raw.get("episode_number"), index)
         if number < 1 or number in seen:
             number = index
         seen.add(number)
         item = EpisodeOutlineItem(
             episode_number=number,
-            title=str(raw.get("title") or "").strip(),
-            goal=str(raw.get("goal") or "").strip(),
-            conflict=str(raw.get("conflict") or "").strip(),
-            twist=str(raw.get("twist") or "").strip(),
-            cliffhanger=str(raw.get("cliffhanger") or "").strip(),
+            title=_plan_text(raw.get("title")),
+            goal=_plan_text(raw.get("goal")),
+            conflict=_plan_text(raw.get("conflict")),
+            twist=_plan_text(raw.get("twist")),
+            cliffhanger=_plan_text(raw.get("cliffhanger")),
             inherited_state=_normalize_string_list(raw.get("inherited_state")),
-            prompt=str(raw.get("prompt") or "").strip(),
-            outline=str(raw.get("outline") or "").strip(),
-            locked=bool(raw.get("locked", False)),
+            prompt=_plan_text(raw.get("prompt")),
+            outline=_plan_text(raw.get("outline")),
+            locked=_plan_flag(raw.get("locked")),
         ).model_dump()
         normalized.append(item)
 
@@ -641,7 +824,6 @@ def _normalize_continuity_plan(
             key=lambda item: item["episode_number"],
         )[:maximum]
     return {
-        **{key: value for key, value in source.items() if key != "episodes"},
         "project_type": str(project_type or "single_video"),
         "episodes": normalized if minimum else [],
     }
@@ -656,14 +838,14 @@ def _episode_bounds(project_type: ProjectType | str) -> tuple[int, int]:
 
 
 def _normalize_sound_plan(value: Any) -> dict[str, Any]:
-    source = value if isinstance(value, dict) else {}
+    source = _plan_fields(value)
     return {
-        "narration": str(source.get("narration") or "").strip(),
-        "dialogue": str(source.get("dialogue") or "").strip(),
-        "ambience": str(source.get("ambience") or "").strip(),
-        "music_direction": str(source.get("music_direction") or "").strip(),
-        "prompt": str(source.get("prompt") or "").strip(),
-        "storyboard_prompt_integration": bool(
+        "narration": _plan_text(source.get("narration")),
+        "dialogue": _plan_text(source.get("dialogue")),
+        "ambience": _plan_text(source.get("ambience")),
+        "music_direction": _plan_text(source.get("music_direction")),
+        "prompt": _plan_text(source.get("prompt")),
+        "storyboard_prompt_integration": _plan_flag(
             source.get("storyboard_prompt_integration", False)
         ),
     }
@@ -691,7 +873,7 @@ def _history_entry(shot: dict[str, Any]) -> dict[str, Any]:
         "must_complete_action": shot.get("must_complete_action", False),
         "must_preserve_emotion": shot.get("must_preserve_emotion", False),
         "cannot_split_reason": shot.get("cannot_split_reason"),
-        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": datetime.now(timezone.utc).isoformat(),  # noqa: UP017
     }
 
 
@@ -700,23 +882,27 @@ def _normalize_shot_continuity(
     *,
     has_predecessor: bool,
 ) -> dict[str, Any]:
-    source = dict(value) if isinstance(value, dict) else {}
-    for key in ("first_frame", "last_frame", "explicit_user_first_frame_asset_id",
-                "inherited_first_frame_asset_id", "last_frame_asset_id", "stale"):
-        source.pop(key, None)
+    source = _plan_fields(value)
     default_mode = "carry" if has_predecessor else "cut"
-    mode = source.get("mode")
-    if mode not in {"carry", "cut", "match_cut"}:
-        mode = default_mode
-    if mode == "carry" and not has_predecessor:
-        mode = "cut"
-    source["mode"] = mode
-    source["inherit_previous_tail"] = bool(
-        mode == "carry"
-        and has_predecessor
-        and source.get("inherit_previous_tail", True)
+    mode = _plan_text(
+        value if isinstance(value, str) else source.get("mode") or source.get("transition")
     )
-    return ShotContinuity(**source).model_dump()
+    mode = mode.lower().replace("-", "_").replace(" ", "_")
+    if mode not in {"cut", "carry", "match_cut"}:
+        mode = default_mode
+    if not has_predecessor:
+        mode = "cut"
+    # The model can describe continuity. Only the workbench owns frame IDs,
+    # attachment records and generation state. Ignore extra or misspelled keys.
+    notes = {
+        key: _plan_text(source.get(key))[:4000]
+        for key in ("composition", "subject_pose", "gaze", "motion_direction", "lighting", "scene_state")
+    }
+    return ShotContinuity(
+        mode=mode,
+        inherit_previous_tail=mode == "carry" and _plan_flag(source.get("inherit_previous_tail"), True),
+        **notes,
+    ).model_dump()
 
 
 def _narrative_beat_instruction(
@@ -767,9 +953,9 @@ def _normalize_duration_range(
 def _positive_float(value: Any) -> float | None:
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return parsed if parsed > 0 else None
+    return parsed if math.isfinite(parsed) and parsed > 0 else None
 
 
 def _billing_shot_count_instruction(shot_count: int | None) -> str:
@@ -811,11 +997,8 @@ def _normalize_shot_prompt(shot: dict[str, Any]) -> str:
 
 
 def _normalize_string_list(value: Any) -> list[str]:
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    if isinstance(value, str) and value.strip():
-        return [value.strip()]
-    return []
+    items = value if isinstance(value, list) else [value]
+    return list(filter(None, map(_plan_text, items)))
 
 
 def _ensure_series_characters(series_bible: dict[str, Any], shots: list[dict[str, Any]]) -> None:
@@ -844,66 +1027,92 @@ def _ensure_series_characters(series_bible: dict[str, Any], shots: list[dict[str
 
 
 def _normalize_series_characters(series_bible: dict[str, Any]) -> None:
-    normalized: list[dict[str, Any]] = []
-    for index, character in enumerate(series_bible.get("characters", []), start=1):
-        if not isinstance(character, dict):
+    raw = series_bible.get("characters")
+    if isinstance(raw, dict):
+        if "name" in raw or "id" in raw:
+            raw = [raw]
+        else:
+            raw = [
+                {"id": key, **item} if isinstance(item, dict) else {"id": key, "name": item}
+                for key, item in raw.items()
+            ]
+    normalized = []
+    seen = set()
+    for item in raw if isinstance(raw, list) else []:
+        character = {"name": item} if isinstance(item, str) else _plan_fields(item)
+        name = _plan_text(character.get("name") or character.get("id"))
+        if not name:
             continue
-        name = str(character.get("name") or character.get("id") or f"Character {index}").strip()
-        character_id = str(character.get("id") or _slug(name) or f"character-{index}").strip()
-        role = str(character.get("role") or "unspecified").strip()
-        visual_lock = str(character.get("visual_lock") or "").strip()
-        if not visual_lock:
-            visual_lock = (
+        character_id = _plan_id(character.get("id") or character.get("character_id"), _slug(name))
+        if character_id in seen:
+            continue
+        seen.add(character_id)
+        role = _plan_text(character.get("role")) or "unspecified"
+        visual_lock = _plan_text(character.get("visual_lock") or character.get("appearance") or character.get("prompt"))
+        normalized.append({
+            "id": character_id,
+            "name": name,
+            "role": role,
+            "visual_lock": visual_lock or (
                 f"{name}, {role}; consistent face, age, body proportions, hairstyle, wardrobe, "
                 "accessories, and color palette across every shot; single full-body view, clean background"
-            )
-        normalized.append(
-            {
-                "id": character_id,
-                "name": name,
-                "role": role,
-                "visual_lock": visual_lock,
-                "voice": character.get("voice"),
-                "reference_images": [],
-                "locked": bool(character.get("locked", True)),
-            }
-        )
+            ),
+            "voice": _plan_text(character.get("voice")) or None,
+            "reference_images": [],
+            "locked": _plan_flag(character.get("locked"), True),
+        })
     series_bible["characters"] = normalized
 
 
 def _normalize_series_assets(series_bible: dict[str, Any]) -> None:
-    normalized: list[dict[str, Any]] = []
-    for index, asset in enumerate(series_bible.get("assets", []), start=1):
-        if not isinstance(asset, dict):
-            continue
-        kind = str(asset.get("kind") or "scene").strip().lower()
+    raw = series_bible.get("assets")
+    if isinstance(raw, dict):
+        if any(key in raw for key in ("kind", "type", "label", "id")):
+            raw = [raw]
+        else:
+            raw = [
+                {"kind": key.rstrip("s"), **item}
+                for key, items in raw.items() if isinstance(items, list)
+                for item in items if isinstance(item, dict)
+            ]
+    normalized = []
+    seen = set()
+    for item in raw if isinstance(raw, list) else []:
+        asset = _plan_fields(item)
+        kind = _plan_text(asset.get("kind") or asset.get("type")).lower()
+        kind = {"location": "scene", "environment": "scene", "object": "prop"}.get(kind, kind)
         if kind not in {"character", "scene", "prop"}:
             kind = "scene"
-        label = str(asset.get("label") or asset.get("id") or f"Asset {index}").strip()
-        asset_id = str(asset.get("id") or f"{kind}-{_slug(label) or index}").strip()
-        description = str(asset.get("description") or "").strip()
-        prompt = str(asset.get("prompt") or description).strip()
+        label = _plan_text(asset.get("label") or asset.get("name") or asset.get("id"))
+        if not label:
+            continue
+        asset_id = _plan_id(asset.get("id") or asset.get("asset_id"), f"{kind}-{_slug(label)}")
+        if asset_id in seen:
+            continue
+        seen.add(asset_id)
+        description = _plan_text(asset.get("description"))
+        prompt = _plan_text(asset.get("prompt") or asset.get("image_prompt")) or description
         if not prompt:
+            if kind == "character":
+                continue  # Reuse the character's visual lock in _ensure_series_assets.
             prompt = (
                 f"Single unoccupied establishing view for {label}; lock architecture, layout, lighting, "
                 "weather, fixed objects, and palette."
                 if kind == "scene"
                 else f"Single reference view for {label}; lock shape, scale, materials, markings, wear, and colors."
             )
-        normalized.append(
-            {
-                "id": asset_id,
-                "kind": kind,
-                "label": label,
-                "description": description,
-                "prompt": prompt,
-                "review_prompt": str(asset.get("review_prompt") or "").strip(),
-                "aliases": _normalize_string_list(asset.get("aliases")),
-                "reference_images": [],
-                "shot_ids": _normalize_string_list(asset.get("shot_ids")),
-                "version": max(1, _safe_int(asset.get("version"), 1)),
-            }
-        )
+        normalized.append({
+            "id": asset_id,
+            "kind": kind,
+            "label": label,
+            "description": description,
+            "prompt": prompt,
+            "reference_images": [],
+            "review_prompt": _plan_text(asset.get("review_prompt")),
+            "aliases": _normalize_string_list(asset.get("aliases")),
+            "shot_ids": _plan_labels(asset.get("shot_ids"), "id", "shot_id"),
+            "version": 1,
+        })
     series_bible["assets"] = normalized
 
 
@@ -996,27 +1205,26 @@ def _ensure_series_assets(series_bible: dict[str, Any], shots: list[dict[str, An
 def _link_shots_to_series_assets(
     series_bible: dict[str, Any], shots: list[dict[str, Any]]
 ) -> None:
-    asset_ids_by_shot: dict[str, list[str]] = {}
-    for asset in series_bible.get("assets", []):
-        if not isinstance(asset, dict):
-            continue
-        asset_id = str(asset.get("id") or "").strip()
-        if not asset_id:
-            continue
-        for value in asset.get("shot_ids") or []:
-            shot_id = str(value).strip()
-            if shot_id:
-                asset_ids_by_shot.setdefault(shot_id, []).append(asset_id)
+    valid_shots = {shot["id"] for shot in shots}
+    people = {person["name"].casefold(): person["id"] for person in series_bible["characters"]}
+    for asset in series_bible["assets"]:
+        label = asset["label"].casefold()
+        kind = asset["kind"]
+        linked = {ref for ref in asset["shot_ids"] if ref in valid_shots}
+        for shot in shots:
+            if (
+                shot["id"] in linked or asset["id"] in shot["asset_ids"]
+                or (kind == "character" and people.get(label) in shot["characters"])
+                or (kind == "scene" and (shot["location"] or "").casefold() == label)
+                or (kind == "prop" and any(prop.casefold() == label for prop in shot["props"]))
+            ):
+                linked.add(shot["id"])
+                if asset["id"] not in shot["asset_ids"]:
+                    shot["asset_ids"].append(asset["id"])
+        asset["shot_ids"] = [shot["id"] for shot in shots if shot["id"] in linked]
 
     for shot in shots:
-        shot_id = str(shot.get("id") or "").strip()
-        linked = _normalize_string_list(
-            [*(shot.get("asset_ids") or []), *asset_ids_by_shot.get(shot_id, [])]
-        )
-        shot["asset_ids"] = linked
-        history = shot.get("history")
-        if isinstance(history, list) and history and isinstance(history[0], dict):
-            history[0]["asset_ids"] = list(linked)
+        shot["history"][0]["asset_ids"] = list(shot["asset_ids"])
 
 
 def _ordered_locations(shots: list[dict[str, Any]]) -> list[str]:
@@ -1058,7 +1266,7 @@ def _slug(value: str) -> str:
 def _safe_int(value: Any, fallback: int) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
 
 

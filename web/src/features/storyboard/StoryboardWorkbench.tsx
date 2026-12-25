@@ -1,3 +1,4 @@
+import { defaultVideoModel as catalogDefault } from "../generation/defaults";
 import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, Sparkles } from "lucide-react";
 import {
   useCallback,
@@ -166,7 +167,7 @@ export function StoryboardWorkbench(props: StoryboardWorkbenchProps) {
   const [showControls, setShowControls] = useState(false);
   const overviewRef = useRef<HTMLDivElement>(null);
   const savedPosition = useRef({ top: 0, focused: null as HTMLElement | null });
-  const defaultVideoModel = props.generationPreferences?.video_model || "omni_flash-10s";
+  const defaultVideoModel = props.generationPreferences?.video_model || catalogDefault;
   const [videoModel, setVideoModel] = useState(defaultVideoModel);
   const [shotTasks, setShotTasks] = useState<TaskBatch[]>([]);
   const [submittingUnits, setSubmittingUnits] = useState(false);

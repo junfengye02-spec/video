@@ -943,3 +943,52 @@ def test_predecessor_slot_with_an_explicit_end_frame_is_not_last_frame_only(tmp_
         "start_frame",
         "end_frame",
     ]
+
+
+def test_dreamina_automatic_episode_plans_real_start_frame_relay(tmp_path, monkeypatch):
+    from server.app.video_catalog import DEFAULT_VIDEO_MODEL
+    from server.tests import test_api
+    from server.tests.test_episode_runs import payload, wait_run
+
+    app = _v2_app(tmp_path)
+    sample = test_api._fake_storyboard_result()
+    sample["storyboard"]["shots"] = sample["storyboard"]["shots"][:2]
+    for i, shot in enumerate(sample["storyboard"]["shots"]):
+        shot.update(
+            scene_id="platform",
+            source_paragraphs=[1],
+            recommended_duration_seconds=4 + i,
+            duration_range_seconds=[4 + i, 4 + i],
+            can_merge_with_next=False,
+            continuity={
+                "mode": "carry" if i else "cut",
+                "inherit_previous_tail": bool(i),
+            },
+        )
+    monkeypatch.setattr(test_api, "_fake_storyboard_result", lambda: sample)
+    with TestClient(app) as client:
+        start = client.post(
+            "/api/episode-runs",
+            json=payload(
+                auto=True,
+                references=False,
+                review_requests=True,
+                video_model=DEFAULT_VIDEO_MODEL,
+            ),
+        )
+        assert start.status_code == 202, start.text
+        run = wait_run(client, start.json()["id"], {"requests", "attention"})
+        episode = run["episodes"][0]
+        assert run["status"] == "requests", episode
+        first, second = episode["units"]
+        assert second["predecessor"] == first["id"]
+        assert episode["requested_seconds"] == episode["timeline_seconds"] == 9
+        url = f"/api/projects/{episode['project_id']}/generation-plan/{episode['plan_id']}/requests"
+        initial, relay = client.get(url).json()["requests"]
+        assert initial["status"] == "ready"
+        assert relay["status"] == "waiting_dependency"
+        assert relay["operation"] == "image_to_video"
+        assert relay["images"][0]["role"] == "start_frame"
+        assert not any(
+            call[0] == "video" for call in app.state.fake_newapi.execute_calls
+        )

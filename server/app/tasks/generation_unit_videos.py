@@ -22,7 +22,11 @@ from server.app.generation_units.prompt import PROMPT_CONTRACT_VERSION
 from server.app.generation_units.publication import (
     generation_unit_billing_operation,
 )
-from server.app.openmontage_runner import VideoFrameContractUnsupported, generate_billed_generation_unit
+from server.app.openmontage_runner import (
+    VideoFrameContractUnsupported,
+    VideoModelInputError,
+    generate_billed_generation_unit,
+)
 from server.app.projects.repository import ProjectRepository
 from server.app.provider.newapi import NewApiCallError, NewApiRateLimited
 from server.app.storage import WorkbenchStore
@@ -109,8 +113,6 @@ def execute_generation_unit_video(
                         context.batch_snapshot.get("project_aspect_ratio") or "9:16"
                     ),
                 )
-    except VideoFrameContractUnsupported as exc:
-        raise PermanentTaskError(exc.code, exc.message) from None
     except PaymentRequiredQuote as exc:
         raise TaskAwaitingPayment(exc.job_id) from None
     except InsufficientBalance:
@@ -139,6 +141,8 @@ def execute_generation_unit_video(
             "provider_pricing_unavailable",
             "Video provider pricing is temporarily unavailable",
         ) from exc
+    except (VideoFrameContractUnsupported, VideoModelInputError) as exc:
+        raise PermanentTaskError(exc.code, exc.message) from None
     except ProviderGenerationFailed as exc:
         raise PermanentTaskError(
             exc.status,

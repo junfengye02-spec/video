@@ -150,6 +150,43 @@ def test_reconciliation_claim_expiry_takeover_fences_stale_generation(
     assert claim_is_owned(db, second) is True
 
 
+@pytest.mark.parametrize(("transport_error", "expected_delay"), [(False, 20), (True, 300)])
+def test_video_poll_caps_pending_delay_but_keeps_transport_backoff(
+    billing_context, monkeypatch, transport_error, expected_delay
+):
+    from server.app.billing import reconciliation
+
+    db, service, store, user_id, project_id = billing_context
+    child = reserve(service, user_id, project_id)
+    service.bind_provider_reference(child.id, "task", f"task_{uuid.uuid4().hex}")
+    machine = db.scalar(
+        select(BillingReconciliation).where(
+            BillingReconciliation.job_id == child.id,
+            BillingReconciliation.reason == "provider_completion",
+        )
+    )
+    machine.attempts = 5
+    machine.next_retry_at = db.scalar(select(func.current_timestamp())) - timedelta(seconds=1)
+    db.commit()
+    delays = []
+
+    def poll(*args, **kwargs):
+        if transport_error:
+            raise TimeoutError()
+        return "pending"
+
+    def capture(db, claim, **kwargs):
+        delays.append(kwargs["delay_seconds"])
+        return reschedule_claim(db, claim, **kwargs)
+
+    monkeypatch.setattr(reconciliation, "reconcile_job_now", poll)
+    monkeypatch.setattr(reconciliation, "reschedule_claim", capture)
+    assert reconcile_due_jobs(
+        db, fake_client(), NOW, 1, settings=SETTINGS, media_store=store
+    ) == 1
+    assert delays == [expected_delay]
+
+
 def test_video_resume_recovers_deterministic_committed_artifact_without_redownload(
     billing_context,
 ):

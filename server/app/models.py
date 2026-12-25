@@ -5,6 +5,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from server.app.image_canvas import IMAGE_SIZES, ImageRatio
+from server.app.video_catalog import DEFAULT_VIDEO_MODEL
+
 ProjectType = Literal["single_video", "mini_series", "long_series"]
 PlanSectionId = Literal[
     "worldview",
@@ -375,8 +378,8 @@ class ContinuitySound(BaseModel):
 
 class ProjectGenerationPreferences(BaseModel):
     image_model: str = Field(default="gpt-image-2", min_length=1, max_length=255)
-    video_model: str = Field(default="omni_flash-10s", min_length=1, max_length=255)
-    image_size: str = Field(default="1024x1024", min_length=1, max_length=64)
+    video_model: str = Field(default=DEFAULT_VIDEO_MODEL, min_length=1, max_length=255)
+    image_size: str = Field(default="auto", min_length=1, max_length=64)
     image_quality: str = Field(default="standard", min_length=1, max_length=64)
     aspect_ratio: str = Field(default="16:9", min_length=1, max_length=32)
 
@@ -412,7 +415,8 @@ class ImageGenerationRequest(CredentialFreeRequest):
     prompt: str = Field(min_length=1, max_length=10000)
     model: str = Field(default="gpt-image-2", min_length=1, max_length=200)
     count: int = Field(default=1, ge=1, le=10)
-    size: Literal["1024x1024", "1536x1024", "1024x1536"] = "1024x1024"
+    size: str = Field(default="auto", min_length=1, max_length=64)
+    aspect_ratio: ImageRatio | None = None
     quality: Literal["standard", "high"] = "standard"
     kind: Literal["character", "scene", "prop"] = "scene"
     label: str = Field(default="Generated image", min_length=1, max_length=255)
@@ -422,6 +426,13 @@ class ImageGenerationRequest(CredentialFreeRequest):
     shot_id: str | None = Field(default=None, min_length=1, max_length=128)
     frame_target: Literal["first", "last"] | None = None
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("size")
+    @classmethod
+    def validate_size(cls, value: str) -> str:
+        if value not in IMAGE_SIZES:
+            raise ValueError("Unsupported image size")
+        return value
 
     @model_validator(mode="after")
     def validate_generation_target(self) -> "ImageGenerationRequest":

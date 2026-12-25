@@ -11,6 +11,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
+from server.app.video_catalog import VIDEO_CATALOG
+
 VideoOperation = Literal[
     "text_to_video",
     "image_to_video",
@@ -281,11 +283,88 @@ _CAPABILITY_INDEX = {
     for capability in _STATIC_CAPABILITIES
 }
 
+# Plain image-to-video can mean reference guidance only. Allow a single
+# start-frame slot when the model also advertises native frame control.
+_CATALOG_OPERATIONS: tuple[VideoOperation, ...] = (
+    "text_to_video",
+    "image_to_video",
+    "first_last_frame_to_video",
+)
+for _model_id, _contract in VIDEO_CATALOG.items():
+    for _operation in _CATALOG_OPERATIONS:
+        _native_pair = (
+            _operation == "first_last_frame_to_video"
+            and "first-last-frame" in _contract["video_modes"]
+        )
+        _CAPABILITY_INDEX["newapi", _model_id, _operation] = _capability(
+            _model_id,
+            _operation,
+            supports_start_frame=_native_pair
+            or (
+                _operation == "image_to_video"
+                and "image-to-video" in _contract["video_modes"]
+                and "first-last-frame" in _contract["video_modes"]
+            ),
+            supports_end_frame=_native_pair,
+            max_reference_images=_contract["video_image_limit"],
+        )
+
+
+def catalog_duration_configuration(
+    provider: str,
+    model_id: str,
+) -> VideoModelDurationConfiguration | None:
+    contract = VIDEO_CATALOG.get(model_id) if provider == "newapi" else None
+    if contract is None:
+        return None
+    durations = contract["video_durations"]
+    options = DurationRule()
+    if len(durations) > 1:
+        if durations == list(range(durations[0], durations[-1] + 1)):
+            options = DurationRule(
+                duration_mode="flexible",
+                min_duration_seconds=durations[0],
+                max_duration_seconds=durations[-1],
+                step_duration_seconds=1,
+            )
+        else:
+            options = DurationRule(
+                duration_mode="supported_values", supported_duration_seconds=durations
+            )
+    # A read-only baseline. The first administrator edit supersedes version 1
+    # through the same optimistic concurrency checks as a persisted setting.
+    return VideoModelDurationConfiguration(
+        provider=provider,
+        model_id=model_id,
+        call_duration_seconds=contract["video_default_seconds"],
+        **options.model_dump(),
+        version=1,
+    )
+
+
+def catalog_allows_duration(
+    rule: DurationRule, duration: float, allowed: list[int]
+) -> bool:
+    if rule.duration_mode == "fixed":
+        return duration in allowed
+    if rule.duration_mode == "supported_values":
+        return all(value in allowed for value in rule.supported_duration_seconds)
+    low, high, step = (
+        rule.min_duration_seconds,
+        rule.max_duration_seconds,
+        rule.step_duration_seconds,
+    )
+    if low not in allowed or high not in allowed or not step or not step.is_integer():
+        return False
+    return all(value in allowed for value in range(int(low), int(high) + 1, int(step)))
+
 
 def video_model_profile_revision(
     configuration: VideoModelDurationConfiguration,
 ) -> str:
     payload = configuration.model_dump(exclude_defaults=True)
+    if configuration.provider == "newapi" and configuration.model_id in VIDEO_CATALOG:
+        payload["catalog"] = VIDEO_CATALOG[configuration.model_id]
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -321,6 +400,10 @@ def video_model_profile(
             "max_reference_images": capability.max_reference_images,
         }
     )
+    source: ContractSource = "admin_configuration"
+    if duration_configuration is None:
+        duration_configuration = catalog_duration_configuration(provider, model_id)
+        source = "provider_catalog"
     if duration_configuration is not None:
         if (
             duration_configuration.provider != provider
@@ -342,17 +425,27 @@ def video_model_profile(
             capability_values["supports_sequential_beats"] = (
                 rule.supports_multi_shot_prompt
             )
+        contract = VIDEO_CATALOG.get(model_id) if provider == "newapi" else None
+        valid = contract is None or catalog_allows_duration(
+            rule, rule.call_duration_seconds, contract["video_durations"]
+        )
+        # Leave invalid stored rules editable but never dispatch them.
+        duration_fields = (
+            rule.model_dump(include=set(DurationRule.model_fields))
+            if valid
+            else {"duration_mode": "unknown"}
+        )
         return VideoModelProfile(
             provider=provider,
             model_id=model_id,
             operation=operation,
-            **rule.model_dump(include=set(DurationRule.model_fields)),
+            **duration_fields,
             fixed_duration_seconds=rule.call_duration_seconds
-            if rule.duration_mode == "fixed"
+            if valid and rule.duration_mode == "fixed"
             else None,
-            contract_source="admin_configuration",
+            contract_source=source,
             profile_revision=video_model_profile_revision(duration_configuration),
-            duration_configuration_status="configured",
+            duration_configuration_status="configured" if valid else "unconfigured",
             **capability_values,
         )
     return VideoModelProfile(

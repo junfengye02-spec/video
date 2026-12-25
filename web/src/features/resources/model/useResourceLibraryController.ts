@@ -1,3 +1,4 @@
+import { imageTiers } from "../../generation/defaults";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   filterAssets,
@@ -382,6 +383,8 @@ export function useResourceLibraryController({
         model: imageModel?.trim() || generationPreferences?.image_model || "gpt-image-2",
         count: 1,
         size: generationPreferences?.image_size ?? "1024x1024",
+        ...(generationPreferences && imageTiers.includes(generationPreferences.image_size)
+          ? { aspect_ratio: generationPreferences.aspect_ratio } : {}),
         quality: generationPreferences?.image_quality ?? "standard",
         resource_ids: [...selectedResourceIds],
       });

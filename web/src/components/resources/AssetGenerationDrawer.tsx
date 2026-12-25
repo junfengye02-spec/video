@@ -1,3 +1,4 @@
+import { imageRatios, imageSizeOptions, imageTiers } from "../../features/generation/defaults";
 import { Sparkles, Undo2, X } from "lucide-react";
 import { useEffect, useState, type FormEvent, type RefObject } from "react";
 import type {
@@ -67,6 +68,8 @@ export function AssetGenerationDrawer({
   const [prompt, setPrompt] = useState(initialPrompt);
   const initialModel = generationPreferences?.image_model || "gpt-image-2";
   const initialSize = generationPreferences?.image_size || "1024x1024";
+  const initialRatio = generationPreferences?.aspect_ratio || "16:9";
+  const [ratio, setRatio] = useState(initialRatio);
   const initialQuality = generationPreferences?.image_quality || "standard";
   const [model, setModel] = useState(initialModel);
   const [count, setCount] = useState(fixedCount ?? 1);
@@ -82,6 +85,7 @@ export function AssetGenerationDrawer({
     || model !== initialModel
     || count !== (fixedCount ?? 1)
     || size !== initialSize
+    || ratio !== initialRatio
     || quality !== initialQuality;
   const valid = Boolean(label.trim() && prompt.trim() && model.trim() && count >= 1 && count <= 10);
 
@@ -104,6 +108,7 @@ export function AssetGenerationDrawer({
       model: model.trim(),
       count,
       size,
+      ...(imageTiers.includes(size) ? { aspect_ratio: ratio } : {}),
       quality,
     });
   };
@@ -237,6 +242,7 @@ export function AssetGenerationDrawer({
             value={model}
             onChange={setModel}
           />
+          {model.trim().startsWith("grok-imagine-image") && <small role="status">{strings.grokTaskHint}</small>}
           <div className="resource-generation-options">
             <label>
               <span>{strings.countLabel}</span>
@@ -249,11 +255,10 @@ export function AssetGenerationDrawer({
                 onChange={(event) => setCount(Number(event.target.value))}
               />
             </label>
-            <SelectMenu label={strings.sizeLabel} value={size} onValueChange={setSize} options={[
-              { value: "1024x1024", label: strings.sizeLabels["1024x1024"] },
-              { value: "1536x1024", label: strings.sizeLabels["1536x1024"] },
-              { value: "1024x1536", label: strings.sizeLabels["1024x1536"] },
-            ]} />
+            <SelectMenu label={strings.sizeLabel} value={size} onValueChange={setSize}
+              options={imageSizeOptions(strings.autoImageSize, strings.sizeLabels)} />
+            {imageTiers.includes(size) && <SelectMenu label={strings.aspectRatioLabel}
+              value={ratio} onValueChange={setRatio} options={imageRatios} />}
             <SelectMenu label={strings.qualityLabel} value={quality} onValueChange={setQuality} options={[
               { value: "standard", label: strings.qualityLabels.standard },
               { value: "high", label: strings.qualityLabels.high },

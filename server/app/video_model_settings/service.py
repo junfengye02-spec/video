@@ -11,12 +11,16 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from server.app.auth.models import AdminAuditLog
+from server.app.video_catalog import VIDEO_CATALOG
 from server.app.video_model_profiles import (
     DurationOptions,
     VideoModelDurationConfiguration,
     VideoModelProfile,
     VideoOperation,
+    catalog_allows_duration,
+    catalog_duration_configuration,
     video_model_profile,
+    video_model_profile_revision,
 )
 from server.app.video_model_settings.models import VideoModelDurationSetting
 
@@ -226,20 +230,44 @@ class VideoModelDurationService:
             duration = options.max_duration_seconds
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("call_duration_seconds must be a finite positive number")
+        contract = VIDEO_CATALOG.get(model_id) if provider == "newapi" else None
+        if contract is not None and (
+            not catalog_allows_duration(
+                options or DurationOptions(), duration, contract["video_durations"]
+            )
+            or any(
+                not catalog_allows_duration(
+                    rule, rule.call_duration_seconds, contract["video_durations"]
+                )
+                for rule in (options.operation_rules.values() if options else ())
+            )
+        ):
+            allowed = ", ".join(str(value) for value in contract["video_durations"])
+            raise ValueError(
+                f"{model_id} supports these durations in seconds: {allowed}"
+            )
 
         existing = self.get(provider=provider, model_id=model_id)
         before = None if existing is None else _setting_snapshot(existing)
         now = datetime.now(timezone.utc)
         if existing is None:
-            if expected_version != 0:
-                raise VideoModelDurationConflict(None)
+            baseline = catalog_duration_configuration(provider, model_id)
+            if expected_version != (baseline.version if baseline else 0):
+                raise VideoModelDurationConflict(baseline.version if baseline else None)
+            if baseline is not None:
+                before = {
+                    **baseline.model_dump(),
+                    "profile_revision": video_model_profile_revision(baseline),
+                    "updated_at": None,
+                    "updated_by": None,
+                }
             setting = VideoModelDurationSetting(
                 id=uuid.uuid4().hex,
                 provider=provider,
                 model_id=model_id,
                 call_duration_seconds=duration,
                 duration_options=rules,
-                version=1,
+                version=expected_version + 1,
                 updated_by=updated_by,
                 created_at=now,
                 updated_at=now,

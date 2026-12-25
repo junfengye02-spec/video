@@ -84,6 +84,7 @@ from server.app.generation_units.service import (
 )
 from server.app.inspiration_developer import develop_inspiration_billed
 from server.app.keyframe_service import synchronize_project_video_durations
+from server.app.image_canvas import IMAGE_CANVASES, IMAGE_PRESETS, project_image_canvas
 from server.app.media_files import (
     IMAGE_EXTENSIONS,
     MAX_IMAGE_BYTES,
@@ -209,6 +210,7 @@ from server.app.tasks.worker import (
     TaskExecutionContext,
     TaskExecutionResult,
 )
+from server.app.video_catalog import DEFAULT_VIDEO_MODEL
 from server.app.video_model_profiles import (
     GenerationPlan,
     VideoModelProfile,
@@ -231,7 +233,6 @@ from server.app.wallet.service import InsufficientBalance, available_units
 
 DEFAULT_TEXT_MODEL = "gpt-5.5"
 DEFAULT_IMAGE_MODEL = "gpt-image-2"
-DEFAULT_VIDEO_MODEL = "omni_flash-10s"
 INSPIRATION_END_FRAME_TASK_PURPOSE = "inspiration_end_frames"
 STORYBOARD_GENERATION_FAILED = "Text model storyboard generation failed"
 INSPIRATION_DEVELOPMENT_FAILED = "Text model inspiration development failed"
@@ -720,9 +721,7 @@ def _build_inspiration_end_frame_submission(
     preferences = (continuity_plan or {}).get("generation_preferences")
     preferences = preferences if isinstance(preferences, dict) else {}
     image_model = str(preferences.get("image_model") or DEFAULT_IMAGE_MODEL).strip()
-    image_size = str(preferences.get("image_size") or "1024x1024").strip()
-    if image_size not in {"1024x1024", "1536x1024", "1024x1536"}:
-        image_size = "1024x1024"
+    image_size, image_ratio = project_image_canvas(preferences)
     image_quality = str(preferences.get("image_quality") or "standard").strip()
     if image_quality not in {"standard", "high"}:
         image_quality = "standard"
@@ -739,6 +738,7 @@ def _build_inspiration_end_frame_submission(
         "generation_preferences": {
             "image_model": image_model,
             "image_size": image_size,
+            "aspect_ratio": image_ratio,
             "image_quality": image_quality,
         },
     }
@@ -773,6 +773,7 @@ def _build_inspiration_end_frame_submission(
                 "model": image_model,
                 "count": 1,
                 "size": image_size,
+                "aspect_ratio": image_ratio,
                 "quality": image_quality,
                 "shot_id": shot_id,
                 "frame_target": frame_target,
@@ -1089,16 +1090,10 @@ def _merge_generated_continuity(
     visual_rules = series_bible.get("visual_rules")
     if inherit_generation_preferences and isinstance(visual_rules, dict):
         aspect_ratio = str(visual_rules.get("aspect_ratio") or "").strip()
-        image_sizes = {
-            "16:9": "1536x1024",
-            "9:16": "1024x1536",
-            "1:1": "1024x1024",
-            "4:3": "1536x1024",
-        }
-        if aspect_ratio in image_sizes:
+        if aspect_ratio in IMAGE_CANVASES:
             preferences = merged.setdefault("generation_preferences", {})
             preferences["aspect_ratio"] = aspect_ratio
-            preferences["image_size"] = image_sizes[aspect_ratio]
+            preferences.setdefault("image_size", "auto")
 
     assets = [asset for asset in series_bible.get("assets", []) if isinstance(asset, dict)]
     locations = [
@@ -1209,6 +1204,17 @@ def _publish_storyboard_plan_result(
             ),
             generated_continuity=result.get("continuity_plan"),
         )
+        # Only replace the retired initial placeholder before the first plan.
+        # Preserve saved choices and every already published storyboard.
+        preferences = continuity_plan.setdefault("generation_preferences", {})
+        if creative_workflow.get("plan_generated_at") is None:
+            brief_ratio = str((creative_workflow.get("brief") or {}).get("aspect_ratio") or "").strip()
+            if brief_ratio in IMAGE_CANVASES:
+                preferences["aspect_ratio"] = brief_ratio
+            if preferences.get("video_model") in (None, "", "omni_flash-10s", DEFAULT_VIDEO_MODEL):
+                preferences["video_model"] = video_model
+            else:
+                video_model = preferences["video_model"]
         _persist_storyboard_state(
             workbench=workbench,
             project_id=project.id,
@@ -5119,6 +5125,9 @@ def create_app(
 
     def queue_images(project_id, project, workbench, db, payload):
         _require_approved_creative_workflow(workbench, project_id)
+        if payload.aspect_ratio is None and payload.size in IMAGE_PRESETS:
+            plan = workbench.read_artifact(project_id, "continuity_plan.json") or {}
+            _, payload.aspect_ratio = project_image_canvas(plan.get("generation_preferences") or {})
         resource_ids = list(payload.resource_ids)
         if len(resource_ids) != len(set(resource_ids)):
             raise HTTPException(status_code=422, detail="Resource ids must be unique")
@@ -5176,6 +5185,7 @@ def create_app(
                         "model": payload.model,
                         "count": 1,
                         "size": payload.size,
+                        "aspect_ratio": payload.aspect_ratio,
                         "quality": payload.quality,
                         "shot_id": payload.shot_id,
                         "frame_target": payload.frame_target,
@@ -5198,6 +5208,7 @@ def create_app(
                             "model": payload.model,
                             "count": 1,
                             "size": payload.size,
+                            "aspect_ratio": payload.aspect_ratio,
                             "quality": payload.quality,
                         },
                         "resource_asset",
@@ -9152,7 +9163,7 @@ def create_app(
                 kind=first["kind"], label=first["label"], description=first.get("description") or "",
                 prompt=first.get("prompt") or first.get("description") or first["label"],
                 model=opts["image_model"], resource_ids=[a["id"] for a in assets], idempotency_key=key,
-                size={"1:1": "1024x1024", "9:16": "1024x1536"}.get(opts["ratio"], "1536x1024"),
+                size="auto", aspect_ratio=opts["ratio"],
             )
             row.task_id = queue_images(pid, project, store, db, payload).task_id
             return

@@ -1,3 +1,4 @@
+import { defaultVideoModel as catalogDefault } from "../../generation/defaults";
 import { Check, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -35,7 +36,7 @@ export function ShotCommandBar({
 }) {
   const regenerationOpenerRef = useRef<HTMLButtonElement | null>(null);
   const { selectedShot: shot } = controller;
-  const defaultVideoModel = generationPreferences?.video_model || "omni_flash-10s";
+  const defaultVideoModel = generationPreferences?.video_model || catalogDefault;
   const [videoModel, setVideoModel] = useState(defaultVideoModel);
   const [modelDurationConfigured, setModelDurationConfigured] = useState<boolean | null>(null);
   const pendingRegeneration = controller.regenerateFeedback.phase === "pending";

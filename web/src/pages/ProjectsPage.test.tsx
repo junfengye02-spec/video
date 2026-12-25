@@ -115,7 +115,7 @@ describe("ProjectsPage", () => {
       project_type: "mini_series",
       prompt: initialMessage,
     }));
-    expect(onStarted).toHaveBeenCalledWith(draft.project.id, initialMessage, "gpt-5.5");
+    expect(onStarted).toHaveBeenCalledWith(draft.project.id, initialMessage, "gpt-6.3-astra");
   });
 
   it("filters project history without changing the underlying list", async () => {

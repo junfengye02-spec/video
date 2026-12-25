@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import re
 import json
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Callable, Iterator
@@ -16,17 +16,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from lib.shot_prompt_builder import build_shot_prompt
-from server.app.continuity_frames import (
-    build_continuity_prompt,
-    resolve_continuity,
-    resolve_video_frame_operation,
-)
-from server.app.keyring import key_environment
-from server.app.media_files import (
-    atomic_write_text,
-    create_atomic_output,
-    replace_atomic_output,
-)
 from server.app.billing.execution import (
     PaymentRequiredQuote,
     ProviderGenerationFailed,
@@ -42,14 +31,25 @@ from server.app.billing.service import (
     ExistingProviderOperation,
     ProviderPricingUnavailable,
 )
+from server.app.continuity_frames import (
+    build_continuity_prompt,
+    resolve_continuity,
+    resolve_video_frame_operation,
+)
 from server.app.generation_units.models import VideoGenerationUnit
 from server.app.generation_units.publication import (
     generation_unit_billing_operation,
 )
+from server.app.keyring import key_environment
+from server.app.media_files import (
+    atomic_write_text,
+    create_atomic_output,
+    replace_atomic_output,
+)
 from server.app.provider.newapi import (
+    InvalidNewApiResponse,
     NewApiCallError,
     NewApiRateLimited,
-    InvalidNewApiResponse,
     PreparedNewApiRequest,
 )
 from server.app.rendering import (
@@ -59,11 +59,15 @@ from server.app.rendering import (
     generation_unit_timeline_assets,
 )
 from server.app.rendering.probe import probe_media
-from server.app.video_model_profiles import operation_for_shot, request_duration_seconds, video_model_profile
+from server.app.video_catalog import DEFAULT_VIDEO_MODEL, VIDEO_CATALOG
+from server.app.video_model_profiles import (
+    operation_for_shot,
+    request_duration_seconds,
+    video_model_profile,
+)
 from tools.video._shared import probe_output
 
 RenderRuntime = Literal["remotion", "hyperframes", "ffmpeg"]
-DEFAULT_VIDEO_MODEL = "omni_flash-10s"
 REFERENCE_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 DEFAULT_SHOT_ASPECT_RATIO = "9:16"
 VIDEO_GENERATION_SIZES = {
@@ -87,6 +91,15 @@ VIDEO_FRAME_CONTRACT_UNSUPPORTED_CODE = "video_frame_contract_unsupported"
 VIDEO_FRAME_CONTRACT_UNSUPPORTED_MESSAGE = (
     "当前视频模型通道不支持原生首帧/尾帧约束，无法保证分镜连续性，请更换支持该能力的视频模型。"
 )
+
+
+class VideoModelInputError(ValueError):
+    """A model setting must be corrected before reserving a paid generation."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
 
 
 class VideoFrameContractUnsupported(RuntimeError):
@@ -181,9 +194,16 @@ def _generation_duration_seconds(
         desired = None
     if desired is not None and desired <= 0:
         desired = None
+    if desired is None and profile.contract_source == "provider_catalog" and video_model in VIDEO_CATALOG:
+        desired = VIDEO_CATALOG[video_model]["video_default_seconds"]
     legal_duration = request_duration_seconds(profile, desired)
     if legal_duration is not None:
         return legal_duration
+    if video_model in VIDEO_CATALOG:
+        raise VideoModelInputError(
+            "video_duration_unsupported",
+            f"请在模型管理中为 {video_model} 选择支持的单次时长后重新规划。",
+        )
     raise VideoFrameContractUnsupported("verified_duration_contract", "unknown")
 
 
@@ -231,6 +251,12 @@ def _provider_reference_image_limit(providers: list[Any]) -> int | None:
 
 
 def _selector_image_paths(selector_inputs: dict[str, Any]) -> list[str]:
+    if (
+        selector_inputs.get("model_variant") in VIDEO_CATALOG
+        and selector_inputs.get("operation") == "first_last_frame_to_video"
+    ):
+        # A loop may intentionally use the same file for both ordered slots.
+        return [selector_inputs["first_frame_path"], selector_inputs["last_frame_path"]]
     paths: list[str] = []
     for key in ("first_frame_path", "last_frame_path", "reference_image_path"):
         value = selector_inputs.get(key)
@@ -555,7 +581,10 @@ def build_video_selector_inputs(
         if providers is not None
         else [{"supports": {"reference_to_video": True}}]
     )
+    duration = _generation_duration_seconds(shot, video_model, db=db)
     reference_image_limit = _provider_reference_image_limit(provider_contracts)
+    if video_model == "MiniMax H3 30s 按次" and duration <= 15:
+        reference_image_limit = min(reference_image_limit or 7, 7)
     operation = resolve_video_frame_operation(
         first_frame_path,
         last_frame_path,
@@ -571,7 +600,7 @@ def build_video_selector_inputs(
         "model_variant": video_model,
         "aspect_ratio": aspect_ratio,
         "size": video_generation_size(aspect_ratio),
-        "duration": f"{_generation_duration_seconds(shot, video_model, db=db):g}",
+        "duration": str(duration) if video_model in VIDEO_CATALOG else f"{duration:g}",
         "output_path": str(output_path),
     }
     if operation == "first_last_frame_to_video":
@@ -802,7 +831,10 @@ def _finalize_video_prompt(
     style_lock: str | None,
     selector_inputs: dict[str, Any],
 ) -> str:
-    if not selector_inputs.get("frame_reference_roles"):
+    if not selector_inputs.get("frame_reference_roles") and not (
+        selector_inputs.get("model_variant") in VIDEO_CATALOG
+        and selector_inputs.get("operation") == "first_last_frame_to_video"
+    ):
         return str(selector_inputs.get("prompt") or "")
     clean_prompt = compile_shot_prompt(
         shot,
@@ -822,16 +854,69 @@ def prepare_video_generation_request(
     size: str,
     seconds: float,
     images: list[str] | None = None,
+    operation: str | None = None,
+    aspect_ratio: str | None = None,
 ) -> PreparedNewApiRequest:
-    body: dict[str, object] = {
-        "model": model,
-        "prompt": prompt,
-        "size": size,
-        "seconds": f"{seconds:g}",
-    }
+    body: dict[str, object] = {"model": model, "prompt": prompt}
+    contract = VIDEO_CATALOG.get(model)
+    if contract is None:
+        body["size"] = size
+        body["seconds"] = f"{seconds:g}"
+        if images:
+            body["images"] = list(images)
+        return PreparedNewApiRequest.json("POST", "/v1/videos", body)
+
+    # Keep the project's aspect ratio. NewAPI chooses 720p, H3 768p or the
+    # adaptive H3 template for the requested duration, including 20/30s.
+    aspect = aspect_ratio or next(
+        (ratio for ratio, pixels in VIDEO_GENERATION_SIZES.items() if pixels == size),
+        size,
+    )
+    if aspect not in contract["video_aspect_ratios"]:
+        raise VideoModelInputError(
+            "video_aspect_ratio_unsupported",
+            f"{model} 不支持当前画幅。支持的画幅为 {'、'.join(contract['video_aspect_ratios'])}。",
+        )
+    body["aspect_ratio"] = aspect
+    durations = contract["video_durations"]
+    if seconds not in durations:
+        raise VideoModelInputError(
+            "video_duration_unsupported",
+            f"{model} 不支持当前单次时长，请在模型管理中调整时长后重新规划。",
+        )
+    # The two fixed H3 models encode their duration in the model ID.
+    fixed = len(durations) == 1
+    if not fixed:
+        body["seconds"] = str(int(seconds))
+    if operation == "first_last_frame_to_video":
+        if "first-last-frame" not in contract["video_modes"] or len(images or []) != 2:
+            raise VideoModelInputError(
+                "video_frame_pair_unsupported",
+                "首尾帧模式需要支持该模式的模型，以及按首帧、尾帧顺序提供的两张图片。",
+            )
+        body["mode"] = "first-last-frame"
     if images:
-        body["images"] = list(images)
+        body["images" if fixed else "input_reference"] = list(images)
     return PreparedNewApiRequest.json("POST", "/v1/videos", body)
+
+
+def _prepare_selected_video_request(
+    selector_inputs: dict[str, Any],
+    prompt: str,
+) -> PreparedNewApiRequest:
+    """Quote and execution must use the same model, frame order and byte payload."""
+    return prepare_video_generation_request(
+        model=selector_inputs["model_variant"],
+        prompt=prompt,
+        size=selector_inputs["size"],
+        seconds=float(selector_inputs["duration"]),
+        aspect_ratio=selector_inputs["aspect_ratio"],
+        images=[
+            _reference_image_data_uri(path)
+            for path in _selector_image_paths(selector_inputs)
+        ],
+        operation=selector_inputs["operation"],
+    )
 
 
 def build_pipeline_inputs(
@@ -866,7 +951,7 @@ def build_pipeline_inputs(
                 video_model,
                 db=db,
             )
-        except VideoFrameContractUnsupported:
+        except (VideoFrameContractUnsupported, VideoModelInputError):
             requested_duration = None
         duration_seconds = (
             _planned_timeline_duration_seconds(shot, requested_duration)
@@ -1164,17 +1249,7 @@ def prepare_billed_shot_request(
         style_lock=series_bible.get("style_lock"),
         selector_inputs=selector_inputs,
     )
-    images = [
-        _reference_image_data_uri(path)
-        for path in _selector_image_paths(selector_inputs)
-    ]
-    return prepare_video_generation_request(
-        model=video_model,
-        prompt=prompt,
-        size=video_generation_size(selector_inputs["aspect_ratio"]),
-        seconds=_generation_duration_seconds(shot, video_model, db=db),
-        images=images,
-    )
+    return _prepare_selected_video_request(selector_inputs, prompt)
 
 
 def generate_billed_shot(
@@ -1228,17 +1303,7 @@ def generate_billed_shot(
         style_lock=series_bible.get("style_lock"),
         selector_inputs=selector_inputs,
     )
-    images = [
-        _reference_image_data_uri(path)
-        for path in _selector_image_paths(selector_inputs)
-    ]
-    request = prepare_video_generation_request(
-        model=video_model,
-        prompt=prompt,
-        size=video_generation_size(selector_inputs["aspect_ratio"]),
-        seconds=_generation_duration_seconds(shot, video_model, db=db),
-        images=images,
-    )
+    request = _prepare_selected_video_request(selector_inputs, prompt)
     operation = f"shot:{shot_id}"
     shot_version = int(shot.get("version", 1))
 
@@ -1398,8 +1463,10 @@ def generate_billed_shot(
         "reference_image_paths": selector_inputs.get("reference_image_paths", []),
         "degraded_from_operation": selector_inputs.get("degraded_from_operation"),
         "referenced_asset_ids": selector_inputs.get("referenced_asset_ids", []),
-        "requested_duration_seconds": _generation_duration_seconds(
-            shot, video_model, db=db
+        "requested_duration_seconds": (
+            float(selector_inputs["duration"])
+            if video_model in VIDEO_CATALOG
+            else _generation_duration_seconds(shot, video_model, db=db)
         ),
         "source_duration_seconds": source_duration,
     }
@@ -1468,7 +1535,8 @@ def _unit_request_inputs(
         project_aspect_ratio=project_aspect_ratio,
         pending_first_frame=preview and inherited,
         bind_extra_references=(
-            profile.get("verification_status") == "verified"
+            (model not in VIDEO_CATALOG or generation_unit["operation"] != "first_last_frame_to_video")
+            and profile.get("verification_status") == "verified"
             and (profile.get("max_reference_images") or 0) > 1
         ),
     )
@@ -1643,6 +1711,8 @@ def generate_billed_generation_unit(
         prompt=prompt,
         size=video_generation_size(selector_inputs["aspect_ratio"]),
         seconds=requested_duration,
+        operation=selector_inputs["operation"],
+        aspect_ratio=selector_inputs["aspect_ratio"],
         images=images,
     )
     operation = generation_unit_billing_operation(unit_id, revision)

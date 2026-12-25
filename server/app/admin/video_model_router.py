@@ -16,7 +16,11 @@ from server.app.provider.newapi import (
     NewApiCallError,
     NewApiClient,
 )
-from server.app.video_model_profiles import DurationOptions
+from server.app.video_model_profiles import (
+    DurationOptions,
+    catalog_duration_configuration,
+    video_model_profile_revision,
+)
 from server.app.video_model_settings.models import VideoModelDurationSetting
 from server.app.video_model_settings.service import (
     VideoModelDurationConflict,
@@ -95,13 +99,21 @@ def _setting_response(
     model_id: str,
 ) -> VideoModelDurationSettingResponse:
     if setting is None:
+        baseline = catalog_duration_configuration(provider, model_id)
         return VideoModelDurationSettingResponse(
             provider=provider,
             model_id=model_id,
-            configuration_status="unconfigured",
-            call_duration_seconds=None,
-            version=None,
-            profile_revision=None,
+            **(
+                baseline.model_dump(include=set(DurationOptions.model_fields))
+                if baseline
+                else {}
+            ),
+            configuration_status="configured" if baseline else "unconfigured",
+            call_duration_seconds=baseline.call_duration_seconds if baseline else None,
+            version=baseline.version if baseline else None,
+            profile_revision=video_model_profile_revision(baseline)
+            if baseline
+            else None,
             updated_by=None,
             updated_at=None,
         )

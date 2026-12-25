@@ -465,6 +465,7 @@ def _normalize_text_stream(content: bytes) -> bytes:
     callers from having to understand provider-specific SSE framing.
     """
     fragments: list[str] = []
+    finish_reason = None
     for raw_line in content.splitlines():
         line = raw_line.strip()
         if not line or line.startswith(b":"):
@@ -488,6 +489,9 @@ def _normalize_text_stream(content: bytes) -> bytes:
         for choice in choices:
             if not isinstance(choice, dict):
                 continue
+            reason = choice.get("finish_reason")
+            if reason in ("stop", "length", "content_filter", "tool_calls", "function_call"):
+                finish_reason = reason
             delta = choice.get("delta")
             if isinstance(delta, dict):
                 value = delta.get("content")
@@ -503,8 +507,11 @@ def _normalize_text_stream(content: bytes) -> bytes:
 
     if not fragments:
         raise InvalidNewApiResponse("invalid NewAPI response")
+    result: dict[str, Any] = {"message": {"content": "".join(fragments)}}
+    if finish_reason is not None:
+        result["finish_reason"] = finish_reason
     return json.dumps(
-        {"choices": [{"message": {"content": "".join(fragments)}}]},
+        {"choices": [result]},
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")

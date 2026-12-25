@@ -105,10 +105,10 @@ vi.mock("../features/generation/GenerationService", () => ({
     listModels: vi.fn(async (capability: "text" | "image" | "video") => ({
       capability,
       models: capability === "text"
-        ? ["gpt-5.5"]
+        ? ["gpt-6.3-astra"]
         : capability === "image"
           ? ["gpt-image-2"]
-          : ["omni_flash-10s"],
+          : ["Dreamina Seedance 2.6 flash"],
     })),
     listAssets: vi.fn(async () => ({ assets: [], next_cursor: null })),
     generateImages: vi.fn(),
@@ -513,7 +513,7 @@ describe("App routes", () => {
     expect(screen.queryByRole("link", { name: "\u8d44\u6e90\u5e93" })).not.toBeInTheDocument();
     await waitFor(() => expect(apiMocks.developInspiration).toHaveBeenCalledWith("p1", {
       messages: [{ role: "user", content: initialProjectIdea }],
-      text_model: "gpt-5.5",
+      text_model: "gpt-6.3-astra",
     }));
     expect(apiMocks.developInspiration).toHaveBeenCalledTimes(1);
   });
@@ -1197,7 +1197,7 @@ describe("App routes", () => {
       control_end_frames: false,
       project_type: "single_video",
       prompt: expect.stringContaining("Title: \u96e8\u591c\u6765\u4fe1"),
-      text_model: "gpt-5.5",
+      text_model: "gpt-6.3-astra",
     });
 
     const sectionNames = ["世界观与视觉规则", "人物设定", "场景设定", "关键道具", "声音与配乐", "分镜规划"];

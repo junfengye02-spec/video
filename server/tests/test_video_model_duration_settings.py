@@ -700,3 +700,96 @@ def test_configured_modes_drive_scene_boundaries_and_ledger_schema(
         assert requests[2]["predecessor_unit_id"] == requests[1]["unit_id"]
         assert "推盒" not in requests[2]["prompt"]
         assert requests[2]["prompt"].count("退手") == 1
+
+
+def test_catalog_range_accepts_only_supported_admin_rules(tmp_path, duration_db):
+    model = "Dreamina Seedance 2.6 flash"
+    catalog = FakeVideoCatalog()
+    catalog.models = [model]
+    path = "/api/admin/video-model-duration-settings"
+    with _client(tmp_path, duration_db, catalog, ADMIN) as client:
+        baseline = client.get(path).json()["models"][0]
+        assert baseline["version"] == 1
+        assert baseline["duration_mode"] == "flexible"
+        assert baseline["min_duration_seconds"] == 4
+        assert baseline["max_duration_seconds"] == 30
+        assert baseline["call_duration_seconds"] == 5
+        rule = dict(
+            duration_mode="flexible",
+            call_duration_seconds=15,
+            min_duration_seconds=4,
+            max_duration_seconds=15,
+            step_duration_seconds=1,
+        )
+        body = dict(
+            **rule,
+            expected_version=1,
+            reason="verified",
+            operation_rules={
+                "image_to_video": dict(
+                    call_duration_seconds=8,
+                    verification_status="verified",
+                    supports_start_frame=True,
+                )
+            },
+        )
+        route = path + "/" + model
+        assert (
+            client.put(route, json={**body, "step_duration_seconds": 0.5}).status_code
+            == 422
+        )
+        response = client.put(route, json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["version"] == 2
+        assert client.put(route, json=body).status_code == 409
+        profile = video_model_profile(model, "text_to_video", db=duration_db)
+        assert profile.max_duration_seconds == 15
+        assert profile.contract_source == "admin_configuration"
+        assert (
+            video_model_profile(
+                model, "image_to_video", db=duration_db
+            ).fixed_duration_seconds
+            == 8
+        )
+        assert profile.profile_revision != baseline["profile_revision"]
+
+
+def test_catalog_duration_modes_and_transport_contracts():
+    from server.app.openmontage_runner import (
+        VideoModelInputError,
+        prepare_video_generation_request,
+    )
+
+    def request(model, seconds, **kwargs):
+        return json.loads(
+            prepare_video_generation_request(
+                model=model,
+                seconds=seconds,
+                size="720x1280",
+                prompt="sample",
+                aspect_ratio="9:16",
+                **kwargs,
+            ).content
+        )
+
+    h3 = "MiniMax H3 30s 按次"
+    profile = video_model_profile(h3, "text_to_video")
+    assert profile.duration_mode == "supported_values"
+    assert profile.supported_duration_seconds[-3:] == [15, 20, 30]
+    with pytest.raises(VideoModelInputError):
+        request(h3, 16)
+    assert request(h3, 20, images=["ref"])["input_reference"] == ["ref"]
+    fixed = "Minimax-H3-768p-933-10s"
+    assert video_model_profile(fixed, "text_to_video").fixed_duration_seconds == 10
+    assert request(fixed, 10, images=["ref"]) == dict(
+        model=fixed, prompt="sample", aspect_ratio="9:16", images=["ref"]
+    )
+    pair = request(
+        "Dreamina Seedance 2.0",
+        8,
+        images=["same", "same"],
+        operation="first_last_frame_to_video",
+    )
+    assert pair["mode"] == "first-last-frame"
+    assert pair["input_reference"] == ["same", "same"]
+    assert pair["seconds"] == "8"

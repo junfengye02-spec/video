@@ -1,3 +1,4 @@
+import { defaultVideoModel } from "../../generation/defaults";
 import { RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { CommandErrorNotice, type CommandError } from "../../../components/feedback/DomainErrorBoundary";
@@ -71,7 +72,7 @@ export function ShotList({
   revisingStoryboard = false,
   regenerateUnitIds = new Set(),
   submittingGeneration = false,
-  videoModel = "omni_flash-10s",
+  videoModel = defaultVideoModel,
   onVideoModelChange,
   onAcceptLongerDuration,
   onGeneratePendingUnits,

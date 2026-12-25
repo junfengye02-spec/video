@@ -1,3 +1,4 @@
+import { defaultVideoModel, imageRatios, imageSizeOptions } from "../../features/generation/defaults";
 import { AlertTriangle, Check, ImageOff, UserRound } from "lucide-react";
 import type {
   Character,
@@ -35,8 +36,8 @@ const EMPTY_SOUND = {
 
 const DEFAULT_GENERATION_PREFERENCES = {
   image_model: "gpt-image-2",
-  video_model: "omni_flash-10s",
-  image_size: "1024x1024",
+  video_model: defaultVideoModel,
+  image_size: "auto",
   image_quality: "standard",
   aspect_ratio: "16:9",
 };
@@ -198,9 +199,9 @@ export function ContinuityEditor({
             value={generationPreferences.video_model}
             onChange={(value) => updateGenerationPreference("video_model", value)}
           />
-          <SelectMenu label={groups.imageSizeLabel} value={generationPreferences.image_size} onValueChange={(value) => updateGenerationPreference("image_size", value)} options={[{ value: "1024x1024", label: "1024 x 1024" }, { value: "1536x1024", label: "1536 x 1024" }, { value: "1024x1536", label: "1024 x 1536" }]} />
+          <SelectMenu label={groups.imageSizeLabel} value={generationPreferences.image_size} onValueChange={(value) => updateGenerationPreference("image_size", value)} options={imageSizeOptions(groups.autoImageSize, {"1024x1024":"1024 × 1024", "1536x1024":"1536 × 1024", "1024x1536":"1024 × 1536"})} />
           <SelectMenu label={groups.imageQualityLabel} value={generationPreferences.image_quality} onValueChange={(value) => updateGenerationPreference("image_quality", value)} options={[{ value: "standard", label: "standard" }, { value: "high", label: "high" }]} />
-          <SelectMenu label={groups.aspectRatioLabel} value={generationPreferences.aspect_ratio} onValueChange={(value) => updateGenerationPreference("aspect_ratio", value)} options={[{ value: "16:9", label: "16:9" }, { value: "9:16", label: "9:16" }, { value: "1:1", label: "1:1" }, { value: "4:3", label: "4:3" }]} />
+          <SelectMenu label={groups.aspectRatioLabel} value={generationPreferences.aspect_ratio} onValueChange={(value) => updateGenerationPreference("aspect_ratio", value)} options={imageRatios} />
         </div>
       </section>
 

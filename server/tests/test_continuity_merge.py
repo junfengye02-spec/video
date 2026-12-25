@@ -1,5 +1,6 @@
 import json
 
+from server.app.image_canvas import image_canvas
 from server.app.main import _default_continuity_plan, _merge_generated_continuity
 
 
@@ -23,7 +24,9 @@ def test_generated_visual_rules_are_readable_and_seed_portrait_preferences():
         "composition": "Keep the dancer centered",
     }
     assert merged["generation_preferences"]["aspect_ratio"] == "9:16"
-    assert merged["generation_preferences"]["image_size"] == "1024x1536"
+    preferences = merged["generation_preferences"]
+    assert preferences["image_size"] == "auto"
+    assert image_canvas(preferences["image_size"], preferences["aspect_ratio"]) == "720x1280"
 
 
 def test_replanning_preserves_explicit_generation_preferences():

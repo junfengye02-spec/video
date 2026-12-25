@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, func, literal, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
@@ -60,6 +60,7 @@ ITEM_TRANSITIONS: dict[str, set[str]] = {
     "cancelled": set(),
 }
 
+RESOURCE_IMAGE_TASK_TYPE = "resource_image.generate"
 SHOT_VIDEO_TASK_TYPE = "shot_video.generate"
 GENERATION_UNIT_VIDEO_TASK_TYPE = "generation_unit_video.generate"
 VIDEO_TASK_TYPES = {SHOT_VIDEO_TASK_TYPE, GENERATION_UNIT_VIDEO_TASK_TYPE}
@@ -100,6 +101,111 @@ RETRYABLE_NO_CHARGE_STATUSES = {
     "receipt_missing_no_charge",
     "failed_no_charge",
 }
+
+
+def image_settlement_key(item_id: str, settlement_key: str) -> str:
+    # Older workers stored task:<id> but reserved the job under the bare item id.
+    return item_id if settlement_key == f"task:{item_id}" else settlement_key
+
+
+def _matches_image_job(item: TaskItem, job: GenerationJob) -> bool:
+    if item.task_type != RESOURCE_IMAGE_TASK_TYPE:
+        return False
+    key = image_settlement_key(item.id, item.settlement_key)
+    if item.billing_job_id is not None and item.billing_job_id != job.id:
+        return False
+    if job.id != key:
+        # A payment retry can explicitly reference an existing job at submission.
+        entries = item.batch.request_snapshot.get("items", [])
+        if (
+            item.billing_job_id != job.id
+            or not 0 <= item.position < len(entries)
+            or entries[item.position].get("billing_job_id") != job.id
+        ):
+            return False
+    return (
+        job.user_id == item.batch.owner_user_id
+        and job.project_id == item.batch.project_id
+        and job.chargeable
+        and job.capability == "image"
+        and job.operation == "image_generation"
+        and (item.model is None or job.model == item.model)
+        and item.input_snapshot.get("model", job.model) == job.model
+        and (job.provider_method, job.provider_route)
+        in {(None, None), ("POST", "/v1/images/generations")}
+    )
+
+
+def _is_uncharged_image(item: TaskItem, job: GenerationJob | None) -> bool:
+    return (
+        job is not None
+        and job.status in RETRYABLE_NO_CHARGE_STATUSES
+        and not job.result_visible
+        and _matches_image_job(item, job)
+    )
+
+
+def _fail_uncharged_image(item: TaskItem, job: GenerationJob) -> None:
+    item.billing_job_id = job.id
+    item.status = "failed"
+    item.retryable = item.attempt_count < 10
+    item.error_code = job.status
+    item.error_message = (
+        "图片生成失败，本次未扣费。请手动重试。"
+        if item.retryable
+        else "图片生成失败，本次未扣费。已达到重试次数上限。"
+    )
+    item.claimed_by = None
+    item.lease_expires_at = None
+    item.next_attempt_at = None
+    item.provider_next_poll_at = None
+    item.completed_at = _now()
+
+
+def _await_image_payment(item: TaskItem, job: GenerationJob) -> None:
+    item.billing_job_id = job.id
+    item.status = "awaiting_payment"
+    item.retryable = item.attempt_count < 10
+    item.error_code = "awaiting_payment"
+    item.error_message = "请完成支付后继续获取图片。"
+    item.next_attempt_at = None
+    item.provider_next_poll_at = None
+    item.completed_at = None
+
+
+def _is_uncharged_storyboard(item: TaskItem, job: GenerationJob | None) -> bool:
+    return (
+        item.task_type == "storyboard.plan"
+        and job is not None
+        and job.id == (item.billing_job_id or item.settlement_key)
+        and job.user_id == item.batch.owner_user_id
+        and job.project_id == item.batch.project_id
+        and job.chargeable
+        and job.capability == "text"
+        and job.operation == "storyboard_generation"
+        and (item.model is None or job.model == item.model)
+        and job.provider_method == "POST"
+        and job.provider_route == "/v1/chat/completions"
+        and job.status in RETRYABLE_NO_CHARGE_STATUSES
+    )
+
+
+def _fail_uncharged_storyboard(item: TaskItem, job: GenerationJob) -> None:
+    # The billing job is final. Keep its identity until an explicit user retry.
+    item.billing_job_id = job.id
+    item.status = "failed"
+    item.retryable = item.attempt_count < 10
+    item.error_code = job.status
+    item.error_message = (
+        "未收到可用的创作蓝图，本次未扣费。请重试规划。"
+        if item.retryable
+        else "未收到可用的创作蓝图，本次未扣费。已达到重试次数上限。"
+    )
+    item.claimed_by = None
+    item.lease_expires_at = None
+    item.next_attempt_at = None
+    item.provider_next_poll_at = None
+    item.completed_at = _now()
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +310,11 @@ class TaskService:
                     progress=0,
                     retryable=True,
                     billing_job_id=submitted.billing_job_id,
-                    settlement_key=submitted.settlement_key or f"task:{item_id}",
+                    settlement_key=submitted.settlement_key or (
+                        item_id
+                        if (submitted.task_type or request.task_type) == RESOURCE_IMAGE_TASK_TYPE
+                        else f"task:{item_id}"
+                    ),
                     generation_key=submitted.generation_key,
                     generation_revision=submitted.generation_revision,
                     provider_poll_count=0,
@@ -363,6 +473,7 @@ class TaskService:
             select(TaskItem)
             .where(TaskItem.id == item_id, TaskItem.batch_id == batch.id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if item is None:
             raise TaskNotFound
@@ -402,6 +513,13 @@ class TaskService:
             raise TaskStateError("task_not_retryable", "Task item is not retryable")
 
         billing_job = self._generation_job_for_item(item)
+        if item.task_type == RESOURCE_IMAGE_TASK_TYPE and (
+            (billing_job is None and item.billing_job_id is not None)
+            or (billing_job is not None and not _matches_image_job(item, billing_job))
+        ):
+            raise TaskStateError(
+                "task_billing_job_invalid", "Image billing job does not match the task"
+            )
         fresh_generation_execution = self._rotate_failed_generation_unit_execution(
             item=item,
             batch=batch,
@@ -412,18 +530,15 @@ class TaskService:
         if not fresh_generation_execution and item.attempt_count >= item.max_attempts:
             item.max_attempts = item.attempt_count + 1
 
-        if (
-            item.status == "failed"
-            and item.task_type == "resource_image.generate"
-            and billing_job is not None
-            and billing_job.user_id == batch.owner_user_id
-            and billing_job.project_id == batch.project_id
-            and billing_job.chargeable
-            and billing_job.capability == "image"
-            and billing_job.status in RETRYABLE_NO_CHARGE_STATUSES
+        if item.status == "failed" and (
+            _is_uncharged_image(item, billing_job)
+            or _is_uncharged_storyboard(item, billing_job)
         ):
             item.settlement_key = uuid.uuid4().hex
             item.billing_job_id = None
+            item.provider_wait_started_at = None
+            item.provider_next_poll_at = None
+            item.provider_poll_count = 0
 
         dependencies = self._dependency_statuses([item.id]).get(item.id, [])
         item.status = (
@@ -653,6 +768,53 @@ class TaskService:
     def recover_orphaned(self, worker_id: str) -> int:
         del worker_id
         orphaned, batch_ids = self._recover_expired_claims_in_transaction(_now())
+        # Older workers parked failed tasks after their final reconciliation.
+        # Repair the task projection only. Never resubmit the provider call.
+        legacy_image_job = case(
+            (TaskItem.settlement_key == literal("task:").concat(TaskItem.id), TaskItem.id),
+            else_=TaskItem.settlement_key,
+        )
+        job_id = case(
+            (TaskItem.billing_job_id.is_not(None), TaskItem.billing_job_id),
+            (TaskItem.task_type == RESOURCE_IMAGE_TASK_TYPE, legacy_image_job),
+        )
+        stranded = self.db.execute(
+            select(TaskItem, GenerationJob)
+            .join(GenerationJob, GenerationJob.id == job_id)
+            .where(
+                TaskItem.task_type.in_({"storyboard.plan", RESOURCE_IMAGE_TASK_TYPE}),
+                TaskItem.status == "waiting_provider",
+                or_(
+                    GenerationJob.status.in_(RETRYABLE_NO_CHARGE_STATUSES),
+                    (TaskItem.task_type == RESOURCE_IMAGE_TASK_TYPE)
+                    & GenerationJob.status.in_({"payment_required", "payment_required_quote", "billed"}),
+                ),
+            )
+            .with_for_update(of=TaskItem, skip_locked=True)
+        )
+        for item, job in stranded:
+            if _is_uncharged_storyboard(item, job):
+                _fail_uncharged_storyboard(item, job)
+            elif _is_uncharged_image(item, job):
+                _fail_uncharged_image(item, job)
+            elif _matches_image_job(item, job) and job.status in {
+                "payment_required", "payment_required_quote"
+            }:
+                _await_image_payment(item, job)
+            elif _matches_image_job(item, job) and job.status == "billed" and job.result_visible:
+                item.billing_job_id = job.id
+                item.status = "queued"
+                item.attempt_count = max(0, item.attempt_count - 1)
+                item.retryable = True
+                item.error_code = None
+                item.error_message = None
+                item.next_attempt_at = None
+                item.provider_next_poll_at = None
+                item.completed_at = None
+            else:
+                continue
+            batch_ids.add(item.batch_id)
+            orphaned.append(item)
         changed_dependencies = self._resolve_dependencies_in_transaction()
         batch_ids.update(changed_dependencies)
         batches = [self.db.get(TaskBatch, batch_id) for batch_id in batch_ids]
@@ -1065,7 +1227,18 @@ class TaskService:
         if batch is None:
             self.db.rollback()
             return False
-        self._validate_claim_billing_job(item, batch, billing_job_id)
+        job = self._validate_claim_billing_job(item, batch, billing_job_id)
+        if item.task_type == "storyboard.plan":
+            # Reconciliation may have finished between the provider exception
+            # and this worker recording its wait. Serialize with that update.
+            self.db.refresh(job, with_for_update=True)
+            if _is_uncharged_storyboard(item, job):
+                _fail_uncharged_storyboard(item, job)
+                self._refresh_batch_fields(batch)
+                self.db.commit()
+                self._emit_item(batch, item, "Storyboard planning failed")
+                self._emit_batch(batch, "Task failed")
+                return True
         now = _now()
         item.billing_job_id = billing_job_id
         item.status = "waiting_provider"
@@ -1159,6 +1332,16 @@ class TaskService:
         )
         batch_ids: set[str] = set()
         for item in items:
+            if item.task_type in {"storyboard.plan", RESOURCE_IMAGE_TASK_TYPE}:
+                job = self._generation_job_for_item(item)
+                if job is not None and _is_uncharged_storyboard(item, job):
+                    _fail_uncharged_storyboard(item, job)
+                    batch_ids.add(item.batch_id)
+                    continue
+                if job is not None and _is_uncharged_image(item, job):
+                    _fail_uncharged_image(item, job)
+                    batch_ids.add(item.batch_id)
+                    continue
             item.status = "failed"
             item.retryable = False
             item.error_code = error_code
@@ -1197,7 +1380,53 @@ class TaskService:
             item.result_snapshot = result
         item.claimed_by = None
         item.lease_expires_at = None
-        if item.retryable and item.attempt_count < item.max_attempts:
+        job = (
+            self._generation_job_for_item(item)
+            if item.task_type in {"storyboard.plan", RESOURCE_IMAGE_TASK_TYPE}
+            else None
+        )
+        if job is not None and item.task_type == RESOURCE_IMAGE_TASK_TYPE:
+            # Serialize with reconciliation before parking a pending image.
+            self.db.refresh(job, with_for_update=True)
+        if job is not None and _is_uncharged_image(item, job):
+            _fail_uncharged_image(item, job)
+            message = "Image generation failed"
+        elif job is not None and _is_uncharged_storyboard(item, job):
+            _fail_uncharged_storyboard(item, job)
+            message = "Storyboard planning failed"
+        elif (
+            job is not None
+            and _matches_image_job(item, job)
+            and job.status in ACTIVE_BILLING_JOB_STATUSES
+        ):
+            item.billing_job_id = job.id
+            item.next_attempt_at = None
+            item.completed_at = None
+            if job.status in {"payment_required_quote", "payment_required"}:
+                _await_image_payment(item, job)
+                message = "Task item awaiting payment"
+            else:
+                item.status = "waiting_provider"
+                item.retryable = False
+                item.error_code = None
+                item.error_message = None
+                item.provider_wait_started_at = item.provider_wait_started_at or _now()
+                item.provider_next_poll_at = _now()
+                message = "Task item waiting for provider"
+        elif (
+            item.retryable
+            and item.attempt_count < item.max_attempts
+            and (
+                item.task_type != RESOURCE_IMAGE_TASK_TYPE
+                or (
+                    job is not None
+                    and _matches_image_job(item, job)
+                    and job.status == "billed"
+                    and job.result_visible
+                )
+            )
+        ):
+            # A billed image can only resume local publication, never a new call.
             item.status = "queued"
             item.next_attempt_at = _now() + timedelta(seconds=retry_delay_seconds)
             message = "Task item scheduled for retry"
@@ -1574,6 +1803,8 @@ class TaskService:
 
     def _generation_job_for_item(self, item: TaskItem) -> GenerationJob | None:
         job_id = item.billing_job_id
+        if job_id is None and item.task_type == RESOURCE_IMAGE_TASK_TYPE:
+            job_id = image_settlement_key(item.id, item.settlement_key)
         if job_id is None and len(item.settlement_key) == 32 and all(
             value in "0123456789abcdef" for value in item.settlement_key
         ):
@@ -1617,6 +1848,24 @@ class TaskService:
             item.lease_expires_at = None
             item.next_attempt_at = None
             job = self._generation_job_for_item(item)
+            if job is not None and item.task_type == RESOURCE_IMAGE_TASK_TYPE:
+                self.db.refresh(job, with_for_update=True)
+                if _is_uncharged_image(item, job):
+                    _fail_uncharged_image(item, job)
+                    batch_ids.add(item.batch_id)
+                    continue
+                if not _matches_image_job(item, job):
+                    item.status = "failed"
+                    item.retryable = False
+                    item.error_code = "task_billing_job_invalid"
+                    item.error_message = "图片账单和当前任务不匹配。"
+                    item.completed_at = now
+                    batch_ids.add(item.batch_id)
+                    continue
+                if job.status in {"payment_required", "payment_required_quote"}:
+                    _await_image_payment(item, job)
+                    batch_ids.add(item.batch_id)
+                    continue
             if job is not None and (
                 job.status in ACTIVE_BILLING_JOB_STATUSES
                 or (job.status == "billed" and job.result_visible)
@@ -1644,7 +1893,10 @@ class TaskService:
                 continue
             item.error_code = "worker_lease_expired"
             item.error_message = "Task worker lease expired before completion"
-            if item.attempt_count < item.max_attempts:
+            if (
+                item.task_type != RESOURCE_IMAGE_TASK_TYPE
+                and item.attempt_count < item.max_attempts
+            ):
                 item.status = "queued"
                 item.completed_at = None
             else:
@@ -1771,7 +2023,15 @@ class TaskService:
             batch.started_at = batch.started_at or now
         if status in {"complete", "failed", "cancelled", "partial_failure"}:
             batch.completed_at = now
-            if status in {"failed", "partial_failure"}:
+            if (
+                status == "failed"
+                and len(items) == 1
+                and items[0].task_type == "storyboard.plan"
+                and items[0].error_code in RETRYABLE_NO_CHARGE_STATUSES
+            ):
+                batch.error_code = items[0].error_code
+                batch.error_message = items[0].error_message
+            elif status in {"failed", "partial_failure"}:
                 batch.error_code = "child_task_failed"
                 batch.error_message = "One or more task items did not complete"
             else:
@@ -1840,6 +2100,15 @@ class TaskService:
         dependency_map: dict[str, list[tuple[str, str]]],
     ) -> TaskItemResponse:
         fresh_generation_retry = False
+        if (
+            item.status == "failed"
+            and item.task_type == RESOURCE_IMAGE_TASK_TYPE
+            and not item.retryable
+            and item.attempt_count < 10
+        ):
+            fresh_generation_retry = _is_uncharged_image(
+                item, self._generation_job_for_item(item)
+            )
         if (
             item.status == "failed"
             and item.task_type == GENERATION_UNIT_VIDEO_TASK_TYPE
@@ -1957,6 +2226,7 @@ class TaskService:
             job is None
             or (item.model is not None and job.model != item.model)
             or (expected_operation is not None and job.operation != expected_operation)
+            or (item.task_type == RESOURCE_IMAGE_TASK_TYPE and not _matches_image_job(item, job))
             or (item.task_type in VIDEO_TASK_TYPES and job.capability != "video")
             or (
                 item.task_type in VIDEO_TASK_TYPES

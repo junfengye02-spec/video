@@ -281,7 +281,8 @@ describe("ShotKeyframes", () => {
       kind: "scene",
       count: 1,
       model: "gpt-image-2",
-      size: "1536x1024",
+      size: "auto",
+      aspect_ratio: "16:9",
       shot_id: "shot-1",
       frame_target: "first",
     });

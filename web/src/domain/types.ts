@@ -91,6 +91,7 @@ export interface GenerateImagesRequest {
   model: string;
   count: number;
   size: string;
+  aspect_ratio?: string;
   quality: string;
   billing_job_id?: string;
   resource_ids?: string[];

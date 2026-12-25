@@ -51,6 +51,7 @@ _MACHINE_REASONS = {
     "upstream_refund_pending",
 }
 _RETRY_SECONDS = (5, 15, 30, 60)
+_VIDEO_POLL_INTERVAL_SECONDS = 20
 _CLAIM_LEASE_SECONDS = 300
 _SECRET_PATTERN = re.compile(
     r"(?i)(?:bearer|token|key|secret|authorization)(?:\s+|\s*[:=]\s*)[^\s,;]+"
@@ -670,7 +671,11 @@ def reconcile_due_jobs(
             select(
                 BillingReconciliation.job_id,
                 BillingReconciliation.reason,
+                GenerationJob.provider_reference_type,
+                GenerationJob.capability,
+                GenerationJob.result_staged,
             )
+            .join(GenerationJob, GenerationJob.id == BillingReconciliation.job_id)
             .where(
                 BillingReconciliation.status == "open",
                 BillingReconciliation.reason.in_(_MACHINE_REASONS),
@@ -696,6 +701,17 @@ def reconcile_due_jobs(
             db.rollback()
             continue
 
+        # A video still rendering is a successful status check. Poll the
+        # gateway's cached task state without applying the error backoff.
+        # Transport errors and receipt recovery keep their normal retry policy.
+        poll_delay = None
+        if (
+            claim.reason == "provider_completion"
+            and candidate.capability == "video"
+            and candidate.provider_reference_type == "task"
+            and not candidate.result_staged
+        ):
+            poll_delay = min(_retry_delay(claim.generation), _VIDEO_POLL_INTERVAL_SECONDS)
         try:
             resume_reconcile_publish_job(
                 db,
@@ -705,6 +721,7 @@ def reconcile_due_jobs(
                 settings=settings,
                 media_store=media_store,
                 claim=claim,
+                pending_delay_seconds=poll_delay,
             )
         except Exception:
             db.rollback()

@@ -29,6 +29,7 @@ from server.app.keyframe_service import (
 from server.app.media_files import safe_project_media_file
 from server.app.openmontage_runner import (
     VideoFrameContractUnsupported,
+    VideoModelInputError,
     generate_billed_shot,
 )
 from server.app.projects.repository import ProjectRepository
@@ -52,7 +53,6 @@ from server.app.tasks.worker import (
     TaskWaitingProvider,
 )
 from server.app.wallet.service import InsufficientBalance
-
 
 SHOT_VIDEO_TASK_TYPE = "shot_video.generate"
 
@@ -242,7 +242,7 @@ def execute_shot_video(
             "Video provider pricing is temporarily unavailable",
             retry_delay_seconds=0.25,
         ) from exc
-    except VideoFrameContractUnsupported as exc:
+    except (VideoFrameContractUnsupported, VideoModelInputError) as exc:
         raise PermanentTaskError(exc.code, exc.message) from None
     except ProviderGenerationFailed as exc:
         raise PermanentTaskError(

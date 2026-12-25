@@ -10,9 +10,9 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 function setup(configured = true, initialScript = "推门。\n---\n回头。") {
   vi.spyOn(generationService, "listModels").mockImplementation(async capability => ({
-    capability, models: ["omni_flash-10s", "gpt-5.5", "gpt-image-2"],
+    capability, models: ["Dreamina Seedance 2.6 flash", "gpt-5.5", "gpt-image-2"],
     profiles: configured ? [{
-      model_id: "omni_flash-10s", operation: "text_to_video",
+      model_id: "Dreamina Seedance 2.6 flash", operation: "text_to_video",
       duration_mode: "fixed", fixed_duration_seconds: 10,
     }] : [],
   } as Awaited<ReturnType<typeof generationService.listModels>>));
@@ -28,7 +28,7 @@ function setup(configured = true, initialScript = "推门。\n---\n回头。") {
 }
 
 const run: Run = {
-  id:"run1", status:"requests", created_at:"2026-01-01", auto:true, video_model:"omni_flash-10s",
+  id:"run1", status:"requests", created_at:"2026-01-01", auto:true, video_model:"Dreamina Seedance 2.6 flash",
   budget_units:12000000, spent_units:3000, held_units:0, episodes:[
     {title:"雨夜", stage:"requests", project_id:"pid", plan_id:"plan", completed:0, total:0, task_id:null, error:null},
   ],

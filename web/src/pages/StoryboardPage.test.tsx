@@ -169,7 +169,7 @@ function generationPlan(
     id: "a".repeat(64),
     storyboard_revision: "sha256:storyboard",
     provider: "newapi",
-    model_id: "omni_flash-10s",
+    model_id: "Dreamina Seedance 2.6 flash",
     shot_ids: sourceShotIds,
     storyboard_shot_count: shots.length,
     generation_unit_count: 1,
@@ -198,7 +198,7 @@ function generationPlan(
       source_segment_ids: [],
       prompt_segments: [],
       provider: "newapi",
-      model_id: "omni_flash-10s",
+      model_id: "Dreamina Seedance 2.6 flash",
       operation: "text_to_video",
       requested_duration_seconds: 10,
       source_duration_seconds: null,
@@ -210,7 +210,7 @@ function generationPlan(
       replaces_unit_id: null,
       profile: {
         provider: "newapi",
-        model_id: "omni_flash-10s",
+        model_id: "Dreamina Seedance 2.6 flash",
         operation: "text_to_video",
         duration_mode: "fixed",
         fixed_duration_seconds: 10,
@@ -307,7 +307,7 @@ describe("StoryboardPage", () => {
 
     await waitFor(() => expect(onGenerateGenerationUnits).toHaveBeenCalledTimes(1));
     expect(onPreviewGenerationPlan).toHaveBeenCalledWith({
-      video_model: "omni_flash-10s",
+      video_model: "Dreamina Seedance 2.6 flash",
       shot_ids: ["shot-1", "shot-2"],
       regenerate_unit_ids: [],
     });

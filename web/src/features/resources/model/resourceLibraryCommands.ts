@@ -53,6 +53,7 @@ export function imageGenerationParameters(
     model: payload.model,
     count: payload.count,
     size: payload.size,
+    ...(payload.aspect_ratio ? { aspect_ratio: payload.aspect_ratio } : {}),
     quality: payload.quality,
   };
 }
@@ -68,6 +69,7 @@ export function sameImageGenerationParameters(
     && left.model === right.model
     && left.count === right.count
     && left.size === right.size
+    && left.aspect_ratio === right.aspect_ratio
     && left.quality === right.quality;
 }
 
