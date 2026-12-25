@@ -41,6 +41,8 @@ from server.app.generation_units.models import VideoGenerationUnit
 from server.app.generation_units.publication import (
     generation_unit_billing_operation,
 )
+from server.app.h3_prompt import build_h3_prompt
+from server.app.h3_references import h3_image, select_h3_references
 from server.app.keyring import key_environment
 from server.app.media_files import (
     atomic_write_text,
@@ -60,7 +62,7 @@ from server.app.rendering import (
     generation_unit_timeline_assets,
 )
 from server.app.rendering.probe import probe_media
-from server.app.video_catalog import DEFAULT_VIDEO_MODEL, MUSE_VIDEO_MODEL, VIDEO_CATALOG
+from server.app.video_catalog import DEFAULT_VIDEO_MODEL, H3_VIDEO_MODEL, MUSE_VIDEO_MODEL, VIDEO_CATALOG
 from server.app.video_model_profiles import (
     operation_for_shot,
     request_duration_seconds,
@@ -1518,10 +1520,11 @@ def _unit_request_inputs(
         for aid in resolve_shot_asset_ids(source, assets):
             if aid not in shot["asset_ids"]:
                 shot["asset_ids"].append(aid)
-    # Muse uses a single ordered images array. Reserve the first slot for the
+    # Muse and H3 use ordered image arrays. Reserve the first slot for the
     # actual start frame, then one view per actor before secondary references.
     # Sorting here also covers reverse links from later shots in a merged unit.
     muse = model == MUSE_VIDEO_MODEL
+    h3 = model == H3_VIDEO_MODEL
     limit = _provider_reference_image_limit(providers)
     if muse and (generation_unit.get("predecessor_unit_id") or limit):
         shot["asset_ids"].sort(
@@ -1531,6 +1534,25 @@ def _unit_request_inputs(
     inherited = bool(
         predecessor and not shot["continuity"].get("explicit_user_first_frame_asset_id")
     )
+    text_references = []
+    if h3:
+        ceiling = VIDEO_CATALOG[H3_VIDEO_MODEL]["video_image_limit"]
+        limit = min(limit or ceiling, ceiling)
+        providers = [{**provider, "max_reference_images": limit} for provider in providers]
+        linked = shot["asset_ids"]
+        shot["asset_ids"], assets = select_h3_references(
+            shot["asset_ids"],
+            assets,
+            has_start=inherited or bool(resolve_shot_keyframe_paths(project_dir, shot, assets)[0]),
+            limit=limit,
+            resolve=lambda path: _resolve_project_reference_image(Path(project_dir), path),
+        )
+        text_references = [
+            aid for aid in linked
+            if aid not in shot["asset_ids"] and aid in assets
+            and assets[aid].get("kind") in ("scene", "prop")
+            and assets[aid].get("reference_images")
+        ]
     selector = build_video_selector_inputs(
         project_dir=project_dir,
         shot=shot,
@@ -1549,7 +1571,7 @@ def _unit_request_inputs(
         bind_extra_references=(
             (model not in VIDEO_CATALOG or generation_unit["operation"] != "first_last_frame_to_video")
             and (
-                (muse and profile.get("verification_status") in {None, "verified"})
+                ((muse or h3) and profile.get("verification_status") in {None, "verified"})
                 or (
                     profile.get("verification_status") == "verified"
                     and (profile.get("max_reference_images") or 0) > 1
@@ -1610,6 +1632,9 @@ def _unit_request_inputs(
         data = None if preview and deferred else Path(path).read_bytes()
         mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
         row = {"role": purpose, "asset_id": None if deferred else asset_id}
+        if h3 and role and data:
+            row["source_sha256"] = hashlib.sha256(data).hexdigest()
+            data, mime = h3_image(data, mime, purpose)
         if muse and purpose == "character" and data:
             views = character_views(assets[asset_id], data)
             if views:
@@ -1637,7 +1662,7 @@ def _unit_request_inputs(
             # Never silently drop an available actor sheet because a start
             # frame consumed the final attachment slot (including manual runs).
             character_ref = (
-                muse and asset.get("kind") == "character" and asset.get("reference_images")
+                (muse or h3) and asset.get("kind") == "character" and asset.get("reference_images")
             )
             if (
                 (asset.get("required") or character_ref)
@@ -1660,7 +1685,21 @@ def _unit_request_inputs(
         )
         if any(not 1 <= int(n) <= len(paths) for n in indices):
             error = "reference_image_index_invalid"
-        if not error and image_rows:
+        if h3 and not error:
+            selector["prompt"] = build_h3_prompt(
+                compiled_prompt=compiled_prompt,
+                generation_unit=generation_unit,
+                source_shots=source_shots,
+                image_rows=image_rows,
+                assets=assets,
+            )
+            other_labels = [
+                assets[aid]["label"] for aid in text_references
+                if assets[aid].get("label") and assets[aid]["label"] not in selector["prompt"]
+            ]
+            if other_labels:
+                selector["prompt"] += "\n场景与道具保持一致：" + "、".join(other_labels) + "。"
+        elif not error and image_rows:
             bindings = [
                 f"Image {row['image_index']}: {row['role']}"
                 + (
@@ -1697,6 +1736,7 @@ def _unit_request_inputs(
         "size": selector["size"],
         "seconds": selector["duration"],
         "images": image_rows,
+        **({"text_reference_ids": text_references} if text_references else {}),
         "predecessor_unit_id": predecessor,
         "status": "blocked"
         if error
@@ -2211,6 +2251,19 @@ def render_short_drama_project(
             timeline=edit_timeline,
             project_dir=project_path,
         )
+        audio = render_plan.audio
+        if (
+            unit_assets
+            and len(unit_assets) > 1
+            and not any(
+                cut.get("duration_policy") in ("explicit_trim", "explicit_retime")
+                for cut in edit_decisions.get("cuts", []) if isinstance(cut, dict)
+            )
+            and audio.source_audio_default == "preserve"
+            and audio.source_audio_transition_seconds > 0
+            and not (audio.dialogue or audio.narration or audio.music or audio.sfx or audio.ambience)
+        ):
+            audio.auto_unit_seams = True
         final_path = (
             Path(composition_output_path)
             if composition_output_path is not None

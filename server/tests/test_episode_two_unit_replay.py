@@ -122,7 +122,8 @@ def _fake_media(monkeypatch, provider, ffmpeg):
     return videos
 
 
-def test_auto_episode_binds_relay_and_character_before_composing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("model", ["muse-video-2.0", "MiniMax H3"])
+def test_auto_episode_binds_relay_and_character_before_composing(tmp_path, monkeypatch, model):
     ffmpeg = resolve_command_path("ffmpeg")
     ffprobe = resolve_command_path("ffprobe")
     if not ffmpeg or not ffprobe:
@@ -143,7 +144,7 @@ def test_auto_episode_binds_relay_and_character_before_composing(tmp_path, monke
                 ],
                 auto=True,
                 references=True,
-                video_model="muse-video-2.0",
+                video_model=model,
             ),
         )
         assert start.status_code == 202, start.text
@@ -165,9 +166,7 @@ def test_auto_episode_binds_relay_and_character_before_composing(tmp_path, monke
         assert units[1]["predecessor"] == units[0]["id"]
         assert episode["timeline_seconds"] == 7.5
         assert episode["requested_seconds"] == 8
-        assert [request["model"] for request in videos.values()] == [
-            "muse-video-2.0"
-        ] * 2
+        assert [request["model"] for request in videos.values()] == [model] * 2
         pid = episode["project_id"]
         store = app.state.store
         root = store.project_dir(pid)
@@ -178,7 +177,8 @@ def test_auto_episode_binds_relay_and_character_before_composing(tmp_path, monke
         tail = first["diagnostics"]["tail_frame"]
         assert tail["out_point_seconds"] == 3.5
         second = list(videos.values())[1]
-        images = [base64.b64decode(img.split(",", 1)[1]) for img in second["images"]]
+        key = "input_reference" if model == "MiniMax H3" else "images"
+        images = [base64.b64decode(img.split(",", 1)[1]) for img in second[key]]
         assert hashlib.sha256(images[0]).hexdigest() == tail["frame_sha256"]
         with Image.open(io.BytesIO(images[0])) as frame:
             assert frame.convert("RGB").getpixel((0, 0))[1] > 220
@@ -195,6 +195,16 @@ def test_auto_episode_binds_relay_and_character_before_composing(tmp_path, monke
             for aid in units[1]["reference_ids"]
         ]
         assert len(set(expected)) == len(expected)
+        if model == "MiniMax H3":
+            from server.app.h3_references import h3_image
+
+            assert "图1" in second["prompt"] and "图2为Lin" in second["prompt"]
+            assert "GENERATION UNIT CONTRACT" not in second["prompt"]
+            assert "images" not in second and second["seconds"] == "4"
+            expected = [
+                h3_image(data, "image/png", assets[aid]["kind"])[0]
+                for aid, data in zip(units[1]["reference_ids"], expected, strict=True)
+            ]
         assert images[1:] == expected
         project = client.get(f"/api/projects/{pid}").json()
         assert project["render_report"]["outputs"][0]["shot_ids"] == ["s1", "s2", "s3"]

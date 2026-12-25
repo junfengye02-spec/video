@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from server.app.rendering.models import RenderPlan, RenderTimedAudioTrack
+from server.app.rendering.unit_audio_seams import unit_audio_seams
 from tools.base_tool import resolve_command_path
 
 
@@ -45,6 +46,7 @@ def render_audio_master(plan: RenderPlan, output_path: str | Path) -> dict[str, 
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     transitions = boundary_transition_seconds(plan)
+    seams = unit_audio_seams(plan, ffmpeg)
     command = [ffmpeg, "-y"]
     filters: list[str] = []
     labels: list[str] = []
@@ -69,6 +71,19 @@ def render_audio_master(plan: RenderPlan, output_path: str | Path) -> dict[str, 
             clip.source_duration_seconds,
             clip.source_out_seconds + handle_after,
         )
+        fades = ""
+        if incoming := seams.get(index):
+            fades += (
+                f"afade=t=in:st={incoming.fade_in_start:.6f}:"
+                f"d={incoming.fade_duration:.6f},"
+            )
+        if outgoing := seams.get(index + 1):
+            source_end += outgoing.extension
+            local_duration += outgoing.extension
+            fades += (
+                f"afade=t=out:st={local_duration - outgoing.fade_duration:.6f}:"
+                f"d={outgoing.fade_duration:.6f},"
+            )
         timeline_start = max(0.0, clip.timeline_start_seconds - handle_before)
         command.extend(["-i", clip.source_path])
         volume = _volume_expression(
@@ -83,7 +98,7 @@ def render_audio_master(plan: RenderPlan, output_path: str | Path) -> dict[str, 
             f"atrim=start={source_start:.6f}:end={source_end:.6f},"
             "asetpts=PTS-STARTPTS,aresample=48000,"
             "aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"apad,atrim=0:{local_duration:.6f},"
+            f"apad,atrim=0:{local_duration:.6f},{fades}"
             f"volume='{volume}':eval=frame,"
             f"adelay={round(timeline_start * 1000)}|{round(timeline_start * 1000)},"
             f"apad,atrim=0:{plan.total_duration_seconds:.6f}[{label}]"

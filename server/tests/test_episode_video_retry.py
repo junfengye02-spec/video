@@ -47,6 +47,7 @@ def _refund_second_request(monkeypatch, provider, videos):
         return original.model_copy(
             update={
                 "status": "refunded",
+                "quota": 0,  # H3 reports the remaining balance after a full refund.
                 "refunded_quota": original.quota,
                 "cost_amount_micro": 0,
             }
@@ -142,6 +143,19 @@ def test_retry_refunded_second_video_reuses_paid_predecessor(tmp_path, monkeypat
         assert episode["video_retry_key"]
         retry = f"{url}/episodes/{pid}/retry-video"
         body = {"retry_key": episode["video_retry_key"]}
+        # Existing installations may contain a no-charge job with incomplete
+        # refund evidence. A stale retry key must not bypass the receipt check.
+        with app.state.task_worker.session_factory() as db:
+            receipt = db.scalar(select(CostReceipt).where(
+                CostReceipt.job_id == failed["billing_job_id"]
+            ))
+            original = receipt.refunded_quota
+            receipt.refunded_quota = original - 1
+            db.commit()
+            assert client.post(retry, json=body).status_code == 409
+            assert len(videos) == 2
+            receipt.refunded_quota = original
+            db.commit()
         accepted = client.post(retry, json=body)
         assert accepted.status_code == 202, accepted.text
         assert client.post(retry, json=body).status_code == 409

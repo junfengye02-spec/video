@@ -15,6 +15,7 @@ const strings = {
   ),
   frameCapabilityBoth: "Native first and last frames",
   frameCapabilityStart: "Native first frame",
+  frameCapabilityRelay: "Previous frame as visual reference",
   frameCapabilityEnd: "Native last frame",
   frameCapabilityNone: "Native first/last frames unavailable",
 };
@@ -112,6 +113,28 @@ describe("GenerationModelPicker", () => {
     expect(screen.getByRole("button", { name: "Video model" })).toHaveTextContent(
       "omni_flash-10s · Fixed 10s",
     );
+  });
+
+  it("describes H3 relay as a visual reference", async () => {
+    const loadModels = vi.fn(async () => ({
+      capability: "video" as const,
+      models: ["MiniMax H3"],
+      profiles: [{
+        provider: "newapi", model_id: "MiniMax H3",
+        operation: "image_to_video" as const,
+        duration_mode: "flexible" as const, fixed_duration_seconds: null,
+        supported_duration_seconds: [], min_duration_seconds: 4, max_duration_seconds: 15,
+        step_duration_seconds: 1, supports_start_frame: true, supports_end_frame: false,
+        supports_extend: false, supports_multi_shot_prompt: true,
+        contract_source: "provider_catalog" as const, profile_revision: "duration-v1",
+        duration_configuration_status: "configured" as const,
+      }],
+    }));
+    render(<GenerationModelPicker
+      capability="video" label="Video model" strings={strings} value="MiniMax H3"
+      loadModels={loadModels} onChange={vi.fn()}
+    />);
+    expect(await screen.findByText("Adjustable 4-15s · Previous frame as visual reference")).toBeInTheDocument();
   });
 
   it("marks an unverified duration contract in the model menu", async () => {

@@ -64,7 +64,7 @@ function initialDraft(item: AdminVideoModelDurationItem, scope: Scope = "base"):
     step: String(rule.step_duration_seconds ?? 1),
     verification: operation?.verification_status ?? "pending",
     shots: String(operation?.max_narrative_beats_per_unit ?? ""), refs: String(operation?.max_reference_images ?? ""),
-    startFrame: operation?.supports_start_frame ?? (item.model_id === "muse-video-2.0" && scope === "image_to_video"),
+    startFrame: operation?.supports_start_frame ?? (["muse-video-2.0", "MiniMax H3"].includes(item.model_id) && scope === "image_to_video"),
     endFrame: !!operation?.supports_end_frame,
     multi: operation?.supports_multi_shot_prompt ?? true,
   };

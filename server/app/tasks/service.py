@@ -13,7 +13,7 @@ from sqlalchemy import and_, case, func, literal, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
-from server.app.billing.models import GenerationJob
+from server.app.billing.models import CostReceipt, GenerationJob
 from server.app.core.config import VideoConcurrencyLimits
 from server.app.events import EventBus
 from server.app.projects.models import EpisodeItem, EpisodeRun
@@ -724,6 +724,28 @@ class TaskService:
                     "Failed generation unit billing identity cannot be replaced safely",
                 )
             return None
+
+        if billing_job.status == "failed_no_charge":
+            # Older releases could mark an unresolved refund as failed.
+            from server.app.billing.reconciliation import is_no_charge_video
+
+            lookup = select(CostReceipt).where(CostReceipt.job_id == billing_job.id)
+            receipt = self.db.scalar(lookup.with_for_update() if lock else lookup)
+            if (
+                receipt is None
+                or not is_no_charge_video(receipt, billing_job.quote_estimated_quota)
+                or receipt.settled_at is None
+                or receipt.model != billing_job.model
+                or receipt.reference_type != billing_job.provider_reference_type
+                or receipt.reference_id != billing_job.provider_reference_id
+                or receipt.pricing_version != billing_job.quote_pricing_version
+                or receipt.quota_per_unit != billing_job.quote_quota_per_unit
+            ):
+                if strict:
+                    raise TaskStateError(
+                        "video_refund_unconfirmed", "尚未确认原任务全额退款或未扣费。"
+                    )
+                return None
 
         from server.app.generation_units.models import VideoGenerationUnit
 

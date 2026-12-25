@@ -5,6 +5,8 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from server.app.video_catalog import H3_VIDEO_MODEL
+
 from server.app.media_files import (
     MAX_IMAGE_BYTES,
     media_download_url,
@@ -79,10 +81,19 @@ def bind_episode_references(units, requests, shots, assets, *, required):
         if not required:
             continue
         needed = set().union(*(by_shot.get(sid, set()) for sid in unit["shots"]))
+        # Only the compact H3 assembler may carry optional scenery/props
+        # in the prompt instead of attaching an image for each one.
+        contextual = {
+            aid for aid in request.get("text_reference_ids", [])
+            if request.get("model") == H3_VIDEO_MODEL
+            and aid in lookup and lookup[aid].get("kind") in {"scene", "prop"}
+            and not lookup[aid].get("required")
+            and lookup[aid].get("reference_images")
+        }
         invalid = [
             lookup.get(aid, {}).get("label") or aid
             for aid in sorted(needed)
-            if aid not in bound
+            if (aid not in bound and aid not in contextual)
             or aid not in lookup
             or lookup[aid].get("status") in {"missing", "stale", "deleted"}
         ]

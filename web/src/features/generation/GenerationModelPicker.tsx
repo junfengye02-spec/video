@@ -19,6 +19,7 @@ export interface GenerationModelPickerStrings {
   flexibleDuration: (minimum: number | null, maximum: number | null, step?: number | null) => string;
   frameCapabilityBoth: string;
   frameCapabilityStart: string;
+  frameCapabilityRelay: string;
   frameCapabilityEnd: string;
   frameCapabilityNone: string;
 }
@@ -172,7 +173,7 @@ function profileSummary(
   const frameCapability = firstLast
     ? strings.frameCapabilityBoth
     : start
-      ? strings.frameCapabilityStart
+      ? (textProfile.model_id === "MiniMax H3" ? strings.frameCapabilityRelay : strings.frameCapabilityStart)
       : end
         ? strings.frameCapabilityEnd
         : strings.frameCapabilityNone;

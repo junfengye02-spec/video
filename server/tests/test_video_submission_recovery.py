@@ -9,8 +9,8 @@ from server.app.billing.execution import (
     ProviderResultPending,
     execute_billed_provider_call,
 )
-from server.app.billing.models import BillingReconciliation, GenerationJob
-from server.app.billing.reconciliation import reconcile_due_jobs
+from server.app.billing.models import BillingReconciliation, CostReceipt, GenerationJob
+from server.app.billing.reconciliation import reconcile_due_jobs, reconcile_job_now
 from server.app.provider.newapi import (
     AmbiguousNewApiResult,
     NewApiCallError,
@@ -196,6 +196,124 @@ def test_failed_quote_and_matching_terminal_receipt_release_hold(e2e, outcome):
     assert e2e.wallet().held_units == 0
     assert e2e.count_entries(f"consume:{job.id}") == 0
     assert client.task_receipt_calls == [("video", "video-v1", api.TASK_ID)]
+
+
+@pytest.mark.parametrize("refund", [0, 1_448_999, 1_449_000, 1_449_001])
+def test_failed_video_with_zero_net_quota_requires_full_quoted_refund(e2e, refund):
+    job = submit(e2e)
+    e2e.newapi.get_video_task = Mock(
+        return_value=VideoTaskStatus(id=api.TASK_ID, status="failed", progress=100)
+    )
+    e2e.newapi.set_receipt(
+        e2e.receipt(
+            reference_type="task",
+            reference_id=api.TASK_ID,
+            model=job.model,
+            status="refunded",
+            quota=0,
+            cost_micro=0,
+            refunded_quota=refund,
+        )
+    )
+    poll(e2e, job)
+    if refund == job.quote_estimated_quota:
+        assert job.status == "failed_no_charge"
+        assert e2e.wallet().held_units == 0
+    else:
+        assert job.status == "receipt_pending"
+        assert e2e.wallet().held_units > 0
+    assert e2e.count_entries(f"consume:{job.id}") == 0
+
+
+@pytest.mark.parametrize("phase", ["unconfirmed", "visible", "staged"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"quota": 724_500, "refunded_quota": 724_500},
+        {"quota": 1_449_000, "refunded_quota": 724_500},
+        {"quota": 1, "refunded_quota": 1_449_000},
+        {"status": "refund_pending"},
+        {
+            "status": "settled",
+            "quota": 724_500,
+            "refunded_quota": 724_500,
+            "cost_amount_micro": 1_449_000,
+        },
+        {"reference_id": api.OTHER_TASK_ID},
+        {"model": "wrong-model"},
+        {"pricing_version": "sha256:wrong"},
+        {"settled_at": None},
+        {"cost_amount_micro": 1},
+    ],
+)
+def test_video_waits_for_full_matching_refund(e2e, phase, changes):
+    job = submit(e2e)
+    if phase != "unconfirmed":
+        # Once the task has been visible, subsequent polls have no wait marker.
+        machine(e2e).last_error = None
+        e2e.db.commit()
+    if phase == "staged":
+        e2e.stage_video(job, api.TASK_ID)
+    client = e2e.newapi
+    client.get_video_task = Mock(
+        return_value=VideoTaskStatus(id=api.TASK_ID, status="failed")
+    )
+    full = e2e.receipt(
+        reference_type="task",
+        reference_id=api.TASK_ID,
+        model=job.model,
+        status="refunded",
+        quota=0,
+        refunded_quota=job.quote_estimated_quota,
+        cost_micro=0,
+    )
+    client.get_task_receipt = Mock(side_effect=[full.model_copy(update=changes), full])
+    held = e2e.wallet().held_units
+    poll(e2e, job)
+    assert job.status == "receipt_pending"
+    assert machine(e2e).last_error == "video_submission_unconfirmed"
+    assert e2e.wallet().held_units == held > 0
+    assert (
+        e2e.db.scalar(select(CostReceipt).where(CostReceipt.job_id == job.id)) is None
+    )
+    assert e2e.count_entries(f"consume:{job.id}") == 0
+
+    poll(e2e, job)
+    assert job.status == "failed_no_charge"
+    assert e2e.wallet().held_units == 0
+    assert e2e.count_entries(f"consume:{job.id}") == 0
+
+
+def test_delayed_refund_requires_full_original_video_quota(e2e):
+    job = submit(e2e)
+    pending = e2e.receipt(
+        reference_type="task",
+        reference_id=api.TASK_ID,
+        model=job.model,
+        status="refund_pending",
+        quota=job.quote_estimated_quota,
+        cost_micro=0,
+    )
+    e2e.service.fail_job(job.id, pending)
+    half = pending.quota // 2
+    partial = pending.model_copy(
+        update={"status": "refunded", "quota": half, "refunded_quota": half}
+    )
+    full = partial.model_copy(update={"quota": 0, "refunded_quota": pending.quota})
+    for receipt, outcome in [(partial, "pending"), (full, "completed")]:
+        e2e.newapi.set_receipt(receipt)
+        assert (
+            reconcile_job_now(
+                e2e.db,
+                e2e.newapi,
+                job.id,
+                NOW,
+                settings=e2e.settings,
+                media_store=e2e.store,
+            )
+            == outcome
+        )
+        assert e2e.count_entries(f"consume:{job.id}") == 0
 
 
 def test_late_visibility_clears_unconfirmed_signal(e2e):

@@ -80,6 +80,7 @@ class JobSnapshot:
     receipt_deadline: datetime
     result_staged: bool
     model: str
+    quote_estimated_quota: int | None
     quote_quota_per_unit: Decimal
     quote_pricing_version: str
 
@@ -118,6 +119,7 @@ def _snapshot_job(db: Session, job_id: str) -> JobSnapshot:
         receipt_deadline=_aware(job.receipt_deadline),
         result_staged=job.result_staged,
         model=job.model,
+        quote_estimated_quota=job.quote_estimated_quota,
         quote_quota_per_unit=job.quote_quota_per_unit,
         quote_pricing_version=job.quote_pricing_version,
     )
@@ -274,20 +276,37 @@ def _check_failed_video(db, client, snapshot, settings, claim, *, missing):
             if (
                 quote.quote_id != snapshot.quote_id
                 or quote.status != "failed"
+                or quote.reference_type not in (None, snapshot.provider_reference_type)
                 or quote.reference_id not in (None, snapshot.provider_reference_id)
             ):
                 raise _VideoWaiting(signal)
         receipt = _receipt_for(client, snapshot)
-        if (
-            receipt.status not in {"refunded", "not_chargeable"}
-            or receipt.cost_amount_micro != 0
-            or (receipt.status == "refunded" and receipt.refunded_quota != receipt.quota)
-        ):
-            raise _VideoWaiting(signal)
+    except NewApiError:
+        raise _VideoWaiting(signal) from None
+    _settle_no_charge_video(db, snapshot, receipt, settings, claim, signal)
+
+
+def is_no_charge_video(receipt: UsageReceipt | CostReceipt, quoted: int | None) -> bool:
+    # H3 reports net quota, older receipts report gross quota. Compare both
+    # fields to the quote: equal remaining and refunded halves are partial.
+    full_refund = (
+        receipt.status == "refunded"
+        and receipt.refunded_quota > 0
+        and receipt.refunded_quota == quoted
+        and receipt.quota in (0, quoted)
+    )
+    not_chargeable = receipt.status == "not_chargeable" and receipt.refunded_quota == 0
+    return receipt.cost_amount_micro == 0 and (full_refund or not_chargeable)
+
+
+def _settle_no_charge_video(db, snapshot, receipt, settings, claim, signal):
+    if not is_no_charge_video(receipt, snapshot.quote_estimated_quota):
+        raise _VideoWaiting(signal)
+    try:
         BillingService(db, settings, _unavailable_artifact).settle_job(
             snapshot.id, receipt, claim=claim
         )
-    except (NewApiError, InvalidBillingState):
+    except InvalidBillingState:
         raise _VideoWaiting(signal) from None
 
 
@@ -330,15 +349,15 @@ def reconcile_job_now(
         recovered_sync = outcome == "undeliverable"
         snapshot = _snapshot_job(db, job_id)
 
-    stored_receipt_status = db.scalar(
-        select(CostReceipt.status).where(CostReceipt.job_id == job_id)
-    )
+    stored_receipt = db.execute(
+        select(CostReceipt.status, CostReceipt.quota).where(CostReceipt.job_id == job_id)
+    ).one_or_none()
     db.commit()
-    refund_pending = stored_receipt_status == "refund_pending"
+    refund_pending = stored_receipt is not None and stored_receipt.status == "refund_pending"
     recovered_sync_accounting = (
         snapshot.status == "provider_result_missing_no_charge"
         and snapshot.provider_reference_type == "request"
-        and stored_receipt_status is None
+        and stored_receipt is None
     )
     if snapshot.status in {
         "billed",
@@ -361,7 +380,6 @@ def reconcile_job_now(
     ):
         return "completed"
 
-    task_outcome = None
     if (
         snapshot.provider_reference_type == "task"
         and not snapshot.result_staged
@@ -405,7 +423,7 @@ def reconcile_job_now(
             raise
         if task_outcome == "pending":
             return "pending"
-        if task_outcome == "failed" and claim and claim.video_wait:
+        if task_outcome == "failed":
             _check_failed_video(db, client, snapshot, settings, claim, missing=False)
             return "completed"
         snapshot = _snapshot_job(db, job_id)
@@ -446,7 +464,22 @@ def reconcile_job_now(
     if refund_pending:
         if final_receipt.status == "refund_pending":
             return "pending"
+        if snapshot.capability == "video":
+            # Some legacy pending receipts recorded a larger actual gross.
+            gross = max(snapshot.quote_estimated_quota or 0, stored_receipt.quota)
+            if not is_no_charge_video(final_receipt, gross):
+                return "pending"
         _validate_delayed_refund(snapshot, final_receipt)
+        return "completed"
+    # A staged file does not prove settlement. Refund evidence must satisfy
+    # the same checks even when the task lookup was skipped.
+    if snapshot.capability == "video" and (
+        final_receipt.status in {"refunded", "refund_pending", "not_chargeable"}
+        or final_receipt.refunded_quota
+    ):
+        _settle_no_charge_video(
+            db, snapshot, final_receipt, settings, claim, VIDEO_UNCONFIRMED
+        )
         return "completed"
     if final_receipt.status == "pending":
         if recovered_sync_accounting:
@@ -472,13 +505,6 @@ def reconcile_job_now(
             ).fail_missing_receipt(snapshot.id, claim=claim)
             return "completed"
         raise
-    if task_outcome == "failed" and final_receipt.status == "settled":
-        if _aware(now) > snapshot.receipt_deadline:
-            BillingService(
-                db, settings, media_store.inspect_staged_artifact
-            ).fail_missing_result(snapshot.id, claim=claim)
-            return "completed"
-        return "pending"
     if final_receipt.status == "settled" and snapshot.capability == "video":
         publish_billed_video_result(db, snapshot.id, media_store, claim=claim)
     return "pending" if final_receipt.status == "refund_pending" else "completed"

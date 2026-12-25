@@ -945,7 +945,7 @@ def test_predecessor_slot_with_an_explicit_end_frame_is_not_last_frame_only(tmp_
     ]
 
 
-@pytest.mark.parametrize("model", ["Dreamina Seedance 2.6 flash", "muse-video-2.0"])
+@pytest.mark.parametrize("model", ["Dreamina Seedance 2.6 flash", "muse-video-2.0", "MiniMax H3"])
 def test_automatic_episode_plans_start_frame_relay(tmp_path, monkeypatch, model):
     from server.tests import test_api
     from server.tests.test_episode_runs import payload, wait_run

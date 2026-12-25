@@ -56,6 +56,7 @@ class RenderTimedAudioTrack(BaseModel):
 
 
 class RenderAudioPlan(BaseModel):
+    auto_unit_seams: bool = False
     source_audio_default: SourceAudioPolicy = "preserve"
     source_audio_volume: Annotated[float, Field(ge=0, le=2)] = 1.0
     source_audio_transition_seconds: Annotated[float, Field(ge=0, le=2)] = 0.08

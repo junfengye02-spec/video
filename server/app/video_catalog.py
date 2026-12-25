@@ -7,6 +7,7 @@ remain authoritative for prices and charges.
 
 from typing import TypedDict
 
+H3_VIDEO_MODEL = "MiniMax H3"
 MUSE_VIDEO_MODEL = "muse-video-2.0"
 DEFAULT_VIDEO_MODEL = MUSE_VIDEO_MODEL
 
@@ -113,7 +114,7 @@ VIDEO_CATALOG: dict[str, VideoContract] = {
         "video_image_limit": 50,
         "video_aspect_ratios": ["16:9", "21:9", "4:3", "1:1", "3:4", "9:16"],
     },
-    "MiniMax H3": {
+    H3_VIDEO_MODEL: {
         "video_default_seconds": 4,
         "video_durations": list(range(4, 16)),
         "video_modes": ["image-to-video", "reference-video", "text-to-video"],

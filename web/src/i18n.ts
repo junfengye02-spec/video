@@ -29,6 +29,7 @@ export interface UIStrings {
     flexibleDuration: (minimum: number | null, maximum: number | null, step?: number | null) => string;
     frameCapabilityBoth: string;
     frameCapabilityStart: string;
+    frameCapabilityRelay: string;
     frameCapabilityEnd: string;
     frameCapabilityNone: string;
   };
@@ -796,6 +797,7 @@ const STRINGS: Record<Locale, UIStrings> = {
       flexibleDuration: (minimum, maximum, step) => `${minimum ?? "?"}–${maximum ?? "?"}s per call${step ? `, ${step}s steps` : ""}`,
       frameCapabilityBoth: "Native first and last frames",
       frameCapabilityStart: "Native first frame",
+      frameCapabilityRelay: "Previous frame as visual reference",
       frameCapabilityEnd: "Native last frame",
       frameCapabilityNone: "Native first/last frames unavailable",
     },
@@ -1723,6 +1725,7 @@ const STRINGS: Record<Locale, UIStrings> = {
       supportedDurations: (seconds) => `\u652f\u6301 ${seconds.join(" / ")} \u79d2`,
       flexibleDuration: (minimum, maximum, step) => `单次 ${minimum ?? "?"}–${maximum ?? "?"} 秒${step ? `，每档 ${step} 秒` : ""}`,
       frameCapabilityBoth: "\u652f\u6301\u539f\u751f\u9996\u5c3e\u5e27",
+      frameCapabilityRelay: "支持尾帧参考接力",
       frameCapabilityStart: "\u652f\u6301\u539f\u751f\u9996\u5e27",
       frameCapabilityEnd: "\u652f\u6301\u539f\u751f\u5c3e\u5e27",
       frameCapabilityNone: "\u539f\u751f\u9996\u5c3e\u5e27\u672a\u652f\u6301",
