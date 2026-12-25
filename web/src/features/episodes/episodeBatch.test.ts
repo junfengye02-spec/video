@@ -8,7 +8,7 @@ describe("整剧导入", () => {
       { title: "剧 · 第 2 集", script: "第2集\n灯灭。" },
     ]);
   });
-  it("显式分隔符优先，不丢弃空集", () => {
+  it("无集标题时按显式分隔符切分，不丢弃空集", () => {
     expect(parseEpisodes("甲\n---\n\n---\n乙", "").map(x => x.script)).toEqual(["甲", "", "乙"]);
   });
   it("单个标题和对白中的集号保留在同一份剧本中", () => {
@@ -19,6 +19,13 @@ describe("整剧导入", () => {
     const script = "片名\r\n## 第　一　集《雨》\r\n下雨了。\r\n## 第2集：晴\r\n天晴了。";
     expect(parseEpisodes(script, "").map(ep => ep.script)).toEqual([
       "片名\r\n## 第　一　集《雨》\r\n下雨了。", "## 第2集：晴\r\n天晴了。",
+    ]);
+  });
+  it("保留每集人物背景，忽略卷首资料里的分隔符", () => {
+    const script = "《归来》\n人物小传\n甲：司机\n---\n乙：医生\n第一集\n出场人物\n甲：司机\n下雨。\n第二集\n乙：停车！";
+    expect(parseEpisodes(script, "")).toEqual([
+      { title: "归来 · 第 1 集", context: "出场人物\n甲：司机", script: "第一集\n下雨。" },
+      { title: "归来 · 第 2 集", script: "第二集\n乙：停车！" },
     ]);
   });
 });

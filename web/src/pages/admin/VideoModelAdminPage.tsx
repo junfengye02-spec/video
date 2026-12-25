@@ -23,6 +23,7 @@ import {
 } from "../../features/admin/videoModels";
 import { detectLocale, getStrings } from "../../i18n";
 import { Button, Dialog } from "../../shared/ui";
+import { ScriptCleanupPanel } from "./ScriptCleanupPanel";
 import styles from "./VideoModelAdminPage.module.css";
 
 interface PendingChange {
@@ -283,6 +284,8 @@ export function VideoModelAdminPage() {
           {refreshing ? copy.refreshingAction : copy.refreshAction}
         </Button>
       </div>
+
+      <ScriptCleanupPanel />
 
       {error ? <p className="billing-notice is-error" role="alert">{error}</p> : null}
       {notice ? (

@@ -249,7 +249,7 @@ class FakeNewApi:
                         },
                     })}}]
                 }
-            elif "Create a production-ready" in str(body["messages"][0]["content"]):
+            elif any(marker in str(body["messages"][0]["content"]) for marker in ("Create a production-ready", "cleanup.marks")):
                 content = {
                     "choices": [{"message": {"content": json.dumps(_fake_storyboard_result())}}]
                 }

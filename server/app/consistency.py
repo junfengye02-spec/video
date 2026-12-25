@@ -4,6 +4,7 @@ import re
 from typing import Any
 
 from server.app.lianjing import assess_evidence
+from server.app.script_dialogue import script_evidence, speaker_identity
 
 
 def evaluate_storyboard_consistency(
@@ -205,9 +206,9 @@ def _penalty(severity: str | None) -> int:
 
 
 def review_script(script: str, shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Check evidence in the source. Quoted text may be signage, so flag omissions for review."""
-    paragraphs = {i: line for i, line in enumerate(filter(str.strip, script.splitlines()), 1)}
-    remaining = dict(paragraphs)
+    """Consume contiguous speech fragments in shot order, once per source occurrence."""
+    speech, unlabelled = script_evidence(script)
+    remaining = {i: [(s, s.text) for s in lines] for i, lines in speech.items()}
     covered = set()
     issues = []
     seen = set()
@@ -217,28 +218,101 @@ def review_script(script: str, shots: list[dict[str, Any]]) -> list[dict[str, An
             issues.append(_issue(sid, "error", "duplicate_shot", "镜号重复。"))
         seen.add(sid)
         indices = shot.get("source_paragraphs") or []
-        if not indices or not all(i in paragraphs for i in indices):
-            issues.append(_issue(sid, "warning", "invalid_paragraph", "请核对原文段号。"))
+        if not indices or not all(i in speech for i in indices):
+            issues.append(
+                _issue(sid, "warning", "invalid_paragraph", "请核对原文段号。")
+            )
         covered.update(indices)
         duration = shot.get("recommended_duration_seconds")
         limits = shot.get("duration_range_seconds")
         if duration and limits and not limits[0] <= duration <= limits[1]:
-            issues.append(_issue(sid, "error", "duration_out_of_range", (
-                f"镜头 {sid} 的 {duration} 秒超出导演范围 {limits[0]}～{limits[1]} 秒，需确认边界。"
-            )))
+            issues.append(
+                _issue(
+                    sid,
+                    "error",
+                    "duration_out_of_range",
+                    (
+                        f"镜头 {sid} 的 {duration} 秒超出导演范围 {limits[0]}～{limits[1]} 秒，需确认边界。"
+                    ),
+                )
+            )
         for line in shot.get("dialogue", []):
             text = line["text"]
-            match = next((i for i in indices if text in remaining.get(i, "")), None)
-            if match is None:
-                issues.append(_issue(sid, "error", "dialogue_mismatch", f"原句缺失、改写或重复：{text}"))
+            speaker = speaker_identity(line.get("speaker", ""))
+            candidates = [
+                i
+                for i in indices
+                if remaining.get(i) and remaining[i][0][1].startswith(text)
+            ]
+            if candidates:
+                index = next(
+                    (
+                        i
+                        for i in candidates
+                        if speaker_identity(remaining[i][0][0].speaker or "") == speaker
+                    ),
+                    candidates[0],
+                )
+                source, rest = remaining[index].pop(0)
+                if source.speaker and speaker_identity(source.speaker) != speaker:
+                    issues.append(
+                        _issue(
+                            sid,
+                            "error",
+                            "dialogue_speaker_mismatch",
+                            f"第 {index} 段说话人应为{source.speaker}，请核对：{text}",
+                        )
+                    )
+                if tail := rest[len(text) :]:
+                    remaining[index].insert(0, (source, tail))
             else:
-                remaining[match] = remaining[match].replace(text, "", 1)
+                # Unmarked free prose may be assigned as narration or inner voice.
+                match = next(
+                    (
+                        i
+                        for i in indices
+                        if not speech.get(i) and text in unlabelled.get(i, "")
+                    ),
+                    None,
+                )
+                if match is None:
+                    issues.append(
+                        _issue(
+                            sid,
+                            "error",
+                            "dialogue_mismatch",
+                            f"原句缺失、改写或重复：{text}",
+                        )
+                    )
+                else:
+                    unlabelled[match] = unlabelled[match].replace(text, "", 1)
             start, end = line.get("start_seconds"), line.get("end_seconds")
-            if end is not None and (end <= (start or 0) or (duration and end > duration)):
-                issues.append(_issue(sid, "error", "dialogue_time", "对白发声区间超出镜头或顺序有误。"))
-    for index, text in remaining.items():
+            if end is not None and (
+                end <= (start or 0) or (duration and end > duration)
+            ):
+                issues.append(
+                    _issue(
+                        sid,
+                        "error",
+                        "dialogue_time",
+                        "对白发声区间超出镜头或顺序有误。",
+                    )
+                )
+    for index, phrases in remaining.items():
         if index not in covered:
-            issues.append(_issue(None, "warning", "unmapped_paragraph", f"第 {index} 段未关联分镜。"))
-        for quote in re.findall(r'“([^”]+)”|「([^」]+)」|"([^"]+)"', text):
-            issues.append(_issue(None, "warning", "missing_dialogue", f"第 {index} 段引文待复核：{''.join(quote)}"))
+            issues.append(
+                _issue(
+                    None, "warning", "unmapped_paragraph", f"第 {index} 段未关联分镜。"
+                )
+            )
+        for source, text in phrases:
+            reason = "引文待复核" if source.ambiguous else f"{source.speaker}台词缺失"
+            issues.append(
+                _issue(
+                    None,
+                    "warning",
+                    "missing_dialogue",
+                    f"第 {index} 段{reason}：{text}",
+                )
+            )
     return issues

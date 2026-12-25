@@ -1,8 +1,9 @@
+import { parseScript } from "./scriptImport";
 import type { DraftProjectRequest } from "../../domain/types";
 import { httpClient } from "../../platform/http/HttpClient";
 
 export type Ratio = NonNullable<DraftProjectRequest["script_aspect_ratio"]>;
-export interface Episode { title: string; script: string }
+export interface Episode { title: string; script: string; context?: string }
 export interface Unit {
   id: string; shots: string[]; scene: string | null; predecessor: string | null;
   reference_ids?: string[]; operation?: string;
@@ -10,6 +11,7 @@ export interface Unit {
 }
 export interface Grouping { force_cut_after: string[]; force_merge_after: string[] }
 export interface EpisodeProgress {
+  cleanup_status?: "complete" | "fallback" | "pending" | "awaiting_payment";
   reused_assets?: string[]; waiting_assets?: string[];
   repair_attempts?: number; priority?: boolean; manual_groups?: Grouping;
   title: string; project_id: string | null; task_id: string | null; stage: string;
@@ -32,18 +34,7 @@ export const labels: Record<string, string> = {
 };
 
 export function parseEpisodes(script: string, title: string): Episode[] {
-  let parts = script.split(/^[ \t]*---[ \t]*\r?$/m);
-  if (parts.length === 1) {
-    const heading = /^[ \t　]*(?:#{1,6}[ \t]+)?第[ \t　]*[零〇一二三四五六七八九十百两\d]+[ \t　]*集(?=[ \t　：:·、—《（(\r\n-]|$)/gm;
-    const headings = [...script.matchAll(heading)];
-    if (headings.length > 1) {
-      parts = headings.map((match, i) => script.slice(i ? match.index : 0, headings[i + 1]?.index));
-    }
-  }
-  return parts.map((part, i) => ({
-    title: (title.trim() || "新剧本") + (parts.length > 1 ? " · 第 " + (i + 1) + " 集" : ""),
-    script: part.trim(),
-  }));
+  return parseScript(script, title).episodes;
 }
 
 const root = "/api/episode-runs";

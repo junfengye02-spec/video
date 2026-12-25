@@ -43,6 +43,7 @@ from server.app.models import (
     ShotDirection,
 )
 from server.app.provider.newapi import PreparedNewApiRequest
+from server.app.script_preparation import DIRECTOR_SCHEMA, fit_dialogue_tail, paragraphs
 
 PLANNING_MAX_COMPLETION_TOKENS = 12000
 
@@ -151,6 +152,7 @@ def prepare_storyboard_request(
     project_type: ProjectType | str = "single_video",
     narrative_beats: Sequence[Mapping[str, Any] | NarrativeBeat] | None = None,
 ) -> PreparedNewApiRequest:
+    numbered = bool(script_ratio and not revision and shared_bible and shared_bible.get("source_guide"))
     system = instructions(*STORYBOARD) + PLAN_SCHEMA
     if revision == "script_repair":
         system = instructions(18, 10) + (
@@ -163,7 +165,9 @@ def prepare_storyboard_request(
     elif revision:
         system = instructions(18, 10) + PLAN_SCHEMA
     elif script_ratio:
-        system = script_instructions(script_ratio) + PLAN_SCHEMA
+        system = script_instructions(script_ratio) + (DIRECTOR_SCHEMA if numbered else PLAN_SCHEMA)
+        if numbered:
+            prompt = json.dumps(list(enumerate(paragraphs(prompt), 1)), ensure_ascii=False)
     shared = ""
     if shared_bible:
         shared = "本集可见的已确认设定：" + json.dumps(shared_bible, ensure_ascii=False) + "\n"
@@ -177,7 +181,7 @@ def prepare_storyboard_request(
             "model": model,
             "temperature": 0.4,
             "reasoning_effort": "low",
-            "max_completion_tokens": PLANNING_MAX_COMPLETION_TOKENS,
+            "max_completion_tokens": 20000 if numbered else PLANNING_MAX_COMPLETION_TOKENS,
             "stream": True,
             "messages": [
                 {"role": "system", "content": system},
@@ -392,6 +396,7 @@ def _parse_billed_storyboard_response(
         _normalize_storyboard(
             value, title, project_type, narrative_beats=narrative_beats,
             allow_partial=bool(script or revision == "script_repair"), preview=preview,
+            script_context=shared_bible if script and not revision and not narrative_beats else None,
         )
         board = value["storyboard"]
         board["template_versions"] = template_versions(18, 10) if revision else storyboard_versions(script)
@@ -563,6 +568,7 @@ def _normalize_storyboard(
     narrative_beats: Sequence[Mapping[str, Any] | NarrativeBeat] | None = None,
     allow_partial: bool = False,
     preview: bool = False,
+    script_context: dict[str, Any] | None = None,
 ) -> None:
     confirmed_beats = _normalize_narrative_beats(narrative_beats)
     root = _plan_fields(data)
@@ -727,6 +733,8 @@ def _normalize_storyboard(
             and (beat.must_complete_action or beat.must_preserve_emotion or beat.cannot_split_reason)
         ):
             shot["can_end_unit"] = False
+    fit_dialogue_tail(shots, script_context)
+    for shot in shots:
         shot["history"] = [_history_entry(shot)]
         Shot(**shot)
 

@@ -3,6 +3,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
+from server.app import script_cleanup_settings  # noqa: F401
 from server.app.assets import models as asset_models  # noqa: F401
 from server.app.auth import models as auth_models  # noqa: F401
 from server.app.billing import models as billing_models  # noqa: F401

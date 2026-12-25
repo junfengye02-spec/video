@@ -9,6 +9,13 @@ import { EpisodeRow } from "./EpisodeRow";
 import styles from "./EpisodeStudio.module.css";
 import runStyles from "./EpisodeRun.module.css";
 
+const cleanupLabels: Record<NonNullable<EpisodeProgress["cleanup_status"]>, string> = {
+  complete: "已采用 AI 清洗标注",
+  fallback: "AI 清洗未成功，已按规则继续",
+  pending: "规划时 AI 清洗待对账，已按规则继续",
+  awaiting_payment: "AI 清洗未完成支付，已按规则继续",
+};
+
 function episodeName(title: string) {
   return title.trim()
     .replace(/^第\s*[0-9一二三四五六七八九十百零〇两]+\s*集\s*[·：:—-]?\s*/, "")
@@ -302,6 +309,9 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
             <ScriptEpisodeRow number={i + 1} title={episode.title}
               status={episode.error ? "attention" : episode.priority ? "优先排队" : episode.stage} completed={episode.completed}
               total={episode.total} seconds={episode.timeline_seconds} shots={episode.shots} error={episode.error}>
+              {!assetsOnly && episode.cleanup_status && (
+                <small className={runStyles.helperNote}>{cleanupLabels[episode.cleanup_status]}</small>
+              )}
               {assetsOnly ? <EpisodeAssets key={episode.project_id} episode={episode} /> : episode.stage === "queued" && !episode.error ? (
                 <div className={runStyles.scopeBar}>
                   <small>{closed ? "未开始制作" : "不打断在制集，空位释放时优先启动。"}</small>

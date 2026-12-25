@@ -22,6 +22,7 @@ from server.app.provider.newapi import (
     NewApiCallError,
     NewApiRateLimited,
 )
+from server.app.script_cleanup_billing import billed_cleanup
 from server.app.storage import WorkbenchStore
 from server.app.storyboard_generator import (
     generate_short_drama_storyboard_billed_result,
@@ -82,6 +83,19 @@ def execute_storyboard_plan(
                     )
             settings = settings_factory()
             with newapi_context(settings) as newapi:
+                shared = payload.get("shared_bible")
+                cleanup_metadata = {}
+                if payload.get("cleanup_model") and payload.get("script_ratio") and not repair:
+                    cleanup, cleanup_metadata = billed_cleanup(
+                        db=db,
+                        newapi=newapi,
+                        settings=settings,
+                        media_store=media_store,
+                        context=context,
+                    )
+                    context.report_progress(20)
+                    if cleanup is not None:
+                        shared = {**(shared or {}), "cleanup": cleanup}
                 generated = generate_short_drama_storyboard_billed_result(
                     db=db,
                     newapi=newapi,
@@ -93,7 +107,7 @@ def execute_storyboard_plan(
                     prompt=str(payload["prompt"]),
                     model=str(payload["text_model"]),
                     shot_count=payload.get("shot_count"),
-                    shared_bible=payload.get("shared_bible"),
+                    shared_bible=shared,
                     script_ratio=payload.get("script_ratio"),
                     revision="script_repair" if repair else False,
                     project_type=str(payload["project_type"]),
@@ -141,6 +155,7 @@ def execute_storyboard_plan(
     context.report_progress(85)
     return TaskExecutionResult(
         {
+            **cleanup_metadata,
             "billing_job_id": generated.job_id,
             "plan": generated.value,
             "request_fingerprint": str(payload["request_fingerprint"]),

@@ -162,6 +162,8 @@ from server.app.projects.request_images import bind_episode_references, preview_
 from server.app.lianjing import assess_evidence, storyboard_versions, template_versions
 from server.app.lianjing.router import router as episode_templates_router
 from server.app.lianjing.versions import using_templates
+from server.app.script_cleanup_settings import router as script_cleanup_router
+from server.app.script_preparation import director_context
 from server.app.projects.shared_assets import bind_previous_episode_tail, shared_bible, reuse_references
 from server.app.projects.models import EpisodeItem
 from server.app.storyboard_generator import (
@@ -4345,6 +4347,7 @@ def create_app(
     app.include_router(admin_video_model_router)
     app.include_router(task_router)
     app.include_router(episode_templates_router)
+    app.include_router(script_cleanup_router)
     store = WorkbenchStore(projects_root=Path(projects_root), db_path=Path(db_path))
     events = EventBus()
     app.state.store = store
@@ -5732,7 +5735,9 @@ def create_app(
         payload = await parse_json_request(request, StoryboardPlanRequest)
         return queue_storyboard(project_id, authorized_project, workbench, db, settings, payload)
 
-    def queue_storyboard(project_id, authorized_project, workbench, db, settings, payload, shared_bible=None):
+    def queue_storyboard(
+        project_id, authorized_project, workbench, db, settings, payload, shared_bible=None, cleanup_model=None,
+    ):
         current_storyboard, creative_workflow = (
             _require_creative_brief_ready_for_planning(workbench, project_id)
         )
@@ -5802,6 +5807,8 @@ def create_app(
             frozen_input["script_ratio"] = creative_workflow["brief"].get("aspect_ratio") or "9:16"
             if shared_bible:
                 frozen_input["shared_bible"] = shared_bible
+            if cleanup_model:
+                frozen_input["cleanup_model"] = cleanup_model
         with using_templates(db):
             frozen_input["template_versions"] = storyboard_versions(frozen_input.get("script_ratio"))
         canonical = json.dumps(
@@ -9076,6 +9083,12 @@ def create_app(
                 row.details = {**row.details, "shots": len(board.get("shots", [])),
                                "review_issues": [i["message"] for i in issues],
                                "templates": board.get("template_versions", {})}
+                if planned and opts.get("cleanup_model"):
+                    cleanup_status = db.scalar(select(
+                        TaskItem.result_snapshot["cleanup_status"].as_string()
+                    ).where(TaskItem.batch_id == task.id, TaskItem.position == 0))
+                    if cleanup_status:
+                        row.details = {**row.details, "cleanup_status": cleanup_status}
                 if planned and row.details.get("previous_tail_asset_id"):
                     repo.require_owned_for_update(pid, owner)
                     bind_previous_episode_tail(db, store, run, row, board)
@@ -9105,8 +9118,8 @@ def create_app(
             plan = queue_storyboard(pid, project, store, db, settings, StoryboardPlanRequest(
                 prompt_profile="lianjing", prompt=row.script, project_type="single_video",
                 text_model=opts["text_model"], video_model=opts["video_model"], control_end_frames=False,
-            ), shared_bible={**visible, "style_lock": opts["style"], "episode": row.position + 1,
-                             "duration_policy": opts["duration_policy"], "duration_seconds": opts["duration_seconds"]})
+            ), shared_bible=director_context(visible, opts, row.position, row.details.get("script_context")),
+                cleanup_model=opts.get("cleanup_model"))
             row.task_id = plan.task_id
             return
         if row.stage == "review":

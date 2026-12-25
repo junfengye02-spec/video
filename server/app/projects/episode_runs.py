@@ -36,7 +36,14 @@ Reader = Annotated[CurrentUser, Depends(require_user)]
 Database = Annotated[Session, Depends(get_db)]
 
 
+class ScriptInfo(CredentialFreeRequest):
+    cast: str = Field(default="", max_length=12000)
+    outline: str = Field(default="", max_length=12000)
+    notes: str = Field(default="", max_length=6000)
+
+
 class EpisodeInput(CredentialFreeRequest):
+    context: str = Field(default="", max_length=6000)
     selected: bool = True
     title: str = Field(min_length=1, max_length=255)
     script: str = Field(min_length=1, max_length=10000)
@@ -53,6 +60,8 @@ class RegroupInput(CredentialFreeRequest):
 
 
 class RunInput(CredentialFreeRequest):
+    script_info: ScriptInfo | None = None
+    cleanup_model: str | None = Field(default=None, min_length=1, max_length=200)
     project_title: str | None = Field(default=None, max_length=255)
     idempotency_key: str = Field(min_length=8, max_length=128)
     episodes: list[EpisodeInput] = Field(min_length=1, max_length=300)
@@ -72,6 +81,10 @@ class RunInput(CredentialFreeRequest):
 
     @model_validator(mode="after")
     def validate_script(self):
+        if self.cleanup_model is not None:
+            self.cleanup_model = self.cleanup_model.strip()
+            if not self.cleanup_model:
+                raise ValueError("Blank cleanup model")
         if self.project_title is not None:
             self.project_title = self.project_title.strip() or None
         if not any(e.selected for e in self.episodes):
@@ -112,7 +125,8 @@ def _response(db, run):
             "title": row.title, "project_id": None if row.stage in ("draft", "queued") else row.project_id,
             "stage": row.stage, "error": row.error, "task_id": row.task_id,
             "completed": task.completed_items if task else 0, "total": task.total_items if task else 0,
-            "task_status": task.status if task else None, **row.details,
+            "task_status": task.status if task else None,
+            **{k: v for k, v in row.details.items() if k != "script_context"},
         })
     return {"id": run.id, "status": run.status, "episodes": episodes, "spent_units": spent,
             "held_units": held, "budget_units": run.options.get("budget_units"), "auto": run.options["auto"],
@@ -127,7 +141,13 @@ def configure_episode_runs(app, worker, advance, preflight):
     def start(payload: RunInput, current: Current, db: Database):
         # Preserve the original start key for clients that omit the new title.
         inputs = payload.model_dump(exclude={"project_title"} if payload.project_title is None else set())
+        if not payload.cleanup_model:
+            inputs.pop("cleanup_model")
+        if not payload.script_info:
+            inputs.pop("script_info")
         for episode in inputs["episodes"]:
+            if not episode["context"]:
+                episode.pop("context")
             if episode["selected"]:
                 episode.pop("selected")
         fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
@@ -149,7 +169,8 @@ def configure_episode_runs(app, worker, advance, preflight):
                 for index, episode in enumerate(payload.episodes):
                     db.add(EpisodeItem(project_id=uuid.uuid4().hex, run_id=run.id,
                                        position=index, stage="queued" if episode.selected else "draft",
-                                       title=episode.title, script=episode.script))
+                                       title=episode.title, script=episode.script,
+                                       details={"script_context": episode.context} if episode.context else {}))
                 db.commit()
             except IntegrityError:
                 db.rollback()

@@ -770,3 +770,24 @@
       color var(--duration-fast) var(--ease-standard);
   }
 }
+
+.parsed {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  padding: 0 var(--space-4) var(--space-4);
+  font-size: .8125rem;
+}
+
+.parsed strong { font-weight: 500; }
+
+.parsed pre {
+  margin: var(--space-1) 0 0;
+  max-height: 11rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  line-height: 1.75;
+  color: var(--color-ink-muted);
+}

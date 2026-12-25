@@ -109,7 +109,7 @@ def test_ambiguous_quote_requires_manual_review(tmp_path, monkeypatch):
         tmp_path,
         monkeypatch,
         [sample([7])],
-        episodes=[{"title": "夜车", "script": "站台上挂着“夜车”标牌。"}],
+        episodes=[{"title": "夜车", "script": "“夜车到了吗？”"}],
     )
     assert run["status"] == "attention"
     assert not run["episodes"][0].get("repair_attempts")

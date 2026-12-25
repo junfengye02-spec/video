@@ -159,3 +159,32 @@ it("applies automatic detection to imported scripts", async () => {
   expect(await screen.findByText("已识别 2 集")).toBeVisible();
   expect(await enabledButton("一键成片 · 2 集")).toBeVisible();
 });
+
+it("separates script notes from the body and confirms the site cleanup default", async () => {
+  vi.spyOn(httpClient, "json").mockResolvedValue({ enabled: true, model: "gpt-5.5" });
+  const start = setup(true, "人物小传\n甲：演员\n剧情大纲\n寻找真相\n第1集\n甲：开门。").mockRejectedValue(new Error("停止"));
+  await waitFor(() => expect(screen.getByLabelText("AI 剧本清洗")).toBeChecked());
+  expect(start).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("分阶段审核"));
+  fireEvent.click(await enabledButton("生成方案"));
+  expect(screen.getByRole("dialog")).toHaveTextContent("按集标注场景和对白");
+  fireEvent.click(await enabledButton("确认生成方案"));
+  await waitFor(() => expect(start).toHaveBeenCalledWith(expect.objectContaining({
+    cleanup_model: "gpt-5.5", script_info: { cast: "人物小传\n甲：演员", outline: "剧情大纲\n寻找真相", notes: "" },
+    episodes: [{ title: "雨夜", script: "第1集\n甲：开门。", selected: true }],
+  })));
+});
+
+it("lets the creator opt out of the enabled GPT cleanup default for a single project", async () => {
+  vi.spyOn(httpClient, "json").mockResolvedValue({ enabled: true, model: "gpt-6.3-astra" });
+  const start = setup(true, "雨夜。").mockRejectedValue(new Error("停止"));
+  const toggle = screen.getByLabelText("AI 剧本清洗");
+  await waitFor(() => expect(toggle).toBeChecked());
+  fireEvent.click(toggle);
+  fireEvent.click(screen.getByText("分阶段审核"));
+  fireEvent.click(await enabledButton("生成方案"));
+  expect(screen.getByRole("dialog")).not.toHaveTextContent("按集标注场景和对白");
+  fireEvent.click(await enabledButton("确认生成方案"));
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(start.mock.calls[0][0]).not.toHaveProperty("cleanup_model");
+});

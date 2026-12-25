@@ -2,12 +2,12 @@
 
 import hashlib
 import json
-import re
 from collections import Counter, defaultdict
 from copy import deepcopy
 
 from server.app.consistency import review_script
 from server.app.lianjing import template_versions
+from server.app.script_dialogue import analyze_script, speaker_identity
 from server.app.storyboard_generator import _history_entry
 from server.app.tasks.schemas import TaskItemSubmit, TaskSubmitRequest
 
@@ -42,7 +42,7 @@ def blocking(issue):
 
 def _targets(script, shots, issues):
     targets = defaultdict(dict)
-    paragraphs = [p.strip() for p in script.splitlines() if p.strip()]
+    speech = analyze_script(script)
     texts = Counter(i for s in shots for i in s.get("source_paragraphs", []))
     by_id = {s["id"]: s for s in shots}
     corrections = {}
@@ -69,16 +69,16 @@ def _targets(script, shots, issues):
             if len(indices) != 1 or texts[indices[0]] != 1 or len(lines) != 1:
                 return {}
             index = indices[0]
-            if not 1 <= index <= len(paragraphs):
+            phrases = speech.get(index, [])
+            if len(phrases) != 1 or phrases[0].ambiguous or not phrases[0].speaker:
                 return {}
-            match = re.fullmatch(
-                re.escape(lines[0]["speaker"])
-                + r'\s*[:：]\s*(?:“([^”]+)”|「([^」]+)」|"([^"]+)")',
-                paragraphs[index - 1],
-            )
-            if not match:
+            if speaker_identity(phrases[0].speaker) != speaker_identity(
+                lines[0]["speaker"]
+            ):
                 return {}
-            exact = next(v for v in match.groups() if v)
+            exact = phrases[0].text
+            if any(c in exact for c in "：:“”「」【】（）()"):
+                return {}
             targets[sid]["exact"] = exact
             corrections[sid] = exact
         else:

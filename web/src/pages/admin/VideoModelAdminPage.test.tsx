@@ -10,6 +10,12 @@ const serviceMocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../../features/admin/videoModels", () => serviceMocks);
+vi.mock("../../features/admin/scriptCleanup", () => ({
+  getCleanupSettings: async () => ({ enabled: false, model: "text-model" }),
+}));
+vi.mock("../../features/generation/GenerationService", () => ({
+  generationService: { listModels: async () => ({ capability: "text", models: ["text-model"] }) },
+}));
 
 const catalog = {
   provider: "newapi" as const,
@@ -76,6 +82,7 @@ describe("VideoModelAdminPage", () => {
     render(<VideoModelAdminPage />);
 
     expect(await screen.findByRole("heading", { name: "视频模型时长" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "剧本清洗" })).toBeInTheDocument();
     expect(screen.getAllByText("已配置")).toHaveLength(2);
     expect(screen.getByText("未配置")).toBeInTheDocument();
     expect(screen.getByText("目录已缺失")).toBeInTheDocument();

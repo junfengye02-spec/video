@@ -1,9 +1,12 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, ArrowLeft, ChevronDown, Clapperboard, Upload } from "lucide-react";
 import { getStrings } from "../../i18n";
 import { Button, Dialog, SelectMenu, Surface } from "../../shared/ui";
 import { GenerationModelPicker } from "../generation/GenerationModelPicker";
 import { batches, errorText, parseEpisodes, type Ratio, type Run } from "./episodeBatch";
+import { getCleanupSettings } from "../admin/scriptCleanup";
+import { parseScript } from "./scriptImport";
+import { readWordScript } from "./wordImport";
 import { EpisodeTemplates } from "./EpisodeTemplates";
 import { readModels } from "./modelDefaults";
 import { RunDashboard } from "./RunDashboard";
@@ -63,7 +66,25 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
   const input = useRef<HTMLTextAreaElement>(null);
   const ctaRef = useRef<HTMLButtonElement>(null);
 
-  const episodes = useMemo(() => parseEpisodes(script, title), [script, title]);
+  const [cleanup, setCleanup] = useState({ enabled: false, model: "gpt-6.3-astra" });
+  const [preview, setPreview] = useState(0);
+  const editedCleanup = useRef(false);
+  useEffect(() => {
+    const abort = new AbortController();
+    void getCleanupSettings(abort.signal).then(defaults => {
+      if (!abort.signal.aborted && !editedCleanup.current && defaults?.model && typeof defaults.enabled === "boolean") {
+        setCleanup(defaults);
+      }
+    }).catch(() => { /* No automatic paid step when the site default is unavailable. */ });
+    return () => abort.abort();
+  }, []);
+  const parsed = useMemo(() => parseScript(script, title), [script, title]);
+  const { episodes, cast, outline, notes } = parsed;
+  const current = episodes[preview] ? preview : 0;
+  const parts = [
+    cast && "人物小传", outline && "剧情大纲", notes && "剧本资料",
+    episodes.some(e => e.context) && "分集人物", "正文",
+  ].filter(Boolean);
   const multiple = episodes.length > 1;
   const selectedIndices = multiple
     ? episodes.map((_, i) => i).filter(i => !excluded.includes(i))
@@ -74,10 +95,14 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
   const lengths = useMemo(() => episodes.map(e => Array.from(e.script).length), [episodes]);
   const invalid = lengths.findIndex(length => !length || length > 10000);
   let scriptProblem = "";
-  if (episodes.length > 300) scriptProblem = "每批最多 300 集。";
+  if (Array.from(cast).length > 12000 || Array.from(outline).length > 12000 || Array.from(notes).length > 6000
+    || episodes.some(e => e.context && Array.from(e.context).length > 6000)) {
+    scriptProblem = "人物小传与大纲各限 12000 字，其他资料和单集人物介绍各限 6000 字。";
+  } else if (episodes.length > 300) scriptProblem = "每批最多 300 集。";
   else if (invalid >= 0 && multiple) {
     scriptProblem = `第 ${invalid + 1} 集${lengths[invalid] ? "超过 10000 字" : "缺少剧本内容"}。`;
-  } else if (lengths[0] > 10000) scriptProblem = "剧本不能超过 10000 字。";
+  } else if (script.trim() && !lengths[0]) scriptProblem = "缺少剧本正文。";
+  else if (lengths[0] > 10000) scriptProblem = "剧本不能超过 10000 字。";
   const parsedSeconds = Number(seconds);
   const validSeconds = policy === "director" || (Number.isInteger(parsedSeconds) && parsedSeconds >= 1 && parsedSeconds <= 7200);
   const staged = !auto || reviewRequests;
@@ -119,6 +144,7 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
       : `目标 ${parsedSeconds || 0} 秒（最多自动延长 10%）`;
 
   const steps: string[] = [];
+  if (cleanup.enabled) steps.push(`按集标注场景和对白（${cleanup.model}，按文本用量计费）`);
   steps.push(`规划资产与分镜（${textModel}）`);
   if (!auto) {
     steps.push("先审核分镜和资产清单，确认后再继续");
@@ -132,18 +158,26 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
   steps.push(`生成视频并合成为成片（${videoModel}）`);
 
   async function importScript(file?: File) {
-    if (!file) return;
-    if (file.size > 12_000_000) { setError("文件超过 12 MB，请分段导入。"); return; }
+    if (!file || busy) return;
+    const word = /\.docx?$/i.test(file.name);
+    if (!word && file.size > 12_000_000) { setError("文件超过 12 MB，请分段导入。"); return; }
+    setBusy(true);
     try {
-      const text = (await file.text()).replace(/\r\n?/g, "\n").replace(/^\uFEFF/, "");
+      const text = (word ? await readWordScript(file) : await file.text()).replace(/\r\n?/g, "\n").replace(/^\uFEFF/, "");
       if (!text.trim() || text.includes("\0") || text.includes("\uFFFD")) {
         setError("请使用非空的 UTF-8 文本剧本。"); return;
       }
       if (script.trim() && !window.confirm("导入文件会替换现在的剧本，继续吗？")) return;
       onScript(text);
-      if (!title.trim()) onTitle(file.name.replace(/\.(txt|md)$/i, "").slice(0, 230));
+      const detected = parseScript(text, "").title;
+      if (!title.trim()) onTitle((detected === "新剧本" ? file.name.replace(/\.(txt|md|docx)$/i, "").replace(/\s*[(（]\d+[)）]$/, "") : detected).slice(0, 230));
+      setPreview(0);
       setExcluded([]); setError("");
-    } catch { setError("无法读取文件，请粘贴剧本。"); }
+    } catch (reason) {
+      setError(word && reason instanceof Error ? reason.message : "无法读取文件，请粘贴剧本。");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function perform(request: () => Promise<Run>) {
@@ -170,13 +204,16 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
     }
     if (blockReason || busy) return;
     setError("");
+    editedCleanup.current = true;
     setConfirmOpen(true);
   }
 
   function confirmStart() {
     if (submitting.current || busy || blockReason) return;
     const body = {
-      project_title: title.trim() || "新剧本",
+      project_title: parsed.title,
+      ...(cast || outline || notes ? { script_info: { cast, outline, notes } } : {}),
+      ...(cleanup.enabled ? { cleanup_model: cleanup.model } : {}),
       episodes: episodes.map((ep, i) => ({ ...ep, selected: !multiple || !excluded.includes(i) })),
       style,
       ratio,
@@ -249,7 +286,7 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
             <div className={createStyles.titleTools}>
               <label className={createStyles.importBtn}>
                 <Upload size={14} aria-hidden />导入剧本
-                <input className="sr-only" type="file" accept=".txt,.md,text/plain,text/markdown" disabled={busy}
+                <input className="sr-only" type="file" accept=".docx,.txt,.md,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document" disabled={busy}
                   onChange={e => { void importScript(e.target.files?.[0]); e.target.value = ""; }} />
               </label>
             </div>
@@ -269,13 +306,28 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
                 if (excluded.length && parseEpisodes(next, title).length !== episodes.length) setExcluded([]);
                 onScript(next);
               }}
-              placeholder="粘贴完整剧本，保留场景、动作与对白。" />
+              placeholder="粘贴剧本，或导入 Word（.docx）、TXT、Markdown 文件。" />
             <small id="script-help" className={scriptProblem ? createStyles.helpError : createStyles.help} aria-live="polite">
               {scriptProblem || (multiple
                 ? "可在原文中调整分集标题，或用单独一行 --- 划分各集。"
                 : `${lengths[0]} / 10000 字`)}
             </small>
           </div>
+
+          {parts.length > 1 && <details className={createStyles.scopeDetails}>
+            <summary className={createStyles.scopeSummary}>
+              <span className={createStyles.scopeSummaryText}>已识别 · {parts.join("、")}</span>
+              <ChevronDown size={14} className={createStyles.chevron} aria-hidden />
+            </summary>
+            <div className={createStyles.parsed}>
+              <small className={createStyles.help}>只有正文会拆成镜头。修改上方原文即可更新识别结果。</small>
+              {multiple && <SelectMenu label="预览分集" value={String(current)} onValueChange={v => setPreview(Number(v))}
+                options={episodes.map((_, i) => ({ value: String(i), label: `第 ${i + 1} 集` }))} />}
+              {[["人物小传", cast], ["剧情大纲", outline], ["剧本资料", notes],
+                ["分集人物", episodes[current].context], ["正文", episodes[current].script]].map(([name, text]) =>
+                text && <div key={name}><strong>{name}</strong><pre>{text}</pre></div>)}
+            </div>
+          </details>}
 
           {multiple && <details className={createStyles.scopeDetails}>
             <summary className={createStyles.scopeSummary}>
@@ -369,7 +421,19 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
               <ChevronDown size={14} className={createStyles.chevron} aria-hidden />
             </summary>
             <div className={createStyles.advancedBody}>
+              <div>
+                <label className={createStyles.checkRow}>
+                  <input type="checkbox" disabled={busy} checked={cleanup.enabled} onChange={event => {
+                    editedCleanup.current = true;
+                    setCleanup({ ...cleanup, enabled: event.target.checked });
+                  }} />
+                  <span>AI 剧本清洗</span>
+                </label>
+                <small className={createStyles.help}>分镜前逐集标注场景、说话人和画面字，保留原文。按文本用量计费。</small>
+              </div>
               <div className={createStyles.models}>
+                {cleanup.enabled && <GenerationModelPicker {...picker} capability="text" label="清洗模型"
+                  value={cleanup.model} onChange={model => { editedCleanup.current = true; setCleanup({ ...cleanup, model }); }} />}
                 <GenerationModelPicker {...picker} capability="text" label="导演与分镜" value={textModel} onChange={onTextModel} />
                 {references && <GenerationModelPicker {...picker} capability="image" label="资产参考图" value={imageModel} onChange={setImageModel} />}
                 <GenerationModelPicker {...picker} capability="video" label="分镜视频" value={videoModel} onChange={setVideoModel} onAvailabilityChange={setConfiguredVideo} />
