@@ -152,3 +152,36 @@ it("leaves an unconfirmed episode available for manual lookup after an error", a
   expect(screen.getByText("未确认生成结果")).toBeVisible();
   expect(post).toHaveBeenCalledTimes(1);
 });
+
+it.each(["running", "attention"])("starts only the 49 remaining episodes while the first is %s", async status => {
+  const initial = videoRun({stage: "planning", error: status === "attention" ? "规划失败" : null});
+  initial.status = status;
+  const positions = Array.from({length: 49}, (_, i) => i + 1);
+  for (const i of positions) initial.episodes.push({
+    title: "分集" + i, stage: "draft", project_id: null, completed: 0, total: 0, task_id: null, error: null,
+  });
+  const send = vi.spyOn(httpClient, "json").mockResolvedValue(initial);
+  render(<RunDashboard id="r" initial={initial} />);
+  expect(screen.getByText(/已完成 0 \/ 1 集.*待制作 49 集/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", {name: "一键成片 · 剩余 49 集"}));
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledWith("/api/episode-runs/r/episodes/start?append=true", {method:"POST", body:{positions}});
+  await screen.findByText(/已加入 49 集/);
+});
+
+it("offers single-episode start and keeps director recovery separate from starting more episodes", async () => {
+  const initial = videoRun({stage:"planning", task_status:"failed", error:"规划失败", plan_retry_key:"original"});
+  initial.status = "attention";
+  initial.episodes.push({title:"后续故事", stage:"draft", project_id:null, completed:0, total:0, task_id:null, error:null});
+  const send = vi.spyOn(httpClient, "json").mockResolvedValue(initial);
+  render(<RunDashboard id="r" initial={initial} />);
+  fireEvent.click(screen.getByRole("button",{name:/后续故事/}));
+  expect(screen.getByText("一键成片 · 第 2 集")).toBeVisible();
+  fireEvent.click(screen.getByRole("button",{name:/夜车/}));
+  expect(screen.queryByText(/进入工作台|修复后继续/)).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"重试规划并自动成片"}));
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledWith("/api/episode-runs/r/episodes/pid/retry-plan",
+    {method:"POST",body:{retry_key:"original"}});
+  await screen.findByText("重试规划并自动成片");
+});

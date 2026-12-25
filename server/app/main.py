@@ -166,7 +166,7 @@ from server.app.lianjing.versions import using_templates
 from server.app.script_cleanup_settings import router as script_cleanup_router
 from server.app.script_preparation import director_context
 from server.app.projects.shared_assets import bind_previous_episode_tail, shared_bible, reuse_references
-from server.app.projects.models import EpisodeItem
+from server.app.projects.models import EpisodeItem, EpisodeRun
 from server.app.storyboard_generator import (
     generate_short_drama_storyboard_billed as generate_short_drama_storyboard,
     merge_revised_storyboard,
@@ -5743,6 +5743,11 @@ def create_app(
         settings: AppSettings = Depends(get_settings),
     ) -> TaskAcceptedResponse:
         payload = await parse_json_request(request, StoryboardPlanRequest)
+        episode = db.get(EpisodeItem, project_id)
+        if episode and episode.stage in {"queued", "planning"}:
+            run = db.get(EpisodeRun, episode.run_id)
+            if run and run.status != "cancelled":
+                raise HTTPException(409, "本集由项目自动规划，请在我的项目查看进度或重试规划")
         return queue_storyboard(project_id, authorized_project, workbench, db, settings, payload)
 
     def queue_storyboard(
@@ -9121,9 +9126,10 @@ def create_app(
                 return
             if row.position:
                 first = db.scalar(select(EpisodeItem).where(
-                    EpisodeItem.run_id == run.id, EpisodeItem.stage != "draft"
+                    EpisodeItem.run_id == run.id, EpisodeItem.stage.not_in(("draft", "queued")),
+                    EpisodeItem.error.is_(None)
                 ).order_by(EpisodeItem.position).limit(1))
-                if first and first.position < row.position and not first.error and first.stage in ("queued", "planning"):
+                if first and first.position < row.position and first.stage == "planning":
                     return
             visible = shared_bible(db, store, run.id, pid)
             # Read only the local duration contracts, before any provider call.
@@ -9277,6 +9283,21 @@ def create_app(
                 )).task_id
             row.stage = "rendering"
 
-    configure_episode_runs(app, task_worker, advance_episode, episode_preflight)
+    def restore_episode_plan(db, row, snapshot):
+        # Older workbenches could overwrite the director model while a plan ran.
+        # Only undo that preference if every other input still matches.
+        store.assert_project_available(row.project_id)
+        _, workflow = _require_creative_brief_ready_for_planning(store, row.project_id)
+        restored = {**workflow, "text_model": snapshot["text_model"]}
+        if _storyboard_plan_workflow_token(restored) != snapshot.get("workflow_token"):
+            raise HTTPException(409, "剧本或规划设置已变更，无法重试旧方案")
+        if restored != workflow:
+            with _project_mutation(
+                db=db, workbench=store, project_id=row.project_id, operation="confirm_inspiration_intent",
+                changed_paths=["artifacts/creative_workflow.json"], failure_detail="恢复导演模型失败",
+            ):
+                store.write_artifact(row.project_id, "creative_workflow.json", restored)
+
+    configure_episode_runs(app, task_worker, advance_episode, episode_preflight, restore_episode_plan)
 
     return app

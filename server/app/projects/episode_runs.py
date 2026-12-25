@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from server.app.auth.dependencies import CurrentUser, require_csrf, require_user
 from server.app.auth.models import User
+from server.app.billing.models import GenerationJob
 from server.app.db.session import get_db
 from server.app.lianjing import require_versions
 from server.app.lianjing.versions import current_versions, using_templates
@@ -29,7 +30,7 @@ from server.app.projects.video_wait import (
     request_recheck, retry_candidates, retry_failed_units, waiting_states,
 )
 from server.app.tasks.models import TaskBatch, TaskItem
-from server.app.tasks.service import VIDEO_TASK_TYPES, TaskConflict, TaskService
+from server.app.tasks.service import VIDEO_TASK_TYPES, TaskConflict, TaskService, _is_uncharged_storyboard
 from server.app.video_model_profiles import video_model_profile
 
 log = logging.getLogger(__name__)
@@ -39,7 +40,7 @@ Reader = Annotated[CurrentUser, Depends(require_user)]
 Database = Annotated[Session, Depends(get_db)]
 
 
-class VideoRetry(CredentialFreeRequest):
+class EpisodeRetry(CredentialFreeRequest):
     retry_key: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -117,6 +118,18 @@ def _owned(db, owner, run_id, *, lock=False):
     return run
 
 
+def _plan_retry(db, task):
+    if not task or task.task_type != "storyboard.plan" or task.status != "failed":
+        return None, None
+    item = db.scalar(select(TaskItem).where(TaskItem.batch_id == task.id, TaskItem.position == 0))
+    if not item or item.status != "failed" or item.attempt_count >= 10 or not item.billing_job_id:
+        return None, None
+    job = db.get(GenerationJob, item.billing_job_id)
+    if not _is_uncharged_storyboard(item, job) or job.result_visible:
+        return None, None
+    return item, hashlib.sha256(f"{item.id}:{job.id}".encode()).hexdigest()
+
+
 def _response(db, run):
     from server.app.wallet.service import episode_run_cost
     rows = list(db.scalars(_items(run.id)))
@@ -142,6 +155,10 @@ def _response(db, run):
         if task and task.project_id != row.project_id:
             task = None
         recovery = {}
+        if row.stage == "planning" and row.error and run.status in ("attention", "running"):
+            _, key = _plan_retry(db, task)
+            if key:
+                recovery["plan_retry_key"] = key
         if task and row.stage == "videos":
             recovery = waits.get(task.id, {})
             if row.error and not recovery and run.status in ("attention", "running"):
@@ -152,7 +169,9 @@ def _response(db, run):
             "title": row.title, "project_id": None if row.stage in ("draft", "queued") else row.project_id,
             "stage": row.stage, "error": (
                 "视频生成失败，已确认失败单元未扣费，可单独重试。"
-                if recovery.get("retryable_video") else row.error
+                if recovery.get("retryable_video") else
+                "分镜规划未返回可用结果，本次规划未扣费。可沿用原剧本和模型重试。"
+                if recovery.get("plan_retry_key") else row.error
             ), "task_id": row.task_id,
             **recovery,
             "completed": task.completed_items if task else 0, "total": task.total_items if task else 0,
@@ -166,7 +185,7 @@ def _response(db, run):
             "video_model": run.options["video_model"], "created_at": run.created_at}
 
 
-def configure_episode_runs(app, worker, advance, preflight):
+def configure_episode_runs(app, worker, advance, preflight, restore_plan):
     wake, stop = threading.Event(), threading.Event()
 
     @app.post("/api/episode-runs", status_code=202)
@@ -280,8 +299,42 @@ def configure_episode_runs(app, worker, advance, preflight):
         db.commit()
         return _response(db, run)
 
+    @app.post("/api/episode-runs/{run_id}/episodes/{project_id}/retry-plan", status_code=202)
+    def retry_plan(run_id: str, project_id: str, payload: EpisodeRetry, current: Current, db: Database):
+        run = _owned(db, current.id, run_id, lock=True)
+        row = db.scalar(_items(run_id).where(EpisodeItem.project_id == project_id).with_for_update())
+        if not row:
+            raise HTTPException(404, "Episode not found")
+        if run.status not in ("running", "attention") or row.stage != "planning" or not row.error:
+            raise HTTPException(409, "本集当前没有可重试的规划")
+        task = db.scalar(select(TaskBatch).where(
+            TaskBatch.id == row.task_id, TaskBatch.project_id == project_id,
+            TaskBatch.owner_user_id == current.id,
+        ).with_for_update())
+        item, key = _plan_retry(db, task)
+        if not item or key != payload.retry_key:
+            raise HTTPException(409, "规划状态已变化，请刷新后再试")
+        if run.options["auto"]:
+            preflight(db)
+        try:
+            TaskService(db).retry_owned_item(
+                batch_id=task.id, item_id=item.id, owner_user_id=current.id,
+                project_id=project_id, commit=False,
+            )
+        except TaskConflict:
+            db.rollback()
+            raise HTTPException(409, "规划状态已变化，请刷新后再试") from None
+        # Reuse the original item, including its cleanup receipt and frozen series context.
+        row.error = None
+        run.status = "running"
+        restore_plan(db, row, item.input_snapshot)
+        db.commit()
+        worker.notify()
+        wake.set()
+        return _response(db, run)
+
     @app.post("/api/episode-runs/{run_id}/episodes/{project_id}/retry-video", status_code=202)
-    def retry_video(run_id: str, project_id: str, payload: VideoRetry, current: Current, db: Database):
+    def retry_video(run_id: str, project_id: str, payload: EpisodeRetry, current: Current, db: Database):
         run, episode, batch = video_batch(db, current.id, run_id, project_id)
         preflight(db)
         try:
@@ -319,21 +372,24 @@ def configure_episode_runs(app, worker, advance, preflight):
     @app.post("/api/episode-runs/{run_id}/episodes/{position}/start", status_code=202)
     def start_episode(
         run_id: str, position: int,
-        current: Current, db: Database, inherit_previous_tail: bool = False,
+        current: Current, db: Database, inherit_previous_tail: bool = False, append: bool = False,
     ):
-        return activate_drafts(run_id, [position], current, db, inherit_previous_tail)
+        return activate_drafts(run_id, [position], current, db, inherit_previous_tail, append)
 
     @app.post("/api/episode-runs/{run_id}/episodes/start", status_code=202)
-    def start_episodes(run_id: str, payload: ContinueEpisodes, current: Current, db: Database):
-        return activate_drafts(run_id, payload.positions, current, db, False)
+    def start_episodes(run_id: str, payload: ContinueEpisodes, current: Current, db: Database, append: bool = False):
+        return activate_drafts(run_id, payload.positions, current, db, False, append)
 
-    def activate_drafts(run_id, positions, current, db, inherit_previous_tail):
+    def activate_drafts(run_id, positions, current, db, inherit_previous_tail, append):
         run = _owned(db, current.id, run_id, lock=True)
         episodes = list(db.scalars(_items(run_id).where(EpisodeItem.position.in_(positions))))
         if len(episodes) != len(positions):
             raise HTTPException(404, "Episode not found")
-        if run.status != "complete" or any(row.stage != "draft" for row in episodes):
-            raise HTTPException(409, "仅可在已选集全部完成后开始待制作集")
+        # Existing clients may only continue a finished selection. Appending
+        # explicitly targets drafts without resuming any paused or failed work.
+        allowed = {"running", "attention", "review", "requests", "paused", "complete"} if append else {"complete"}
+        if run.status not in allowed or any(row.stage != "draft" for row in episodes):
+            raise HTTPException(409, "只能启动待制作的分集，请刷新后重试")
         preflight(db)
         if inherit_previous_tail:
             episode = episodes[0]
@@ -344,15 +400,18 @@ def configure_episode_runs(app, worker, advance, preflight):
             episode.details = {**episode.details, "previous_tail_asset_id": asset.id}
         # The conditional write also fences competing starts on SQLite, where
         # SELECT FOR UPDATE cannot lock the parent row.
-        unfinished = select(EpisodeItem.project_id).where(
-            EpisodeItem.run_id == run_id, EpisodeItem.stage.not_in(("complete", "draft")),
-        ).exists()
-        claimed = db.execute(update(EpisodeRun).where(
+        claim = update(EpisodeRun).where(
             EpisodeRun.id == run_id, EpisodeRun.owner_user_id == current.id,
-            EpisodeRun.status == "complete", ~unfinished,
-        ).values(status="running").execution_options(synchronize_session=False))
+            EpisodeRun.status == run.status,
+        )
+        if run.status == "complete":
+            claim = claim.where(~select(EpisodeItem.project_id).where(
+                EpisodeItem.run_id == run_id, EpisodeItem.stage.not_in(("complete", "draft")),
+            ).exists())
+        next_status = "paused" if run.status == "paused" else "running"
+        claimed = db.execute(claim.values(status=next_status).execution_options(synchronize_session=False))
         if not claimed.rowcount:
-            raise HTTPException(409, "已有制作中的剧集")
+            raise HTTPException(409, "制作状态已变化，请刷新后重试")
         changed = db.execute(update(EpisodeItem).where(
             EpisodeItem.run_id == run_id, EpisodeItem.position.in_(positions),
             EpisodeItem.stage == "draft",
@@ -463,7 +522,7 @@ def configure_episode_runs(app, worker, advance, preflight):
             queued = [r for r in rows if r.stage == "queued" and not r.error]
             # Only fill free slots. Keep the first selected episode as the
             # series-bible source, then preserve episode order within each tier.
-            first = next((r for r in rows if r.stage != "draft"), None)
+            first = next((r for r in rows if r.stage != "draft" and not r.error), None)
             queued.sort(key=lambda r: (r is not first, not r.details.get("priority")))
             ids = [r.project_id for r in (active + queued)[:run.options["concurrency"]]]
         for pid in ids:

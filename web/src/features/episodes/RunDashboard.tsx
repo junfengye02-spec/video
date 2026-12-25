@@ -111,13 +111,23 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
   const cancelled = run.status === "cancelled";
   const totalCount = run.episodes.length;
   const doneCount = run.episodes.filter(e => e.stage === "complete").length;
-  const progressPercent = totalCount > 0 ? Math.max(0, Math.min(100, Math.round((doneCount / totalCount) * 100))) : 0;
 
   const drafts = run.episodes.flatMap((e, i) => e.stage === "draft" ? [i] : []);
+  const activeCount = totalCount - drafts.length;
+  const progressPercent = activeCount ? Math.round(doneCount / activeCount * 100) : 0;
+  const canAdd = !cancelled && drafts.length > 0;
+  const paused = run.status === "paused";
+  const oneClick = run.auto && !run.review_requests && !paused;
   const isPartial = (run.status === "partial" || run.status === "complete") && drafts.length > 0;
   const closed = cancelled || run.status === "complete";
-  const recoveryPending = run.episodes.some(e => e.provider_wait || e.retryable_video);
-  const canResume = !recoveryPending || run.episodes.some(e => e.error && !e.provider_wait && !e.retryable_video);
+  function addEpisodes(positions: number[]) {
+    void perform(() => isPartial ? batches.continueEpisodes(id, positions) : batches.continueEpisodes(id, positions, true), () => {
+      setShowContinue(false);
+      setStatusNotice(paused ? `已加入 ${positions.length} 集，恢复制作后启动。` : `已加入 ${positions.length} 集，按项目设置自动推进。`);
+    });
+  }
+  const recoveryPending = run.episodes.some(e => e.provider_wait || e.retryable_video || e.plan_retry_key);
+  const canResume = !recoveryPending || run.episodes.some(e => e.error && !e.provider_wait && !e.retryable_video && !e.plan_retry_key);
 
   const pendingEntries = run.episodes
     .map((episode, index) => ({ episode, index }))
@@ -177,7 +187,7 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
         <div className={runStyles.runHeadTop}>
           <div className={runStyles.runSummary}>
             <strong className={runStyles.runHeadline}>
-              {isPartial ? "部分完成" : labels[run.status] ?? run.status} · 已完成 {doneCount} / {totalCount} 集
+              {isPartial ? "部分完成" : labels[run.status] ?? run.status} · 已完成 {doneCount} / {activeCount} 集{drafts.length > 0 && ` · 待制作 ${drafts.length} 集`}
             </strong>
             <span className={runStyles.runMeta}>
               <span className={runStyles.metricMono}>{run.video_model}</span>
@@ -218,16 +228,21 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
             )}
 
             {!canConfirmRequests && !running && run.status === "attention" && attentionEntry && (
-              <Button variant="primary" onClick={() => focusEpisode(attentionEntry.index, "待处理")}>
+              <Button variant={canAdd && oneClick ? "ghost" : "primary"} onClick={() => focusEpisode(attentionEntry.index, "待处理")}>
                 定位待处理
               </Button>
             )}
 
-            {!running && isPartial && (
-              <Button variant="primary" disabled={busy} onClick={() => setShowContinue(current => !current)}>
-                生成剩余 {drafts.length} 集
+            {canAdd && <>
+              {oneClick && !showContinue && (
+                <Button variant="primary" icon={<Play size={14} />} disabled={busy} onClick={() => addEpisodes(drafts)}>
+                  一键成片 · 剩余 {drafts.length} 集
+                </Button>
+              )}
+              <Button disabled={busy} aria-expanded={showContinue} onClick={() => setShowContinue(current => !current)}>
+                {showContinue ? "收起选集" : oneClick ? "选择集数" : paused ? "添加待制作集" : `生成剩余 ${drafts.length} 集`}
               </Button>
-            )}
+            </>}
 
             {doneCount > 0 && (isPartial || (run.status === "complete" && drafts.length === 0)) && (
               <a className={run.status === "complete" && drafts.length === 0 ? runStyles.primaryLink : runStyles.workbenchLink}
@@ -277,7 +292,7 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
         {running && (
           <div className={runStyles.runningStrip}>
             <div className={runStyles.progressTrack} role="progressbar"
-              aria-label="项目制作进度" aria-valuemin={0} aria-valuemax={totalCount} aria-valuenow={doneCount}>
+              aria-label="项目制作进度" aria-valuemin={0} aria-valuemax={activeCount} aria-valuenow={doneCount}>
               <span className={runStyles.progressFill} style={{ width: `${progressPercent}%` }} />
             </div>
             <small className={runStyles.helperNote}>暂停只停止新派单，已提交请求仍会结算。</small>
@@ -301,10 +316,10 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
         </div>
       )}
 
-      {!assetsOnly && isPartial && showContinue && (
+      {!assetsOnly && canAdd && showContinue && (
         <ContinueEpisodes key={drafts.join(",")} drafts={drafts} episodes={run.episodes} busy={busy}
           onClose={() => setShowContinue(false)}
-          start={positions => void perform(() => batches.continueEpisodes(run.id, positions), () => setShowContinue(false))} />
+          paused={paused} start={addEpisodes} />
       )}
 
       <div className={runStyles.episodeList}>
@@ -313,7 +328,12 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
             <ScriptEpisodeRow number={i + 1} title={episode.title}
               taskStatus={episode.task_status} providerProgress={episode.provider_progress} providerWait={episode.provider_wait}
               status={episode.error ? "attention" : episode.priority ? "优先排队" : episode.stage} completed={episode.completed}
-              total={episode.total} seconds={episode.timeline_seconds} shots={episode.shots} error={episode.error}>
+              total={episode.total} seconds={episode.timeline_seconds} shots={episode.shots} error={episode.plan_retry_key ? "规划失败，可重试" : episode.error}>
+              {!assetsOnly && !closed && episode.plan_retry_key && episode.project_id &&
+                <Button disabled={busy} onClick={() => void perform(() =>
+                  batches.retryPlan(run.id, episode.project_id!, episode.plan_retry_key!))}>
+                  {oneClick ? "重试规划并自动成片" : "重试规划"}
+                </Button>}
               {!assetsOnly && !closed && <VideoRecovery episode={episode} status={run.status} busy={busy}
                 recheck={pid => void perform(() => batches.recheck(run.id, pid),
                   () => setStatusNotice(`第 ${i + 1} 集已查询，请查看最新状态。`))}
@@ -331,16 +351,17 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
                 </div>
               ) : episode.stage === "draft" ? (
                 <div className={runStyles.scopeBar}>
-                  {run.status === "complete" || run.status === "partial" ? <>
+                  {canAdd ? <>
                     <small>沿用本项目的模型与审核方式，按实际用量计费。</small>
                     {i > 0 && run.episodes[i - 1].stage === "complete" && <label className={styles.checkRow}>
                       <input type="checkbox" checked={!!relay[i]} disabled={busy}
                         onChange={e => setRelay({ ...relay, [i]: e.target.checked })} />承接上集采用尾帧
                     </label>}
-                    <Button disabled={busy} onClick={() => void perform(() => batches.startEpisode(run.id, i, !!relay[i]))}>
-                      制作第 {i + 1} 集
+                    <Button variant="primary" disabled={busy} onClick={() => void perform(() =>
+                      batches.startEpisode(run.id, i, !!relay[i], !isPartial))}>
+                      {paused ? "加入队列" : oneClick ? "一键成片" : "开始制作"} · 第 {i + 1} 集
                     </Button>
-                  </> : <small>{cancelled ? "项目已取消" : "当前制作完成后可继续这一集。"}</small>}
+                  </> : <small>项目已取消</small>}
                 </div>
               ) : <EpisodeRow key={episode.plan_id} episode={episode} editable={!running} busy={busy}
                 regroup={episode.stage === "requests" && episode.plan_id && ["requests", "attention"].includes(run.status)
@@ -443,8 +464,8 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
   </div>;
 }
 
-function ContinueEpisodes({ drafts, episodes, busy, onClose, start }: {
-  drafts: number[]; episodes: EpisodeProgress[]; busy: boolean; onClose: () => void; start: (positions: number[]) => void;
+function ContinueEpisodes({ drafts, episodes, busy, paused, onClose, start }: {
+  paused: boolean; drafts: number[]; episodes: EpisodeProgress[]; busy: boolean; onClose: () => void; start: (positions: number[]) => void;
 }) {
   const [selected, setSelected] = useState(drafts);
   const allSelected = selected.length === drafts.length;
@@ -472,7 +493,7 @@ function ContinueEpisodes({ drafts, episodes, busy, onClose, start }: {
     </div>
     <div className={runStyles.continueFoot}>
       <Button disabled={busy || !selected.length} variant="primary" loading={busy} onClick={() => start(selected)}>
-        开始生成这 {selected.length} 集
+        {paused ? "加入队列" : "开始生成这"} {selected.length} 集
       </Button>
     </div>
   </section>;

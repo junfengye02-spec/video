@@ -181,6 +181,11 @@ def prepare_storyboard_request(
             system += PACING_INSTRUCTIONS
             shared_bible = {**shared_bible, "speech_windows": pacing_guide(prompt, shared_bible.get("cleanup"))}
         if numbered:
+            system += (
+                "输出紧凑 JSON，不要缩进或重复原文。对白只在 dialogue 中逐字保留，"
+                "画面描述不复述对白。每个角色和资产仅定义一次，各镜头按 id 引用。"
+                "省略空的可选字段，保留完整的段号、动作与台词覆盖。"
+            )
             prompt = json.dumps(list(enumerate(paragraphs(prompt), 1)), ensure_ascii=False)
     shared = ""
     if shared_bible:
@@ -195,7 +200,10 @@ def prepare_storyboard_request(
             "model": model,
             "temperature": 0.4,
             "reasoning_effort": "low",
-            "max_completion_tokens": 20000 if numbered else PLANNING_MAX_COMPLETION_TOKENS,
+            "max_completion_tokens": (
+                (32768 if model == "gpt-6.3-astra" else 20000)
+                if numbered else PLANNING_MAX_COMPLETION_TOKENS
+            ),
             "stream": True,
             "messages": [
                 {"role": "system", "content": system},

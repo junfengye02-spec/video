@@ -16,6 +16,7 @@ export interface EpisodeProgress {
   provider_wait_seconds?: number;
   retryable_video?: boolean;
   video_retry_key?: string;
+  plan_retry_key?: string;
   provider_progress?: { position: number; progress: number }[];
   cleanup_status?: "complete" | "fallback" | "pending" | "awaiting_payment";
   reused_assets?: string[]; waiting_assets?: string[];
@@ -27,7 +28,7 @@ export interface EpisodeProgress {
 }
 export interface RunSummary {
   id: string; title: string; status: string; created_at: string;
-  updated_at?: string; episode_count?: number; completed_count?: number; project_ids?: string[];
+  updated_at?: string; episode_count?: number; selected_count?: number; completed_count?: number; project_ids?: string[];
 }
 export interface Run extends Omit<RunSummary, "title"> {
   episodes: EpisodeProgress[]; budget_units: number | null; spent_units: number;
@@ -55,15 +56,23 @@ export const batches = {
   recheck: (id: string, project: string) =>
     httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/recheck",
       { method: "POST" }),
+  retryPlan: (id: string, project: string, key: string) =>
+    httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/retry-plan",
+      { method: "POST", body: { retry_key: key } }),
   retryVideo: (id: string, project: string, key: string) =>
     httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/retry-video",
       { method: "POST", body: { retry_key: key } }),
   prioritize: (id: string, index: number) =>
     httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + index + "/prioritize", {method:"POST"}),
-  continueEpisodes: (id: string, positions: number[]) =>
-    httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/start", {method:"POST", body:{positions}}),
-  startEpisode: (id: string, index: number, inherit: boolean) =>
-    httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + index + "/start" + (inherit ? "?inherit_previous_tail=true" : ""), {method:"POST"}),
+  continueEpisodes: (id: string, positions: number[], append = false) =>
+    httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/start" + (append ? "?append=true" : ""), {method:"POST", body:{positions}}),
+  startEpisode: (id: string, index: number, inherit: boolean, append = false) => {
+    const params = new URLSearchParams();
+    if (inherit) params.set("inherit_previous_tail", "true");
+    if (append) params.set("append", "true");
+    return httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + index + "/start" +
+      (params.size ? "?" + params.toString() : ""), {method:"POST"});
+  },
   control: (id: string, action: "confirm" | "pause" | "resume" | "cancel" | "auto" | "review", plans?: string[]) =>
     httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/" + action, { method: "POST", body: plans }),
 };

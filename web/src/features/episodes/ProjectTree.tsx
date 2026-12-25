@@ -91,6 +91,7 @@ export function ScriptProjectRow(props: {
   actions?: boolean;
   title: string;
   episodeCount: number;
+  selectedCount?: number;
   completedCount: number;
   status: string;
   updatedAt: string;
@@ -101,7 +102,8 @@ export function ScriptProjectRow(props: {
   const panelId = useId();
   const statusLabel = getStatusLabel(status);
   const tone = getStatusTone(status);
-  const percent = clampPercent(completedCount, episodeCount);
+  const selectedCount = props.selectedCount || episodeCount;
+  const percent = clampPercent(completedCount, selectedCount);
   const [quick, setQuick] = useState(false);
   const action = status === "partial" ? "生成剩余 " + (episodeCount-completedCount) + " 集" : primary[status];
 
@@ -139,12 +141,12 @@ export function ScriptProjectRow(props: {
           </span>
         </span>
 
-        <span className={styles.projectProgress} aria-label={`已完成 ${completedCount} / ${episodeCount} 集`}>
+        <span className={styles.projectProgress} aria-label={`已完成 ${completedCount} / ${selectedCount} 集`}>
           <span className={styles.progressTrack} aria-hidden="true">
             <span className={styles.progressFill} style={{ width: `${percent}%` }} />
           </span>
           <span className={styles.progressText}>
-            {completedCount}/{episodeCount}
+            {completedCount}/{selectedCount}
           </span>
         </span>
 

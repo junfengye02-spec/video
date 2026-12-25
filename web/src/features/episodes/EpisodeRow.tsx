@@ -88,7 +88,10 @@ export function EpisodeRow({ episode: e, editable, busy, regroup }: {
       {e.review_issues.map((issue, i) => <small key={i}>{issue}</small>)}
     </div>}
 
-    {pid && <div className={runStyles.rowActions}>
+    {e.stage === "planning" && !e.error && <small className={runStyles.helperNote}>
+      正在自动规划分镜与资产，可离开页面，无需手动开始。
+    </small>}
+    {pid && (e.stage !== "planning" || (e.error && !e.plan_retry_key)) && <div className={runStyles.rowActions}>
       <a className={runStyles.workbenchLink} href={e.stage === "review" ? projectRoutes.planReview(pid) : e.stage === "complete" ? projectRoutes.production(pid) : projectRoutes.storyboard(pid)}>
         <ExternalLink size={13} aria-hidden />
         <span>{e.stage === "review" ? "打开方案审核" : e.stage === "complete" ? "进入成片页" : "进入工作台"}</span>

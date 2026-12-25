@@ -94,6 +94,7 @@ export function ProjectsPage({
   const onProgress = useCallback((data: Run) => {
     setRuns(current => current.map(item => item.id === data.id ? {
       ...item, status: data.status, episode_count: data.episodes.length,
+      selected_count: data.episodes.filter(e => e.stage !== "draft").length,
       completed_count: data.episodes.filter(e => e.stage === "complete").length,
       project_ids: data.episodes.flatMap(e => e.project_id ? [e.project_id] : []),
     } : item));
@@ -401,7 +402,7 @@ export function ProjectsPage({
             <div key={section} className={styles.scripts}>
               {visibleRuns.map(item => (
                 <ScriptProjectRow key={item.id} actions={!assets && !collection} title={item.title} status={projectStatus(item)}
-                  episodeCount={item.episode_count ?? 1} completedCount={item.completed_count ?? 0}
+                  episodeCount={item.episode_count ?? 1} selectedCount={item.selected_count ?? item.project_ids?.length} completedCount={item.completed_count ?? 0}
                   updatedAt={formatUpdatedAt(item.updated_at ?? item.created_at)}>
                   {collection ? <ProjectCollection id={item.id} films={films}/> :
                     (quick: boolean) => <RunDashboard id={item.id} onProgress={onProgress} assetsOnly={assets} quick={quick ? projectStatus(item) : undefined} />}

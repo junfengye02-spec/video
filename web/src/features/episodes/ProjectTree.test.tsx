@@ -89,7 +89,7 @@ it("resumes only checked drafts and keeps completed episodes out of the request"
   home(data);
   const submit = vi.spyOn(batches, "continueEpisodes").mockResolvedValue({...data,status:"running"});
   fireEvent.click(await screen.findByText("渡口"));
-  fireEvent.click(await screen.findByText(/生成剩余 3 集/));
+  fireEvent.click(await screen.findByRole("button", { name: "选择集数" }));
   fireEvent.click(screen.getByRole("checkbox",{name:/^第 3 集/}));
   expect(submit).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button",{name:"开始生成这 2 集"}));

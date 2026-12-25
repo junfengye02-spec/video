@@ -64,7 +64,7 @@ def test_recheck_only_reschedules_original_job_without_stealing_lease(task_store
     app.dependency_overrides[require_user] = lambda: tasks.ALICE
     app.dependency_overrides[require_csrf] = lambda: tasks.BOB
     worker, advance = Mock(), Mock()
-    configure_episode_runs(app, worker, advance, Mock())
+    configure_episode_runs(app, worker, advance, Mock(), Mock())
     client = TestClient(app)
     path = f"/api/episode-runs/{run_id}"
     action = f"{path}/episodes/{tasks.PROJECT_ID}"
