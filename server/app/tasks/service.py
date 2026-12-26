@@ -4,6 +4,7 @@ import hashlib
 import json
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Collection
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -244,6 +245,7 @@ class TaskService:
         owner_user_id: str,
         project_id: str,
         request: TaskSubmitRequest,
+        external_missing_keys: Collection[str] = (),
     ) -> tuple[TaskBatch, bool]:
         request_hash = _request_hash(request)
         existing = self._batch_by_idempotency(
@@ -269,7 +271,10 @@ class TaskService:
             task_type=request.task_type,
             status=(
                 "waiting_dependency"
-                if all(item.depends_on for item in request.items)
+                if all(
+                    item.depends_on or item.idempotency_key in external_missing_keys
+                    for item in request.items
+                )
                 else "queued"
             ),
             idempotency_key=request.idempotency_key,
@@ -289,13 +294,20 @@ class TaskService:
         for position, submitted in enumerate(request.items):
             item_id = uuid.uuid4().hex
             ids_by_key[submitted.idempotency_key] = item_id
+            # Workers can poll as soon as this transaction commits, even
+            # before notify(). Never expose a shot with a missing predecessor.
+            missing = submitted.idempotency_key in external_missing_keys
             self.db.add(
                 TaskItem(
                     id=item_id,
                     batch_id=batch_id,
                     position=position,
                     task_type=submitted.task_type or request.task_type,
-                    status=("waiting_dependency" if submitted.depends_on else "queued"),
+                    status=(
+                        "waiting_dependency" if submitted.depends_on or missing else "queued"
+                    ),
+                    error_code=PREVIOUS_SHOT_MISSING_CODE if missing else None,
+                    error_message=PREVIOUS_SHOT_MISSING_MESSAGE if missing else None,
                     idempotency_key=submitted.idempotency_key,
                     snapshot_version=request.snapshot_version,
                     project_version=request.project_version,
@@ -1617,41 +1629,6 @@ class TaskService:
         self._emit_item(batch, item, "Task item waiting for dependency")
         self._emit_batch(batch, "Task waiting for dependency")
         return True
-
-    def mark_external_dependency_waiting(
-        self,
-        *,
-        batch_id: str,
-        item_ids: set[str],
-    ) -> int:
-        if not item_ids:
-            return 0
-        items = list(
-            self.db.scalars(
-                select(TaskItem)
-                .where(
-                    TaskItem.batch_id == batch_id,
-                    TaskItem.id.in_(item_ids),
-                    TaskItem.status == "queued",
-                )
-                .with_for_update()
-            )
-        )
-        for item in items:
-            item.status = "waiting_dependency"
-            item.error_code = PREVIOUS_SHOT_MISSING_CODE
-            item.error_message = PREVIOUS_SHOT_MISSING_MESSAGE
-            item.retryable = True
-        batch = self.db.get(TaskBatch, batch_id)
-        if batch is None:
-            raise TaskNotFound
-        self._refresh_batch_fields(batch)
-        self.db.commit()
-        for item in items:
-            self._emit_item(batch, item, "Task item waiting for previous shot")
-        if items:
-            self._emit_batch(batch, "Task waiting for dependency")
-        return len(items)
 
     def release_external_shot_dependencies(
         self,

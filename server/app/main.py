@@ -8110,26 +8110,13 @@ def create_app(
                 owner_user_id=project.owner_user_id,
                 project_id=project_id,
                 request=request_payload,
+                external_missing_keys=external_missing_keys,
             )
         except TaskConflict as exc:
             raise HTTPException(
                 status_code=409,
                 detail=_task_conflict_detail(exc),
             ) from None
-        if not deduplicated and external_missing_keys:
-            submitted = service.batch_response(batch, include_items=True)
-            waiting_ids = {
-                item.id
-                for item in submitted.items or []
-                if item.idempotency_key in external_missing_keys
-            }
-            service.mark_external_dependency_waiting(
-                batch_id=batch.id,
-                item_ids=waiting_ids,
-            )
-            batch = service.require_owned_batch(
-                batch.id, project.owner_user_id, project_id
-            )
         task_worker.notify()
         task = service.batch_response(batch, include_items=True)
         return TaskAcceptedResponse(

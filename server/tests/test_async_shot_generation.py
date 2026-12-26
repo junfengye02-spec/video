@@ -146,9 +146,23 @@ def test_non_contiguous_selection_does_not_add_missing_previous_shot_or_call_it(
     app = _app(tmp_path, monkeypatch, execute)
     with TestClient(app) as client:
         project_id, shot_ids = _project(client, app)
+        # Check the first committed state, before any follow-up handler
+        # could mark a queued item as waiting. A polling worker sees it too.
+        submit = TaskService.submit
+        published = []
+
+        def observe_submit(service, **kwargs):
+            batch, duplicate = submit(service, **kwargs)
+            for item in service.batch_response(batch, include_items=True).items or []:
+                if item.target_entity_id == shot_ids[2]:
+                    published.append((item.status, item.error_code))
+            return batch, duplicate
+
+        monkeypatch.setattr(TaskService, "submit", observe_submit)
         accepted = _submit(
             client, project_id, [shot_ids[0], shot_ids[2]], "non-contiguous"
         )
+        assert published == [("waiting_dependency", "previous_shot_missing")]
         first = _wait_item(
             client, project_id, accepted["task_id"], shot_ids[0], {"complete"}
         )
