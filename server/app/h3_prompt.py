@@ -215,6 +215,34 @@ def _beat(segment, shot, names, *, first, single_take, scene, relay):
     return result
 
 
+def _lumen_parts(lines, segments, duration, image_rows):
+    """Keep one request and one timeline, with two separately parsed prompts."""
+    # Prefer a shot boundary where neither part exceeds 15 seconds.
+    boundaries = [
+        s["end_seconds"] for s in segments
+        if duration - 15 <= s["end_seconds"] <= 15
+    ]
+    cut = min(boundaries, key=lambda t: abs(t - duration / 2), default=duration // 2)
+    first = [f"第1段（{_span(0, cut)}）。", lines[0]]
+    refs = "、".join(f"<Picture {row['image_index']}>" for row in image_rows)
+    second = [f"第2段（{_span(cut, duration)}）。承接前段末帧，不重演动作或对白。"]
+    if refs:
+        second.append(f"沿用{refs}的角色造型和场景设定，以前段末帧为起点。")
+    untimed = not segments[-1]["end_seconds"]
+    for i, (segment, beat) in enumerate(zip(segments, lines[1:], strict=True)):
+        start, end = segment["start_seconds"], segment["end_seconds"]
+        if untimed:
+            (first if i < (len(segments) + 1) // 2 else second).append(beat)
+        elif start >= cut:
+            second.append(beat)
+        elif end <= cut:
+            first.append(beat)
+        else:
+            first.append("跨段长镜，以下为全片时间，本段仅演至" + f"{cut:g}秒。" + beat)
+            second.append(f"延续上一镜至{end:g}秒，保持动作和口型连续。")
+    return [*first, "---", *second]
+
+
 def build_h3_prompt(
     *,
     compiled_prompt: str,
@@ -269,6 +297,11 @@ def build_h3_prompt(
         )
         previous_scene = scene
     end = segments[-1]["end_seconds"]
+    if unit.get("model_id") == LUMEN_H3_STITCH and duration and duration >= 16:
+        # Only the stitch boundary may be a standalone separator.
+        separator = re.compile(r"(?m)^[ \t]*---[ \t]*\r?$")
+        lines = _lumen_parts([separator.sub("", line) for line in lines], segments, duration, image_rows)
+        extra = separator.sub("", extra)
     if end and duration and duration > end + 1e-6:
         lines.append(f"{_span(end, duration)}，保持末尾姿态，不新增动作或对白。")
     if extra and extra not in "\n".join(lines):

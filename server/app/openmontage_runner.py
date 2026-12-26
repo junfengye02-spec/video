@@ -923,7 +923,6 @@ def prepare_video_generation_request(
     if model == LUMEN_H3_STITCH:
         # OpenAI-compatible video route. Preserve the ordered images array
         # and override the duration suggested by the alias, including on quotes.
-        body["seconds"] = f"{seconds:g}"
         body["size"] = "720x720" if aspect == "1:1" else VIDEO_GENERATION_SIZES[aspect]
     # The two fixed 768p H3 models encode their duration in the model ID.
     fixed = len(durations) == 1
@@ -937,7 +936,7 @@ def prepare_video_generation_request(
             )
         body["mode"] = "first-last-frame"
     if images:
-        body["images" if fixed else "input_reference"] = list(images)
+        body["images" if fixed or model == LUMEN_H3_STITCH else "input_reference"] = list(images)
     return PreparedNewApiRequest.json("POST", "/v1/videos", body)
 
 

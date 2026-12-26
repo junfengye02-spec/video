@@ -122,7 +122,7 @@ describe("VideoModelAdminPage", () => {
     ));
   });
 
-  it.each([["muse-video-2.0", true], ["Muse 2 Video", false]] as const)(
+  it.each([["muse-video-2.0", true], ["lumen-h3-30s-stitch", true], ["Muse 2 Video", false]] as const)(
     "respects the image-to-video start-frame default for %s", async (modelId, expected) => {
       serviceMocks.listAdminVideoModels.mockResolvedValueOnce({
         ...catalog, models: [{ ...catalog.models[0], model_id: modelId }],
@@ -264,4 +264,27 @@ it("stores discrete image-mode capabilities without replacing the default rule",
       supports_start_frame: true, verification_status: "verified",
     }) },
   }));
+});
+
+it("edits the Lumen default in whole seconds from 16 to 30", async () => {
+  const id = "lumen-h3-30s-stitch";
+  const model = {...catalog.models[0], model_id: id, call_duration_seconds: 16, version: 1};
+  serviceMocks.listAdminVideoModels.mockResolvedValueOnce({...catalog, models: [model]});
+  serviceMocks.updateAdminVideoModelDuration.mockResolvedValueOnce({...model, call_duration_seconds: 20, version: 2});
+  render(<VideoModelAdminPage />);
+  const field = await screen.findByRole("spinbutton", {name: /lumen-h3-30s-stitch/});
+  expect(field).toHaveValue(16);
+  const review = screen.getByRole("button", {name: "复核变更"});
+  for (const value of ["15", "16.5", "31"]) {
+    fireEvent.change(field, {target: {value}});
+    expect(review).toBeDisabled();
+  }
+  fireEvent.change(field, {target: {value: "20"}});
+  fireEvent.click(review);
+  const dialog = screen.getByRole("dialog", {name: "确认 " + id});
+  fireEvent.change(within(dialog).getByLabelText("变更原因"), {target: {value: "调整时长"}});
+  fireEvent.click(within(dialog).getByRole("button", {name: "保存时长"}));
+  await waitFor(() => expect(serviceMocks.updateAdminVideoModelDuration).toHaveBeenCalledWith(
+    id, {call_duration_seconds: 20, reason: "调整时长", expected_version: 1},
+  ));
 });

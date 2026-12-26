@@ -54,6 +54,8 @@ type Draft = {
   startFrame: boolean; endFrame: boolean; multi: boolean;
 };
 
+const lumenStitch = "lumen-h3-30s-stitch";
+
 function initialDraft(item: AdminVideoModelDurationItem, scope: Scope = "base"): Draft {
   const operation = scope === "base" ? undefined : item.operation_rules?.[scope];
   const rule = operation ?? item;
@@ -64,7 +66,7 @@ function initialDraft(item: AdminVideoModelDurationItem, scope: Scope = "base"):
     step: String(rule.step_duration_seconds ?? 1),
     verification: operation?.verification_status ?? "pending",
     shots: String(operation?.max_narrative_beats_per_unit ?? ""), refs: String(operation?.max_reference_images ?? ""),
-    startFrame: operation?.supports_start_frame ?? (["muse-video-2.0", "MiniMax H3"].includes(item.model_id) && scope === "image_to_video"),
+    startFrame: operation?.supports_start_frame ?? (["muse-video-2.0", "MiniMax H3", lumenStitch].includes(item.model_id) && scope === "image_to_video"),
     endFrame: !!operation?.supports_end_frame,
     multi: operation?.supports_multi_shot_prompt ?? true,
   };
@@ -87,6 +89,17 @@ function parsedRule(draft: Draft): ParsedRule | null {
   }
   const seconds = durationFromText(draft.fixed);
   return seconds ? { call_duration_seconds: seconds } : null;
+}
+
+function validRule(draft: Draft, modelId: string): ParsedRule | null {
+  const rule = parsedRule(draft);
+  if (!rule || modelId !== lumenStitch) return rule;
+  const values = rule.supported_duration_seconds ?? [
+    rule.min_duration_seconds ?? rule.call_duration_seconds,
+    rule.max_duration_seconds ?? rule.call_duration_seconds,
+  ];
+  return values.every(n => Number.isInteger(n) && n >= 16 && n <= 30)
+    && Number.isInteger(rule.step_duration_seconds ?? 1) ? rule : null;
 }
 
 function describe(rule: DurationRule & { call_duration_seconds: number | null }, copy: ReturnType<typeof getStrings>["adminVideoModels"]) {
@@ -152,7 +165,7 @@ export function VideoModelAdminPage() {
 
   function requestSave(item: AdminVideoModelDurationItem, opener: HTMLButtonElement) {
     const draft = drafts[item.model_id];
-    const rule = parsedRule(draft);
+    const rule = validRule(draft, item.model_id);
     if (!rule) {
       setError(copy.invalidDuration);
       return;
@@ -334,7 +347,8 @@ export function VideoModelAdminPage() {
                 const change = (patch: Partial<Draft>) => setDrafts((current) => ({
                   ...current, [item.model_id]: { ...draft, ...patch },
                 }));
-                const invalid = !parsedRule(draft);
+                const lumen = item.model_id === lumenStitch;
+                const invalid = !validRule(draft, item.model_id);
                 const unchanged = JSON.stringify(draft) === JSON.stringify(initialDraft(item, draft.scope));
                 const saving = savingModelId === item.model_id;
                 const deleting = deletingModelId === item.model_id;
@@ -421,8 +435,9 @@ export function VideoModelAdminPage() {
                           <input
                             id={`duration-${validationId}`}
                             type="number"
-                            min="0"
-                            step="any"
+                            min={lumen ? 16 : 0}
+                            max={lumen ? 30 : undefined}
+                            step={lumen ? 1 : "any"}
                             inputMode="decimal"
                             value={draft.fixed}
                             disabled={saving}
@@ -434,7 +449,9 @@ export function VideoModelAdminPage() {
                           <span aria-hidden="true">s</span>
                         </span>
                       </label>}
-                      {invalid ? <small id={validationId} className={styles.validation}>{draft.mode === "fixed" ? copy.invalidDuration : copy.invalidRule}</small> : null}
+                      {lumen ? <small id={validationId} className={invalid ? styles.validation : undefined}>
+                        {locale === "en" ? "16–30 seconds, whole seconds only." : "每个视频单元可设 16–30 秒，请填写整数。"}
+                      </small> : invalid ? <small id={validationId} className={styles.validation}>{draft.mode === "fixed" ? copy.invalidDuration : copy.invalidRule}</small> : null}
                       <Button
                         variant="primary"
                         icon={<Save size={15} />}

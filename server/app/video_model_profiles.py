@@ -325,7 +325,9 @@ def catalog_duration_configuration(
         return None
     durations = contract["video_durations"]
     options = DurationRule()
-    if len(durations) > 1:
+    # Lumen uses a fixed planning default even though the gateway accepts
+    # multiple durations. An explicit admin rule supersedes the default.
+    if len(durations) > 1 and model_id != LUMEN_H3_STITCH:
         if durations == list(range(durations[0], durations[-1] + 1)):
             options = DurationRule(
                 duration_mode="flexible",

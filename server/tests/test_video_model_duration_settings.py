@@ -793,3 +793,32 @@ def test_catalog_duration_modes_and_transport_contracts():
     assert pair["mode"] == "first-last-frame"
     assert pair["input_reference"] == ["same", "same"]
     assert pair["seconds"] == "8"
+
+
+def test_lumen_admin_changes_fixed_duration_for_both_operations(tmp_path, duration_db):
+    from server.app.openmontage_runner import prepare_video_generation_request
+    from server.app.video_catalog import LUMEN_H3_STITCH
+
+    catalog = FakeVideoCatalog()
+    catalog.models = [LUMEN_H3_STITCH]
+    path = "/api/admin/video-model-duration-settings"
+    with _client(tmp_path, duration_db, catalog, ADMIN) as client:
+        base = client.get(path).json()["models"][0]
+        assert base["duration_mode"] == "fixed" and base["call_duration_seconds"] == 16
+        route = path + "/" + LUMEN_H3_STITCH
+        body = dict(expected_version=base["version"], reason="Test fixed duration")
+        for duration in [15, 16.5, 31]:
+            assert client.put(route, json=dict(body, call_duration_seconds=duration)).status_code == 422
+        for duration in [20, 30, 16]:
+            result = client.put(route, json=dict(body, call_duration_seconds=duration))
+            assert result.status_code == 200, result.text
+            body["expected_version"] = result.json()["version"]
+            for op in ("text_to_video", "image_to_video"):
+                profile = video_model_profile(LUMEN_H3_STITCH, op, db=duration_db)
+                assert profile.fixed_duration_seconds == duration
+                assert profile.supports_start_frame == (op == "image_to_video")
+                req = prepare_video_generation_request(
+                    model=profile.model_id, seconds=profile.fixed_duration_seconds,
+                    prompt="offline", size="720x1280", operation=op,
+                )
+                assert json.loads(req.content)["seconds"] == str(duration)

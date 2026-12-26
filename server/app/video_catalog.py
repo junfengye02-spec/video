@@ -124,11 +124,11 @@ VIDEO_CATALOG: dict[str, VideoContract] = {
         "video_image_limit": 9,
         "video_aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
     },
-    # Local 15s request policy for this gateway alias. Always send the duration
-    # explicitly, even though the project has only one duration to choose from.
+    # The administrator can change the per-unit duration without changing
+    # this model's alias or its two-part request format.
     LUMEN_H3_STITCH: {
-        "video_default_seconds": 15,
-        "video_durations": [15],
+        "video_default_seconds": 16,
+        "video_durations": list(range(16, 31)),
         "video_modes": ["image-to-video", "reference-video", "text-to-video"],
         "video_image_limit": 9,
         "video_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
