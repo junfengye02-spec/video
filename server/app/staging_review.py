@@ -36,7 +36,7 @@ def complete_handoffs(shots, script):
         if editable and last and not stage.get("start_state"):
             # On a cutaway an unnamed gesture still belongs to the earlier
             # subject. Never give the listener the speaker's pose or props.
-            if set(previous_cast) == set(opening) and len(opening) == 1:
+            if set(previous_cast) == set(opening):
                 stage["start_state"] = last
             else:
                 subject = "、".join(previous_cast) or "空镜"
@@ -66,7 +66,11 @@ def complete_handoffs(shots, script):
                         # choices. Only inherit the side, not that framing.
                         position = positions[name]
                         side = _side(position)
-                        current[name] = "画面" + side if side else position
+                        current[name] = (
+                            "画面" + side
+                            if side and re.search("肩线|前景|后景|近景|中景|远景", position)
+                            else position
+                        )
             stage["positions"] = current
         positions.update(current)
         scenes[key] = positions, props, stage.get("end_state") or "", cast

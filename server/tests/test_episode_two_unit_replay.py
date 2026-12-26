@@ -198,7 +198,9 @@ def test_auto_episode_binds_relay_and_character_before_composing(tmp_path, monke
         if model == "MiniMax H3":
             from server.app.h3_references import h3_image
 
-            assert "图1" in second["prompt"] and "图2为Lin" in second["prompt"]
+            assert "首帧严格承接<Picture 1>" in second["prompt"]
+            assert "<Subject 1> as <Picture 2>为Lin" in second["prompt"]
+            assert "<Subject 1> as <Picture 1>" not in second["prompt"]
             assert "GENERATION UNIT CONTRACT" not in second["prompt"]
             assert "images" not in second and second["seconds"] == "4"
             expected = [
