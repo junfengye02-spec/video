@@ -6,7 +6,6 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
 
 os.environ.setdefault("AUTH_HMAC_SECRET", "x" * 32)
 
@@ -67,11 +66,12 @@ def auth_redis():
 
 
 @pytest.fixture
-def auth_db():
+def auth_db(tmp_path):
+    # Background workers and registration share the database, not a transaction.
+    # A StaticPool connection lets worker teardown roll back a registration flush.
     engine = create_engine(
-        "sqlite+pysqlite:///:memory:",
+        f"sqlite+pysqlite:///{tmp_path / 'auth.sqlite3'}",
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
     with Session(engine, expire_on_commit=False) as db:
