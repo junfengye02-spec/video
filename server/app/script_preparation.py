@@ -1,14 +1,28 @@
 """Build the director's context independently of the immutable episode body."""
 
 
+from server.app.video_model_profiles import VideoModelProfile
+
+
 def director_context(
     visible: dict,
     opts: dict,
     position: int,
     context: str | None,
     max_unit_seconds: float | None = None,
+    profiles: list[VideoModelProfile] | None = None,
 ) -> dict:
+    capabilities = {
+        p.operation: p.model_dump(exclude_none=True, include={
+            "duration_mode", "fixed_duration_seconds", "min_duration_seconds",
+            "max_duration_seconds", "step_duration_seconds", "supported_duration_seconds",
+            "supports_start_frame", "supports_end_frame", "max_reference_images",
+            "supports_multi_shot_prompt", "supports_sequential_beats", "max_narrative_beats_per_unit",
+        })
+        for p in profiles or ()
+    }
     return {
+        **({"video_model": opts["video_model"], "video_capabilities": capabilities} if capabilities else {}),
         **visible,
         "style_lock": opts["style"],
         "episode": position + 1,
@@ -45,6 +59,9 @@ cleanup.marks 如有，是 [段号,类型,角色名或原文片段] 参考标注
 先列本集角色、scene 和 prop 资产。人物 id 始终一致，visual_lock 锁定外观服饰。镜头只引用用到的资产和角色，
 location、props 与资产 label 对应。首镜或换场 cut/false，同场接力 carry/true。
 每镜 beat 简洁，prompt 用 40–90 字写可拍摄的表演、景别、运镜、光线和动作落点，不重复整段设定。
+有 video_capabilities 时以各生成方式的参数为准，忽略模型名中的秒数。固定时长约束每次生成，单镜仍按自然节奏安排。
+允许多镜时，优先让同场连续短镜在单元时长内合拍，按动作或对白落点留出切分位置。禁止为填满时长重复动作、拖延或跨场拼接。
+图生视频可接力时为上个单元尾帧预留一个参考图位置，优先保留出镜角色各自造型，避免同单元堆叠过多造型与道具。
 时长按表演和语速分配，短动作不要硬拉长。duration_policy=director 自主安排，target 尽量贴近目标，strict 总秒数须等于 duration_seconds。
 """
 

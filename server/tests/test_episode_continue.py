@@ -176,3 +176,27 @@ def test_single_append_advances_while_original_plan_stays_failed(tmp_path):
         assert untouched["stage"] == "draft"
         assert added["stage"] == "review" and not added["error"]
         assert len(calls) == 2
+
+
+def test_draft_waits_for_explicit_episode_start(tmp_path):
+    from server.app.projects.episode_runs import RunInput, stage_run
+    from server.tests.test_api import TEST_USER
+
+    app = _v2_app(tmp_path)
+    with TestClient(app) as client:
+        db = app.state.test_db
+        run_id = stage_run(db, TEST_USER.id, RunInput(**payload()), draft=True, fingerprint="a" * 64).id
+        db.commit()
+        path = f"/api/episode-runs/{run_id}"
+        history = client.get("/api/episode-runs").json()["runs"]
+        assert history[0]["status"] == "draft" and not history[0]["project_ids"]
+        assert client.post(f"{path}/resume").status_code == 409
+        before = client.get(path).json()
+        assert before["status"] == "draft" and before["spent_units"] == before["held_units"] == 0
+        assert before["episodes"][0]["stage"] == "draft"
+        assert before["episodes"][0]["task_id"] is None
+        assert not client.get("/api/projects").json()["projects"]
+        start = f"{path}/episodes/start?append=true"
+        assert client.post(start, json={"positions": [0]}).status_code == 202
+        assert client.post(start, json={"positions": [0]}).status_code == 409
+        assert wait_run(client, run_id, {"review", "attention"})["status"] == "review"

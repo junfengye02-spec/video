@@ -188,15 +188,28 @@ def _response(db, run):
             **{k: v for k, v in row.details.items() if k != "script_context"},
             **({"provider_progress": readings.get(task.id, [])} if task and row.stage == "videos" else {}),
         })
-    selected_models = {
-        row.details.get("video_model") or run.options["video_model"]
-        for row in rows if row.stage != "draft"
-    }
     return {"id": run.id, "status": run.status, "episodes": episodes, "spent_units": spent,
             "held_units": held, "budget_units": run.options.get("budget_units"), "auto": run.options["auto"],
             "review_requests": run.options.get("review_requests", False),
-            "video_model": next(iter(selected_models)) if len(selected_models) == 1 else run.options["video_model"],
-            "created_at": run.created_at}
+            "video_model": run.options["video_model"], "created_at": run.created_at}
+
+
+def stage_run(db, owner_id, payload: RunInput, *, draft: bool, fingerprint: str):
+    """Reserve script and episode IDs. A draft has no work eligible for dispatch."""
+    run = EpisodeRun(id=uuid.uuid4().hex, owner_user_id=owner_id,
+                     idempotency_key=payload.idempotency_key, fingerprint=fingerprint,
+                     options={**payload.model_dump(exclude={"episodes", "idempotency_key"}),
+                              "auto_repair": payload.auto,
+                              "template_versions": current_versions(db)},
+                     status="draft" if draft else "running")
+    db.add(run)
+    db.flush()
+    for index, episode in enumerate(payload.episodes):
+        db.add(EpisodeItem(project_id=uuid.uuid4().hex, run_id=run.id,
+                           position=index, stage="queued" if episode.selected and not draft else "draft",
+                           title=episode.title, script=episode.script,
+                           details={"script_context": episode.context} if episode.context else {}))
+    return run
 
 
 def configure_episode_runs(app, worker, advance, preflight, restore_plan):
@@ -222,20 +235,8 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
         if run is None:
             if payload.auto:
                 preflight(db)
-            run = EpisodeRun(id=uuid.uuid4().hex, owner_user_id=current.id,
-                             idempotency_key=payload.idempotency_key, fingerprint=fingerprint,
-                             options={**payload.model_dump(exclude={"episodes", "idempotency_key"}),
-                                      "auto_repair": payload.auto,
-                                      "template_versions": current_versions(db)},
-                             status="running")
             try:
-                db.add(run)
-                db.flush()
-                for index, episode in enumerate(payload.episodes):
-                    db.add(EpisodeItem(project_id=uuid.uuid4().hex, run_id=run.id,
-                                       position=index, stage="queued" if episode.selected else "draft",
-                                       title=episode.title, script=episode.script,
-                                       details={"script_context": episode.context} if episode.context else {}))
+                run = stage_run(db, current.id, payload, draft=False, fingerprint=fingerprint)
                 db.commit()
             except IntegrityError:
                 db.rollback()
@@ -420,7 +421,9 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
             raise HTTPException(404, "Episode not found")
         # Existing clients may only continue a finished selection. Appending
         # explicitly targets drafts without resuming any paused or failed work.
-        allowed = {"running", "attention", "review", "requests", "paused", "complete"} if append else {"complete"}
+        allowed = {"draft", "complete"}
+        if append:
+            allowed.update({"running", "attention", "review", "requests", "paused"})
         if run.status not in allowed or any(row.stage != "draft" for row in episodes):
             raise HTTPException(409, "只能启动待制作的分集，请刷新后重试")
         preflight(db)
@@ -437,7 +440,7 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
             EpisodeRun.id == run_id, EpisodeRun.owner_user_id == current.id,
             EpisodeRun.status == run.status,
         )
-        if run.status == "complete":
+        if run.status in ("draft", "complete"):
             claim = claim.where(~select(EpisodeItem.project_id).where(
                 EpisodeItem.run_id == run_id, EpisodeItem.stage.not_in(("complete", "draft")),
             ).exists())
@@ -498,6 +501,8 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
     def control(run_id: str, action: Literal["pause", "resume", "cancel", "review", "auto", "confirm"],
                 current: Current, db: Database, expected_plans: list[str] | None = None):
         run = _owned(db, current.id, run_id, lock=True)
+        if run.status == "draft":
+            raise HTTPException(409, "请先选择分集开始制作")
         if run.status in ("complete", "cancelled"):
             raise HTTPException(409, "Batch is closed")
         if action == "confirm":

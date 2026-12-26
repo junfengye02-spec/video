@@ -9063,10 +9063,6 @@ def create_app(
 
     def advance_episode(db, run, row):
         pid, owner, opts = row.project_id, run.owner_user_id, run.options
-        # Retrying one episode with another model leaves the project default
-        # intact for unselected episodes and for future starts.
-        if row.details.get("video_model"):
-            opts = {**opts, "video_model": row.details["video_model"]}
         repo = ProjectRepository(db)
         if row.stage == "queued":
             if not repo.get_owned(pid, owner):
@@ -9147,13 +9143,15 @@ def create_app(
                     return
             visible = shared_bible(db, store, run.id, pid)
             # Read only the local duration contracts, before any provider call.
-            limits = [
-                maximum_duration_seconds(video_model_profile(opts["video_model"], op, db=db))
+            profiles = [
+                video_model_profile(opts["video_model"], op, db=db)
                 for op in ("text_to_video", "image_to_video")
             ]
+            limits = [maximum_duration_seconds(profile) for profile in profiles]
             context = director_context(
                 visible, opts, row.position, row.details.get("script_context"),
                 max_unit_seconds=min((limit for limit in limits if limit), default=None),
+                profiles=profiles,
             )
             plan = queue_storyboard(pid, project, store, db, settings, StoryboardPlanRequest(
                 prompt_profile="lianjing", prompt=row.script, project_type="single_video",

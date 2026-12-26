@@ -163,3 +163,27 @@ def test_muse_packs_six_quick_shots_and_times_the_last_line_without_resetting_ac
     text = compile_generation_unit_prompt(unit, shots)
     assert "10–12s" in text and "without a camera cut" not in text
     assert text.count("快走！") == 1 and "change of angle" in text
+
+
+def test_director_uses_fixed_profile_even_when_model_name_says_30s():
+    from server.app.video_catalog import H3_PER_CALL_MODEL
+    from server.app.video_model_profiles import OperationRule, VideoModelDurationConfiguration, video_model_profile
+
+    model = H3_PER_CALL_MODEL
+    cfg = VideoModelDurationConfiguration(
+        provider="newapi", model_id=model, version=2, call_duration_seconds=15,
+        operation_rules={"image_to_video": OperationRule(
+            call_duration_seconds=15, verification_status="verified",
+            supports_start_frame=True, max_reference_images=7,
+        )},
+    )
+    profiles = [video_model_profile(model, op, duration_configuration=cfg)
+                for op in ("text_to_video", "image_to_video")]
+    shared = director_context({}, dict(style="", duration_policy="director", duration_seconds=None,
+                                       video_model=model), 0, None, 15, profiles=profiles)
+    req = prepare_storyboard_request(title="夜", prompt="人物走进房间。", model="director",
+                                     script_ratio="9:16", shared_bible=shared)
+    system, user = json.loads(req.content)["messages"]
+    assert "忽略模型名中的秒数" in system["content"]
+    assert model in user["content"] and '"fixed_duration_seconds": 15' in user["content"]
+    assert '"max_reference_images": 7' in user["content"] and '"supports_start_frame": true' in user["content"]

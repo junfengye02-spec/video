@@ -257,7 +257,7 @@ export function ProjectsPage({
     (filter === "all" || (filter === "complete" && item.hasFinalRender)));
   const projectStatus = (r: RunSummary) =>
     r.status === "complete" && (r.completed_count ?? 0) < (r.episode_count ?? 0) ? "partial" : r.status;
-  const pending = (r: RunSummary) => ["attention","requests","review","paused","partial"].includes(projectStatus(r));
+  const pending = (r: RunSummary) => ["draft","attention","requests","review","paused","partial"].includes(projectStatus(r));
   const visibleRuns = runs.filter(r => (!films || (r.completed_count ?? 0) > 0) && matches(r.title) &&
     (filter === "all" || (filter === "pending" ? pending(r) : projectStatus(r) === filter)));
   const totals = [

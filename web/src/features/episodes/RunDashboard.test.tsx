@@ -220,3 +220,17 @@ it("does not offer a fresh request while an image charge is uncertain", () => {
   expect(screen.queryByText(/修复后继续|重试失败资产/)).toBeNull();
   expect(screen.getByRole("alert")).toHaveTextContent("供应商回执待确认");
 });
+
+it("leaves a new single episode draft idle until its own one-click action", async () => {
+  const initial = videoRun({stage:"draft", project_id:null, task_id:null, total:0, task_status:null});
+  initial.status = "draft";
+  const send = vi.spyOn(httpClient, "json").mockResolvedValue(videoRun({stage:"queued"}));
+  render(<RunDashboard id="r" initial={initial} />);
+  expect(screen.getByText("待制作 · 共 1 集")).toBeVisible();
+  expect(screen.queryByText(/选择集数|剩余 1 集|部分完成/)).toBeNull();
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", {name: "一键成片"}));
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledWith("/api/episode-runs/r/episodes/start?append=true", {method:"POST", body:{positions:[0]}});
+  await screen.findByText(/已加入 1 集/);
+});

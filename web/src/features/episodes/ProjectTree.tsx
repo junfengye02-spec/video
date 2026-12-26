@@ -85,7 +85,7 @@ function TreePanel({open, id, className, children}: {
 
 const primary: Record<string,string> = {
   requests:"核对视频", review:"审核方案", paused:"继续制作", running:"查看进度",
-  attention:"处理异常", partial:"继续制作", complete:"查看成片",
+  draft:"展开项目", attention:"处理异常", partial:"继续制作", complete:"查看成片",
 };
 export function ScriptProjectRow(props: {
   actions?: boolean;
