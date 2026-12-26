@@ -279,3 +279,19 @@ def test_retry_cannot_reverse_the_frozen_relay_policy(boundary, inherit):
             },
         )
     assert error.value.code == "generation_unit_snapshot_stale"
+
+
+def test_descriptive_reverse_links_consume_slots_only_when_images_exist():
+    from server.app.generation_unit_planner import _planning_assets
+
+    shots = [_shot(1, asset_ids=["explicit"])]
+    assets = [
+        dict(id="room", kind="scene", shot_ids=["s1"], reference_images=[]),
+        dict(id="letter", kind="prop", shot_ids=["s1"]),
+        dict(id="actor", kind="character", shot_ids=["s1"]),
+        dict(id="ring", kind="prop", required=True, shot_ids=["s1"]),
+    ]
+    refs = _planning_assets(shots, {"assets": assets}).refs
+    assert refs["s1"] == {"explicit", "actor", "ring"}
+    assets[0]["reference_images"] = ["room.png"]
+    assert _planning_assets(shots, {"assets": assets}).refs["s1"] == refs["s1"] | {"room"}

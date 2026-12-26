@@ -852,11 +852,17 @@ def _planning_assets(
         if not isinstance(asset, Mapping) or not asset.get("id"):
             continue
         aid = str(asset["id"]).strip()
+        if asset.get("kind") in {"scene", "prop"} and not asset.get("required"):
+            optional.add(aid)
+            # Older boards keep reverse links for text-only set and prop
+            # descriptions. With no image they use no attachment slot.
+            # Explicit shot selections, identities and required assets still
+            # reserve their slots even before the corresponding image exists.
+            if not asset.get("reference_images"):
+                continue
         for sid in asset.get("shot_ids") or []:
             if str(sid).strip() in refs:
                 refs[str(sid).strip()].add(aid)
-        if asset.get("kind") in {"scene", "prop"} and not asset.get("required"):
-            optional.add(aid)
         if asset.get("kind") == "character" and asset.get("character_id"):
             by_asset[aid] = (
                 str(asset["character_id"]).strip(),
