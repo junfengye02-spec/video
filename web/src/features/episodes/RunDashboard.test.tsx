@@ -185,3 +185,38 @@ it("offers single-episode start and keeps director recovery separate from starti
     {method:"POST",body:{retry_key:"original"}});
   await screen.findByText("重试规划并自动成片");
 });
+
+it("names the missing prop and only retries the affected asset batch", async () => {
+  const initial = videoRun({
+    stage:"images", task_status:"partial_failure", completed:22, total:23,
+    error:"寻人资料册未取得可用图片", asset_retry_key:"old-key",
+    asset_failures:[{label:"寻人资料册",reason:"未取得可用图片，原请求已由供应商结算",retryable:true}],
+  });
+  initial.status = "attention";
+  const send = vi.spyOn(httpClient,"json").mockResolvedValue(videoRun({stage:"images"}));
+  render(<RunDashboard id="r" initial={initial} />);
+  const row = screen.getByRole("button", {name:/夜车/});
+  expect(row).toHaveTextContent("22/23");
+  expect(row).toHaveTextContent("寻人资料册");
+  fireEvent.click(row);
+  expect(screen.getByText(/只补 1 张图，保留已完成的 22 张/)).toBeVisible();
+  expect(screen.queryByText("修复后继续")).toBeNull();
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", {name:"重试失败资产并继续成片"}));
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledWith("/api/episode-runs/r/episodes/pid/retry-assets",
+    {method:"POST",body:{retry_key:"old-key"}});
+  await screen.findByText("暂停制作");
+});
+
+it("does not offer a fresh request while an image charge is uncertain", () => {
+  const initial = videoRun({
+    stage:"images", task_status:"failed", error:"回执待确认",
+    asset_failures:[{label:"道具",reason:"供应商回执待确认",retryable:false}],
+  });
+  initial.status = "attention";
+  render(<RunDashboard id="r" initial={initial} />);
+  fireEvent.click(screen.getByRole("button",{name:/夜车/}));
+  expect(screen.queryByText(/修复后继续|重试失败资产/)).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent("供应商回执待确认");
+});

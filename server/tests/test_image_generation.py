@@ -842,3 +842,23 @@ def test_grok_image_quote_uses_model_quality_and_url_results():
     assert payload["size"] == "720x1280"
     assert payload["response_format"] == "url"
     assert "quality" not in payload
+
+
+def test_surplus_candidates_stop_at_requested_count_and_skip_bad_data(caplog):
+    good = {"b64_json": PNG_BASE64}
+    response = httpx.Response(200, json={"data": [
+        {"b64_json": "secret_bad_image"}, good, good,
+        {"url": "https://example.com/unused?secret=1"},
+    ]})
+    class NeverDownload:
+        def download_image_content(self, *args, **kwargs):
+            pytest.fail("Surplus image must not be fetched")
+
+    assert _parse_image_payload(response, 1, image_client=NeverDownload()) == [
+        (base64.b64decode(PNG_BASE64), ".png")
+    ]
+    assert "secret_bad_image" not in caplog.text and "image candidate rejected" in caplog.text
+    assert len(_parse_image_payload(httpx.Response(200, json={"data": [good, good]}),
+                                    1, allow_variants=True)) == 2
+    with pytest.raises(ValueError):
+        _parse_image_payload(httpx.Response(200, json={"data": [good, {}]}), 2)

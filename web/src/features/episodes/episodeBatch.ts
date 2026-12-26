@@ -17,6 +17,8 @@ export interface EpisodeProgress {
   retryable_video?: boolean;
   video_retry_key?: string;
   plan_retry_key?: string;
+  asset_retry_key?: string;
+  asset_failures?: {label: string; reason: string; retryable: boolean}[];
   provider_progress?: { position: number; progress: number }[];
   cleanup_status?: "complete" | "fallback" | "pending" | "awaiting_payment";
   reused_assets?: string[]; waiting_assets?: string[];
@@ -56,6 +58,9 @@ export const batches = {
   recheck: (id: string, project: string) =>
     httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/recheck",
       { method: "POST" }),
+  retryAssets: (id: string, project: string, key: string) =>
+    httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/retry-assets",
+      { method: "POST", body: { retry_key: key } }),
   retryPlan: (id: string, project: string, key: string) =>
     httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/retry-plan",
       { method: "POST", body: { retry_key: key } }),

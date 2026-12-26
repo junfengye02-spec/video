@@ -24,6 +24,7 @@ from server.app.lianjing import require_versions
 from server.app.lianjing.versions import current_versions, using_templates
 from server.app.models import CredentialFreeRequest
 from server.app.projects.episode_export import export_episodes
+from server.app.projects import asset_retry
 from server.app.projects.models import EpisodeItem, EpisodeRun
 from server.app.projects.shared_assets import previous_episode_tail
 from server.app.projects.video_wait import (
@@ -155,6 +156,14 @@ def _response(db, run):
         if task and task.project_id != row.project_id:
             task = None
         recovery = {}
+        error = row.error
+        if row.stage == "images" and row.error and task:
+            recovery = asset_retry.describe(db, task)
+            if run.status not in ("attention", "running"):
+                recovery.pop("asset_retry_key", None)
+            if recovery.get("asset_failures"):
+                failures = recovery["asset_failures"]
+                error = f"「{failures[0]['label']}」{failures[0]['reason']}" if len(failures) == 1 else f"{len(failures)} 张参考图未完成"
         if row.stage == "planning" and row.error and run.status in ("attention", "running"):
             _, key = _plan_retry(db, task)
             if key:
@@ -171,7 +180,7 @@ def _response(db, run):
                 "视频生成失败，已确认失败单元未扣费，可单独重试。"
                 if recovery.get("retryable_video") else
                 "分镜规划未返回可用结果，本次规划未扣费。可沿用原剧本和模型重试。"
-                if recovery.get("plan_retry_key") else row.error
+                if recovery.get("plan_retry_key") else error
             ), "task_id": row.task_id,
             **recovery,
             "completed": task.completed_items if task else 0, "total": task.total_items if task else 0,
@@ -329,6 +338,25 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
         run.status = "running"
         restore_plan(db, row, item.input_snapshot)
         db.commit()
+        worker.notify()
+        wake.set()
+        return _response(db, run)
+
+    @app.post("/api/episode-runs/{run_id}/episodes/{project_id}/retry-assets", status_code=202)
+    def retry_assets(run_id: str, project_id: str, payload: EpisodeRetry, current: Current, db: Database):
+        run = _owned(db, current.id, run_id, lock=True)
+        row = db.scalar(_items(run_id).where(EpisodeItem.project_id == project_id).with_for_update())
+        if not row:
+            raise HTTPException(404, "Episode not found")
+        if run.status not in ("running", "attention") or row.stage != "images" or not row.error:
+            raise HTTPException(409, "本集当前没有可重试的参考图")
+        preflight(db)
+        try:
+            asset_retry.recover(db, app.state.store, run, row, key=payload.retry_key)
+            db.commit()
+        except HTTPException:
+            db.rollback()
+            raise
         worker.notify()
         wake.set()
         return _response(db, run)

@@ -303,7 +303,7 @@ def run_manage(
                 args,
                 db,
                 None,
-                media_store=WorkbenchStore(projects_root=projects_root),
+                media_store=WorkbenchStore(projects_root=projects_root, recover_on_startup=False),
             )
     if args.command == "reconcile-billing":
         from server.app.provider.newapi import NewApiClient
@@ -319,7 +319,7 @@ def run_manage(
                     None,
                     billing_client=client,
                     billing_settings=settings,
-                    media_store=WorkbenchStore(projects_root=DEFAULT_PROJECTS_ROOT),
+                    media_store=WorkbenchStore(projects_root=DEFAULT_PROJECTS_ROOT, recover_on_startup=False),
                 )
         finally:
             client.close()

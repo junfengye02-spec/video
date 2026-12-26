@@ -16,6 +16,13 @@ const cleanupLabels: Record<NonNullable<EpisodeProgress["cleanup_status"]>, stri
   awaiting_payment: "AI 清洗未完成支付，已按规则继续",
 };
 
+function episodeError(episode: EpisodeProgress) {
+  if (episode.plan_retry_key) return "规划失败，可重试";
+  const failed = episode.asset_failures;
+  if (failed?.length === 1) return `缺少参考图 · ${failed[0].label}`;
+  return episode.error;
+}
+
 function episodeName(title: string) {
   return title.trim()
     .replace(/^第\s*[0-9一二三四五六七八九十百零〇两]+\s*集\s*[·：:—-]?\s*/, "")
@@ -126,8 +133,8 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
       setStatusNotice(paused ? `已加入 ${positions.length} 集，恢复制作后启动。` : `已加入 ${positions.length} 集，按项目设置自动推进。`);
     });
   }
-  const recoveryPending = run.episodes.some(e => e.provider_wait || e.retryable_video || e.plan_retry_key);
-  const canResume = !recoveryPending || run.episodes.some(e => e.error && !e.provider_wait && !e.retryable_video && !e.plan_retry_key);
+  const recoveryPending = run.episodes.some(e => e.provider_wait || e.retryable_video || e.plan_retry_key || e.asset_failures?.length);
+  const canResume = !recoveryPending || run.episodes.some(e => e.error && !e.provider_wait && !e.retryable_video && !e.plan_retry_key && !e.asset_failures?.length);
 
   const pendingEntries = run.episodes
     .map((episode, index) => ({ episode, index }))
@@ -328,12 +335,14 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
             <ScriptEpisodeRow number={i + 1} title={episode.title}
               taskStatus={episode.task_status} providerProgress={episode.provider_progress} providerWait={episode.provider_wait}
               status={episode.error ? "attention" : episode.priority ? "优先排队" : episode.stage} completed={episode.completed}
-              total={episode.total} seconds={episode.timeline_seconds} shots={episode.shots} error={episode.plan_retry_key ? "规划失败，可重试" : episode.error}>
+              total={episode.total} seconds={episode.timeline_seconds} shots={episode.shots} error={episodeError(episode)}>
               {!assetsOnly && !closed && episode.plan_retry_key && episode.project_id &&
                 <Button disabled={busy} onClick={() => void perform(() =>
                   batches.retryPlan(run.id, episode.project_id!, episode.plan_retry_key!))}>
                   {oneClick ? "重试规划并自动成片" : "重试规划"}
                 </Button>}
+              {!assetsOnly && <AssetRecovery episode={episode} busy={busy} oneClick={oneClick}
+                retry={(pid, key) => void perform(() => batches.retryAssets(run.id, pid, key))} />}
               {!assetsOnly && !closed && <VideoRecovery episode={episode} status={run.status} busy={busy}
                 recheck={pid => void perform(() => batches.recheck(run.id, pid),
                   () => setStatusNotice(`第 ${i + 1} 集已查询，请查看最新状态。`))}
@@ -499,6 +508,32 @@ function ContinueEpisodes({ drafts, episodes, busy, paused, onClose, start }: {
   </section>;
 }
 
+
+function AssetRecovery({ episode, busy, oneClick, retry }: {
+  episode: EpisodeProgress; busy: boolean; oneClick: boolean; retry: (pid: string, key: string) => void;
+}) {
+  const { project_id: pid, asset_failures: failures, asset_retry_key: key } = episode;
+  if (episode.stage !== "images") return null;
+  if (!episode.error && ["failed", "partial_failure"].includes(episode.task_status ?? "")) {
+    return <small role="status" className={runStyles.helperNote}>正在核对出图回执，已完成的参考图会保留。</small>;
+  }
+  if (!failures?.length) return null;
+  const count = failures.filter(f => f.retryable).length;
+  return <div className={runStyles.assetRecovery}>
+    <div className={runStyles.assetDetails} role="alert">
+      {failures.map((failure, index) => <div key={index}>
+        <strong>{failure.label}</strong> · {failure.reason}
+        {failure.retryable && "，本次未从钱包扣费"}
+      </div>)}
+      {key && <small className={runStyles.helperNote}>
+        只补 {count} 张图，保留已完成的 {episode.completed} 张。
+        {oneClick ? "补齐后会自动生成视频并合成，按实际用量计费。" : "补齐后沿用原审核设置，按实际用量计费。"}
+      </small>}
+    </div>
+    {pid && key && <Button variant="primary" disabled={busy} icon={<RefreshCw size={14} />}
+      onClick={() => retry(pid, key)}>{oneClick ? "重试失败资产并继续成片" : "重试失败资产"}</Button>}
+  </div>;
+}
 
 function VideoRecovery({ episode, status, busy, recheck, retry }: {
   episode: EpisodeProgress; status: string; busy: boolean;

@@ -7,6 +7,7 @@ import logging
 import queue
 import re
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from collections.abc import Callable, Mapping
@@ -167,6 +168,7 @@ from server.app.script_cleanup_settings import router as script_cleanup_router
 from server.app.script_preparation import director_context
 from server.app.projects.shared_assets import bind_previous_episode_tail, shared_bible, reuse_references
 from server.app.projects.models import EpisodeItem, EpisodeRun
+from server.app.projects import asset_retry
 from server.app.storyboard_generator import (
     generate_short_drama_storyboard_billed as generate_short_drama_storyboard,
     merge_revised_storyboard,
@@ -3578,13 +3580,18 @@ def _lock_owned_project_after_parse(
 
 
 def _require_project_available(request: Request, project_id: str) -> None:
-    try:
-        request.app.state.store.assert_project_available(project_id)
-    except ProjectRecoveryRequired as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Project is unavailable pending recovery",
-        ) from exc
+    # GET may acquire the read lock just after publication commits and
+    # before the journal is removed. Never bypass a persistent recovery guard.
+    delays = (0.0, 0.025, 0.075, 0.15) if request.method == "GET" else (0.0,)
+    for delay in delays:
+        if delay:
+            time.sleep(delay)
+        try:
+            request.app.state.store.assert_project_available(project_id)
+            return
+        except (ProjectRecoveryRequired, FileNotFoundError):
+            continue
+    raise HTTPException(status_code=503, detail="Project is unavailable pending recovery")
 
 
 @contextmanager
@@ -9071,6 +9078,9 @@ def create_app(
             if not task or task.project_id != pid or task.owner_user_id != owner:
                 raise HTTPException(409, "任务与剧集不匹配")
             if task.status in {"failed", "partial_failure", "cancelled", "awaiting_payment"}:
+                if row.stage == "images" and task.status in {"failed", "partial_failure"}:
+                    asset_retry.recover(db, store, run, row)
+                    return
                 if row.stage == "review":
                     store.assert_project_available(pid)
                     _, workflow = _creative_workflow_state(store, pid)

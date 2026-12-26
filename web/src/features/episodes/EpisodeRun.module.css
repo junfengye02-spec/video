@@ -263,6 +263,23 @@
   border-top: 1px solid var(--color-line);
 }
 
+.assetRecovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.assetDetails {
+  flex: 1 1 280px;
+  min-width: 0;
+  font-size: 0.8125rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
 .issuesList {
   display: grid;
   gap: 4px;

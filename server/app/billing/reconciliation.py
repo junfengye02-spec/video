@@ -335,7 +335,7 @@ def reconcile_job_now(
     claim: FencedReconciliationClaim | None = None,
 ) -> Literal["pending", "completed"]:
     settings = settings or get_settings()
-    media_store = media_store or WorkbenchStore(projects_root=DEFAULT_PROJECTS_ROOT)
+    media_store = media_store or WorkbenchStore(projects_root=DEFAULT_PROJECTS_ROOT, recover_on_startup=False)
     snapshot = _snapshot_job(db, job_id)
     recovered_sync = False
     if snapshot.provider_reference_id is None:
@@ -655,7 +655,7 @@ def resume_reconcile_publish_job(
 ) -> Literal["pending", "completed"]:
     settings = settings or get_settings()
     media_store = media_store or WorkbenchStore(
-        projects_root=DEFAULT_PROJECTS_ROOT
+        projects_root=DEFAULT_PROJECTS_ROOT, recover_on_startup=False
     )
     claim = claim or claim_reconciliation(
         db,
@@ -761,7 +761,7 @@ def reconcile_due_jobs(
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("reconciliation limit must be between 1 and 100")
     settings = settings or get_settings()
-    media_store = media_store or WorkbenchStore(projects_root=DEFAULT_PROJECTS_ROOT)
+    media_store = media_store or WorkbenchStore(projects_root=DEFAULT_PROJECTS_ROOT, recover_on_startup=False)
     _expire_non_network_work(db, now, settings, media_store)
     _ensure_reconciliations(db, limit)
 

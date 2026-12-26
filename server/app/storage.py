@@ -198,10 +198,13 @@ class ProjectRecoveryRequired(RuntimeError):
 
 
 class WorkbenchStore:
-    def __init__(self, projects_root: Path, db_path: Path | None = None):
+    def __init__(self, projects_root: Path, db_path: Path | None = None, *, recover_on_startup: bool = True):
         self.projects_root = Path(projects_root)
         self.projects_root.mkdir(parents=True, exist_ok=True)
-        self._recover_interrupted_mutations()
+        # Only the owning app may restore journals at startup. A billing
+        # client can be created while another worker is publishing an asset.
+        if recover_on_startup:
+            self._recover_interrupted_mutations()
 
     def create_project(self, title: str, mode: str, project_type: str = "single_video") -> Project:
         now = _utc_now()

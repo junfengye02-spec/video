@@ -229,3 +229,45 @@ def test_hidden_video_collision_preserves_existing_artifact(tmp_path, monkeypatc
 
     assert artifact.path.read_bytes() == b"original"
     assert store.exists(artifact.locator, sha256=digest)
+
+
+def test_billing_store_never_restores_live_image_publication(tmp_path):
+    root = tmp_path / "projects"
+    owner = WorkbenchStore(root)
+    pid = uuid.uuid4().hex
+    owner._ensure_project_dirs(pid)
+    file = owner.artifact_dir(pid) / "series_bible.json"
+    file.write_bytes(b"before")
+    journal = owner.begin_project_mutation(
+        pid, operation="publish_resource_image_task", changed_paths=["artifacts/series_bible.json"]
+    )
+    file.write_bytes(b"asset added")
+    WorkbenchStore(root, recover_on_startup=False)
+    assert file.read_bytes() == b"asset added"
+    with pytest.raises(storage.ProjectRecoveryRequired):
+        owner.assert_project_available(pid)
+    journal.complete()
+    owner.assert_project_available(pid)
+    assert file.read_bytes() == b"asset added"
+
+
+def test_project_read_waits_for_transient_cleanup_but_never_bypasses_quarantine(monkeypatch):
+    from fastapi import HTTPException
+    from server.app import main
+
+    attempts = []
+
+    def check(pid):
+        attempts.append(pid)
+        if len(attempts) != 2:
+            raise storage.ProjectRecoveryRequired()
+
+    request = SimpleNamespace(method="GET", app=SimpleNamespace(
+        state=SimpleNamespace(store=SimpleNamespace(assert_project_available=check))
+    ))
+    monkeypatch.setattr(main.time, "sleep", lambda _: None)
+    main._require_project_available(request, "p")
+    assert len(attempts) == 2
+    with pytest.raises(HTTPException) as blocked:
+        main._require_project_available(request, "p")
+    assert blocked.value.status_code == 503

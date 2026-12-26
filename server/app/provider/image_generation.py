@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import logging
 from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
@@ -20,10 +21,11 @@ from server.app.billing.execution import (
 from server.app.billing.models import GenerationJob
 from server.app.image_canvas import image_canvas
 from server.app.media_files import MAX_IMAGE_BYTES, media_download_url
-from server.app.provider.newapi import PreparedNewApiRequest
+from server.app.provider.newapi import NewApiError, PreparedNewApiRequest
 from server.app.storage import WorkbenchStore
 
 
+_log = logging.getLogger(__name__)
 _GROK_MODELS = frozenset({"grok-imagine-image", "grok-imagine-image-quality"})
 _MAX_IMAGE_RESULTS = 10
 
@@ -62,6 +64,10 @@ def prepare_image_generation_request(
     )
 
 
+class _ImagePayloadError(ValueError):
+    """Only constant diagnostic codes are allowed, never response data."""
+
+
 def _parse_image_payload(
     response,
     expected_count: int,
@@ -70,62 +76,74 @@ def _parse_image_payload(
     allow_variants: bool = False,
 ) -> list[tuple[bytes, str]]:
     try:
-        payload = response.json()
-        items = payload["data"]
-    except Exception:
-        raise ValueError("image provider returned an invalid result") from None
-    if not isinstance(items, list) or len(items) < expected_count:
-        raise ValueError("image provider returned an invalid result")
-    if not allow_variants and len(items) != expected_count:
-        raise ValueError("image provider returned an invalid result")
-    parsed: list[tuple[bytes, str]] = []
-    # Grok may deliver multiple candidates for one billed task. Apply the same
-    # aggregate bound as for explicit batch requests before fetching any URLs.
-    for item in items[:_MAX_IMAGE_RESULTS]:
-        if not isinstance(item, dict):
-            raise ValueError("image provider returned an invalid result")
-        encoded = item.get("b64_json")
-        image_url = item.get("url")
-        if isinstance(encoded, str):
-            if encoded.startswith("data:"):
-                try:
-                    header, encoded = encoded.split(",", 1)
-                except ValueError:
-                    raise ValueError(
-                        "image provider returned an invalid result"
-                    ) from None
-                if header.lower() not in {
-                    "data:image/png;base64",
-                    "data:image/jpeg;base64",
-                    "data:image/webp;base64",
-                }:
-                    raise ValueError("image provider returned an invalid result")
-            try:
-                content = base64.b64decode(encoded, validate=True)
-            except (binascii.Error, ValueError):
-                raise ValueError("image provider returned an invalid result") from None
-        elif isinstance(image_url, str):
-            downloader = getattr(image_client, "download_image_content", None)
-            if not callable(downloader):
-                raise ValueError("image provider returned an invalid result")
-            content = downloader(image_url, max_bytes=MAX_IMAGE_BYTES)
-        else:
-            raise ValueError("image provider returned an invalid result")
-        if not isinstance(content, bytes):
-            raise ValueError("image provider returned an invalid result")
-        if not content or len(content) > MAX_IMAGE_BYTES:
-            raise ValueError("image provider returned an invalid result")
+        items = response.json()["data"]
+    except (ValueError, TypeError, KeyError):
+        raise _ImagePayloadError("invalid_envelope") from None
+    if not 1 <= expected_count <= _MAX_IMAGE_RESULTS or not isinstance(items, list) or len(items) < expected_count:
+        raise _ImagePayloadError("missing_candidates")
+    # Some gateways return several candidates for n=1. Validate only as
+    # many as needed and never publish or download surplus results.
+    parsed = []
+    for index, item in enumerate(items[:_MAX_IMAGE_RESULTS]):
         try:
-            with Image.open(BytesIO(content)) as image:
-                image.verify()
-                image_format = image.format
-        except Exception:
-            raise ValueError("image provider returned an invalid result") from None
-        suffix = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}.get(image_format)
-        if suffix is None:
-            raise ValueError("image provider returned an unsupported image")
-        parsed.append((content, suffix))
+            parsed.append(_parse_candidate(item, image_client))
+        except (ValueError, NewApiError) as exc:
+            _log.warning(
+                "image candidate rejected index=%d returned=%d expected=%d error=%s",
+                index, len(items), expected_count, str(exc) if isinstance(exc, _ImagePayloadError) else type(exc).__name__,
+            )
+            continue
+        if not allow_variants and len(parsed) == expected_count:
+            break
+    if len(parsed) < expected_count:
+        raise _ImagePayloadError("insufficient_usable_images")
+    if len(items) != expected_count:
+        _log.info("image candidates returned=%d expected=%d used=%d", len(items), expected_count, len(parsed))
     return parsed
+
+
+def _parse_candidate(item, image_client) -> tuple[bytes, str]:
+    if not isinstance(item, dict):
+        raise _ImagePayloadError("not_object")
+    encoded = item.get("b64_json")
+    image_url = item.get("url")
+    if isinstance(encoded, str) and encoded:
+        if encoded.startswith("data:"):
+            try:
+                header, encoded = encoded.split(",", 1)
+            except ValueError:
+                raise _ImagePayloadError("bad_data_uri") from None
+            if header.lower() not in {
+                "data:image/png;base64",
+                "data:image/jpeg;base64",
+                "data:image/webp;base64",
+            }:
+                raise _ImagePayloadError("unsupported_data_uri_type")
+        try:
+            content = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            raise _ImagePayloadError("bad_base64") from None
+    elif isinstance(image_url, str):
+        downloader = getattr(image_client, "download_image_content", None)
+        if not callable(downloader):
+            raise _ImagePayloadError("download_unavailable")
+        content = downloader(image_url, max_bytes=MAX_IMAGE_BYTES)
+    else:
+        raise _ImagePayloadError("missing_image_field")
+    if not isinstance(content, bytes):
+        raise _ImagePayloadError("non_binary_download")
+    if not content or len(content) > MAX_IMAGE_BYTES:
+        raise _ImagePayloadError("empty_or_oversize")
+    try:
+        with Image.open(BytesIO(content)) as image:
+            image.verify()
+            image_format = image.format
+    except Exception:
+        raise _ImagePayloadError("image_verify_failed") from None
+    suffix = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}.get(image_format)
+    if suffix is None:
+        raise _ImagePayloadError("unsupported_image_type")
+    return content, suffix
 
 
 def generate_billed_project_image(
@@ -200,27 +218,39 @@ def generate_billed_project_image(
         context = retry_payment_required_quote(job_id=billing_job_id, now=now, **call)
 
     def persist_hidden(job_id, response):
-        images = _parse_image_payload(
-            response, count, image_client=newapi, allow_variants=allow_variants
-        )
-        paths = [
-            media_store.write_generated_image(
+        stage = "parse"
+        try:
+            images = _parse_image_payload(
+                response, count, image_client=newapi, allow_variants=allow_variants
+            )
+            stage = "write"
+            paths = [
+                media_store.write_generated_image(
+                    project_id=project_id,
+                    job_id=job_id,
+                    index=index,
+                    suffix=suffix,
+                    content=content,
+                )
+                for index, (content, suffix) in enumerate(images)
+            ]
+            stage = "stage"
+            artifact = media_store.stage_sync_result(
                 project_id=project_id,
                 job_id=job_id,
-                index=index,
-                suffix=suffix,
-                content=content,
+                operation="image_generation",
+                capability="image",
+                source_reference=context.execution.reference_id,
+                content=response.content,
             )
-            for index, (content, suffix) in enumerate(images)
-        ]
-        artifact = media_store.stage_sync_result(
-            project_id=project_id,
-            job_id=job_id,
-            operation="image_generation",
-            capability="image",
-            source_reference=context.execution.reference_id,
-            content=response.content,
-        )
+        except Exception as exc:
+            # Do not log the response body, prompt, signed URLs or exception text.
+            _log.warning(
+                "image result failed job=%s stage=%s error=%s bytes=%d expected=%d",
+                job_id, stage, str(exc) if isinstance(exc, _ImagePayloadError) else type(exc).__name__,
+                len(response.content), count,
+            )
+            raise
         return StagedProviderResult(
             locator=artifact.locator,
             sha256=artifact.sha256,

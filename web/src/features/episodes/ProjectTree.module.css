@@ -244,7 +244,7 @@
   font-size: var(--text-caption-size);
 }
 .episodeError {
-  display: inline-flex;
+  display: block;
   max-width: 220px;
   min-width: 0;
   align-items: center;
@@ -254,6 +254,11 @@
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.episodeError > svg {
+  display: inline;
+  margin-right: 4px;
+  vertical-align: -1px;
 }
 .episodeChildren {
   position: relative;
@@ -278,7 +283,7 @@
   .episodeTrigger { grid-template-columns: 16px 28px minmax(0, 1fr) auto; gap: var(--space-2); padding: var(--space-2) 6px; }
   .episodeMain { flex-direction: column; align-items: flex-start; gap: 2px; }
   .episodeTitle { width: 100%; }
-  .episodeMeta { flex-wrap: wrap; gap: 6px; }
+  .episodeMeta { max-width: 100%; flex-wrap: wrap; gap: 6px; }
   .episodeProgress { grid-column: 3 / -1; justify-content: flex-start; }
   .episodeProgress:has(.progressEmpty) { display: none; }
   .episodeError { max-width: 100%; }
@@ -317,7 +322,7 @@
   .projectRow[data-actions=true] .projectTrigger { grid-template-columns: 16px minmax(0,1fr); gap: 5px; padding: 12px 4px 12px 10px; }
   .projectRow[data-actions=true] :is(.projectIcon, .projectUpdated, .progressTrack) { display:none; }
   .projectRow[data-actions=true] .projectMain { grid-column: 2; }
-  .projectRow[data-actions=true] .statusBadge { grid-area: 2 / 2; justify-self:start; padding: 0; }
+  .projectRow[data-actions=true] .projectTrigger > .statusBadge { grid-area: 2 / 2; justify-self:start; padding: 0; }
   .projectRow[data-actions=true] .projectProgress { grid-area: 2 / 2; justify-self:end; }
   .quick { font-size: 12px; white-space: nowrap; }
 }

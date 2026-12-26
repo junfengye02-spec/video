@@ -78,7 +78,7 @@ export function EpisodeRow({ episode: e, editable, busy, regroup }: {
   ].filter(Boolean).join(" · ");
 
   return <section className={runStyles.row}>
-    {e.error && <div className={styles.alert} role="alert">
+    {e.error && !e.asset_failures?.length && <div className={styles.alert} role="alert">
       <AlertCircle size={14} aria-hidden />
       <span>{e.error}</span>
     </div>}

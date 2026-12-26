@@ -108,7 +108,7 @@ def main() -> int:
         session_factory=SessionLocal,
         client=NewApiClient(settings),
         settings=settings,
-        media_store=WorkbenchStore(projects_root=DEFAULT_PROJECTS_ROOT),
+        media_store=WorkbenchStore(projects_root=DEFAULT_PROJECTS_ROOT, recover_on_startup=False),
     )
 
 
