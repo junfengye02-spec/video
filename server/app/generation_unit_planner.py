@@ -5,9 +5,22 @@ import json
 import math
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, Literal
 
+from server.app.generation_units.continuity import (
+    independent_opening,
+    opening_asset_id,
+    should_inherit_tail,
+)
+from server.app.video_catalog import (
+    H3_PER_CALL_MODEL,
+    H3_SHORT_REFERENCE_LIMIT,
+    H3_VIDEO_MODEL,
+    LUMEN_H3_STITCH,
+    MUSE_VIDEO_MODEL,
+)
 from server.app.video_generation_adaptation import (
     GenerateAdaptation,
     VideoGenerationAdaptationRequest,
@@ -147,7 +160,9 @@ def build_generation_plan(
     seen_scenes = set()
     for shot in shots:
         key = (shot.get("episode_number"), shot.get("scene_id"))
-        if key in seen_scenes or shot.get("predecessor_shot_id"):
+        if not independent_opening(shot) and (
+            key in seen_scenes or shot.get("predecessor_shot_id")
+        ):
             relay_starts.add(str(shot["id"]))
         seen_scenes.add(key)
     runs = _pending_runs(pending, original_positions)
@@ -238,11 +253,15 @@ def build_generation_plan(
         ),
     )
     issues.extend(_link_predecessors(units, shots_by_id, director=director))
-    generation_segments = sorted(
+    _validate_exact_coverage(
         [
-            *(segment for unit in protected for segment in unit.prompt_segments),
-            *planned_segments,
+            *(segment.id for unit in protected for segment in unit.prompt_segments),
+            *(segment.id for segment in planned_segments),
         ],
+        units,
+    )
+    generation_segments = sorted(
+        (segment for unit in units for segment in unit.prompt_segments),
         key=lambda segment: (
             positions[segment.source_shot_id],
             segment.segment_index,
@@ -250,12 +269,12 @@ def build_generation_plan(
             segment.id,
         ),
     )
-    _validate_exact_coverage(
-        [segment.id for segment in generation_segments],
-        units,
-    )
     for unit in planned:
-        issues.extend(_profile_issues(unit, director=director))
+        issues.extend(_profile_issues(
+            unit,
+            director=director,
+            inherits_tail=should_inherit_tail(unit, shots_by_id[unit.source_shot_ids[0]]),
+        ))
         if active_merges.intersection(unit.source_shot_ids[:-1]):
             unit.group_reason = "按手动分界合拍。" + unit.group_reason
 
@@ -737,6 +756,7 @@ def _link_predecessors(
     issues: list[GenerationPlanIssue] = []
     by_scene: dict[tuple[int | None, str | None], str] = {}
     by_shot: dict[tuple[int | None, str], str] = {}
+    previous_states: dict[str, str] = {}
     for index, unit in enumerate(units):
         shot = shots_by_id[unit.source_shot_ids[0]]
         episode = shot.get("episode_number")
@@ -766,8 +786,24 @@ def _link_predecessors(
                 if shots_by_id[previous.shot_ids[0]].get("episode_number") == episode:
                     predecessor = previous.id
         unit.predecessor_unit_id = predecessor
-        if predecessor and unit.group_reason and unit.status == "planned":
-            unit.group_reason = "承接前序采用尾帧。" + unit.group_reason
+        if predecessor and unit.status == "planned":
+            if should_inherit_tail(unit, shot):
+                reason = "承接前序采用尾帧。"
+            else:
+                reason = "等前序完成，独立构图，不引用前序尾帧。"
+            unit.group_reason = reason + unit.group_reason
+            first = unit.prompt_segments[0]
+            if (
+                predecessor in previous_states
+                and first.start_state.startswith("Established state before ")
+                and _continuity_value(shot, "boundary") != "scene_first_shot"
+            ):
+                unit.prompt_segments[0] = first.model_copy(
+                    update={"start_state": previous_states[predecessor]}
+                )
+        end_state = unit.prompt_segments[-1].end_state
+        if end_state and not end_state.startswith("Established state after "):
+            previous_states[unit.id] = end_state
         by_scene[key] = unit.id
         for shot_id in unit.source_shot_ids:
             by_shot[episode, shot_id] = unit.id
@@ -793,30 +829,42 @@ def _pending_runs(
     return runs
 
 
-def _character_looks(
+@dataclass
+class _PlanningAssets:
+    looks: dict[str, list[tuple[str, str]]]
+    refs: dict[str, set[str]]
+    optional: set[str]
+
+
+def _planning_assets(
     shots: Sequence[Mapping[str, Any]],
     series_bible: Mapping[str, Any] | None,
-) -> dict[str, list[tuple[str, str]]]:
-    """Match the provider's union of forward and reverse asset links."""
-    links: dict[str, set[str]] = {}
-    for shot in shots:
-        for ref in shot.get("asset_ids") or []:
-            links.setdefault(str(ref).strip(), set()).add(str(shot["id"]))
-
+) -> _PlanningAssets:
+    """Resolve forward and reverse links exactly once for all candidate groups."""
+    refs = {
+        str(shot["id"]): {str(ref).strip() for ref in shot.get("asset_ids") or []}
+        for shot in shots
+    }
     looks: dict[str, list[tuple[str, str]]] = {}
+    by_asset: dict[str, tuple[str, str]] = {}
+    optional: set[str] = set()
     for asset in (series_bible or {}).get("assets") or []:
-        if not isinstance(asset, Mapping) or asset.get("kind") != "character":
+        if not isinstance(asset, Mapping) or not asset.get("id"):
             continue
-        character = str(asset.get("character_id") or "").strip()
-        asset_id = str(asset.get("id") or "").strip()
-        if not character or not asset_id:
-            continue
-        look = str(asset.get("look_id") or "").strip()
-        shot_ids = {str(raw).strip() for raw in asset.get("shot_ids") or []}
-        shot_ids.update(links.get(asset_id, ()))
-        for shot_id in shot_ids:
-            looks.setdefault(shot_id, []).append((character, look))
-    return looks
+        aid = str(asset["id"]).strip()
+        for sid in asset.get("shot_ids") or []:
+            if str(sid).strip() in refs:
+                refs[str(sid).strip()].add(aid)
+        if asset.get("kind") in {"scene", "prop"} and not asset.get("required"):
+            optional.add(aid)
+        if asset.get("kind") == "character" and asset.get("character_id"):
+            by_asset[aid] = (
+                str(asset["character_id"]).strip(),
+                str(asset.get("look_id") or "").strip(),
+            )
+    for sid, aids in refs.items():
+        looks[sid] = [by_asset[aid] for aid in sorted(aids) if aid in by_asset]
+    return _PlanningAssets(looks, refs, optional)
 
 
 def _plan_run(
@@ -956,11 +1004,11 @@ def _plan_run(
                 segments[index] = segment.model_copy(
                     update={"recommended_content_duration_seconds": round(seconds, 6)}
                 )
-    looks = _character_looks(shots, series_bible)
+    assets = _planning_assets(shots, series_bible)
     groups, conflict = _partition(
         segments,
         shots=segment_shots,
-        looks=looks,
+        assets=assets,
         operations=segment_operations,
         profiles=segment_profiles,
         target=target_hint,
@@ -1024,7 +1072,7 @@ def _plan_run(
                 shots=segment_shots,
                 start=start,
                 end=end + 1,
-                looks=looks,
+                assets=assets,
                 operations=segment_operations,
                 profiles=segment_profiles,
                 director=director,
@@ -1035,6 +1083,12 @@ def _plan_run(
             cap = maximum_duration_seconds(profile)
             if rejection:
                 boundary = rejection
+            elif (
+                segment_shots[end - 1].get("round_id")
+                and segment_shots[end].get("round_id")
+                and segment_shots[end - 1]["round_id"] != segment_shots[end]["round_id"]
+            ):
+                boundary = "在导演指定的戏剧回合之间切分"
             elif _shot_transition(segment_shots[end]) == "continuous":
                 boundary = "下一镜沿用当前构图，在此接力可避免起帧切换机位"
             elif cap and recommended + next_seconds > cap + 1e-8:
@@ -1070,11 +1124,39 @@ def _group_reason(unit: GenerationUnit, boundary: str) -> str:
     return f"{boundary}。{timing}。"
 
 
+@dataclass(frozen=True, slots=True)
+class _PartitionState:
+    compression: float = 0
+    seconds: float = 0
+    round_breaks: int = 0
+    camera_cuts: int = 0
+    pacing: float = 0
+    endpoints: tuple[int, ...] = ()
+
+
+def _pacing_penalty(shots: Sequence[Mapping[str, Any]], seconds: float) -> float:
+    """Break ties only. Never pad a shot or buy another call for these ranges."""
+    if not any(shot.get("round_id") for shot in shots):
+        return 0
+    lines = {
+        line.get("line_id") or (shot["id"], index)
+        for shot in shots
+        for index, line in enumerate(shot.get("dialogue") or [])
+        if isinstance(line, Mapping)
+    }
+    low, high, beats = (10, 15, 4) if lines else (8, 12, 3)
+    return (
+        max(0, low - seconds, seconds - high)
+        + max(0, 2 - len(shots), len(shots) - beats)
+        + max(0, len(lines) - 3)
+    )
+
+
 def _partition(
     segments: Sequence[GenerationSegment],
     *,
     shots: Sequence[Mapping[str, Any]],
-    looks: Mapping[str, list[tuple[str, str]]],
+    assets: _PlanningAssets,
     operations: Sequence[VideoOperation],
     profiles: Sequence[VideoModelProfile],
     target: float | None,
@@ -1097,22 +1179,28 @@ def _partition(
     fixed = profiles[0].fixed_duration_seconds
     budget = math.ceil(target / fixed) if target and fixed else 0
 
-    def score(n: int, state: tuple[float, float, int, tuple[int, ...]]) -> tuple:
-        compression, seconds, cuts, endpoints = state
+    def score(n: int, state: _PartitionState) -> tuple:
         if legacy_fixed:
-            return max(0, n - budget), compression, n, cuts, endpoints
-        # A permitted small adjustment can avoid rounding two calls up.
-        return round(seconds + compression, 6), n, cuts, compression, endpoints
+            return max(0, n - budget), state.compression, n, state.camera_cuts, state.endpoints
+        # First minimize requested seconds and calls. Preserve dramatic rounds
+        # ahead of camera cuts and use pacing only for equivalent partitions.
+        return (
+            round(state.seconds + state.compression, 6),
+            n,
+            state.round_breaks,
+            state.camera_cuts,
+            state.compression,
+            state.pacing,
+            state.endpoints,
+        )
 
     # All partitions of a prefix have the same sum of lower bounds. Group
     # caps can change its upper bound. Preserve different reachable lengths
     # until the target is met, then retain only the best equivalent prefix.
     ceiling = _natural_ceilings(segments, shots)
     goal = target if strict and target else 0.0
-    states: list[dict[tuple[int, float], tuple[float, float, int, tuple[int, ...]]]] = [
-        {} for _ in range(count + 1)
-    ]
-    states[0][0, 0.0] = (0.0, 0.0, 0, ())
+    states: list[dict[tuple[int, float], _PartitionState]] = [{} for _ in range(count + 1)]
+    states[0][0, 0.0] = _PartitionState()
     conflict = "当前模式无法覆盖完整镜组。"
     for start in range(count):
         if not states[start]:
@@ -1137,7 +1225,7 @@ def _partition(
                 shots=shots,
                 start=start,
                 end=end,
-                looks=looks,
+                assets=assets,
                 operations=operations,
                 profiles=profiles,
                 director=director,
@@ -1162,6 +1250,12 @@ def _partition(
                 ):
                     locked = "手动镜组"
                 conflict = f"{locked} {ids} 无法合拍，{rejection}。"
+                # A short H3 call can only bind seven images. A longer legal
+                # grouping may enter its 20/30s mode with nine available slots.
+                if profile.model_id == H3_PER_CALL_MODEL and (cap or 0) > 15 and (
+                    sum(desired[start:end]) <= 15
+                ):
+                    continue
                 break
             if (
                 end < count
@@ -1182,14 +1276,22 @@ def _partition(
                 and shots[end].get("scene_id") == shots[end - 1].get("scene_id")
                 and _shot_transition(shots[end]) != "continuous"
             )
-            for (calls, available), (cost, seconds, cuts, endpoints) in states[
-                start
-            ].items():
-                candidate = (
-                    round(cost + compression, 6),
-                    round(seconds + request, 6),
-                    cuts + cut,
-                    (*endpoints, -end),
+            round_break = bool(
+                director and end < count and shots[end - 1].get("round_id")
+                and shots[end - 1].get("round_id") == shots[end].get("round_id")
+                and shots[end - 1].get("scene_id") == shots[end].get("scene_id")
+            )
+            pacing = (
+                _pacing_penalty(shots[start:end], min(need, request)) if director else 0
+            )
+            for (calls, available), prefix in states[start].items():
+                candidate = _PartitionState(
+                    compression=round(prefix.compression + compression, 6),
+                    seconds=round(prefix.seconds + request, 6),
+                    round_breaks=prefix.round_breaks + round_break,
+                    camera_cuts=prefix.camera_cuts + cut,
+                    pacing=round(prefix.pacing + pacing, 6),
+                    endpoints=(*prefix.endpoints, -end),
                 )
                 key = calls + 1, min(goal, round(available + upper, 6))
                 old = states[end].get(key)
@@ -1201,7 +1303,7 @@ def _partition(
         states[count],
         key=lambda key: (goal - key[1], score(key[0], states[count][key])),
     )
-    ends = [-offset for offset in states[count][best][-1]]
+    ends = [-offset for offset in states[count][best].endpoints]
     return tuple(zip([0, *ends[:-1]], ends, strict=True)), ""
 
 
@@ -1300,7 +1402,7 @@ def _group_rejection(
     shots: Sequence[Mapping[str, Any]],
     start: int,
     end: int,
-    looks: Mapping[str, list[tuple[str, str]]],
+    assets: _PlanningAssets,
     operations: Sequence[VideoOperation],
     profiles: Sequence[VideoModelProfile],
     director: bool,
@@ -1313,7 +1415,7 @@ def _group_rejection(
     # Check the entire candidate, since cutaways can separate two looks.
     selected: dict[str, str] = {}
     for segment in segments[start:end]:
-        for character, look in looks.get(segment.source_shot_id, ()):
+        for character, look in assets.looks.get(segment.source_shot_id, ()):
             if selected.setdefault(character, look) != look:
                 if end == start + 1:
                     return f"同一镜中角色 {character} 关联多套造型，请只保留一套"
@@ -1324,21 +1426,45 @@ def _group_rejection(
     ):
         return "相邻镜头的输入模式不同"
     if director and any(
-        _continuity_value(shot, "first_frame") or _continuity_value(shot, "last_frame")
+        opening_asset_id(shot)
+        or (_continuity_value(shot, "first_frame") and not independent_opening(shot))
+        or _continuity_value(shot, "last_frame")
         for shot in shots[start + 1 : end]
     ):
         return "下一镜指定了独立帧"
     if profile.max_reference_images is not None:
-        refs = {ref for shot in shots[start:end] for ref in shot.get("asset_ids") or []}
-        # A carry frame shares the attachment budget with the shot assets.
-        # Views cropped from a sheet are optional and added only after binding.
+        refs = set().union(*(assets.refs[s.source_shot_id] for s in segments[start:end]))
+        # Opening frames occupy a slot even when their file will be extracted
+        # later. An explicit composition already present in the refs counts once.
+        opening_id = None
         slots = len(refs)
-        if profile.model_id == "muse-video-2.0" and operations[start] == "image_to_video":
-            frame = (shots[start].get("continuity") or {}).get("first_frame") or {}
-            if not isinstance(frame, Mapping) or frame.get("asset_id") not in refs:
+        model = profile.model_id
+        limit = profile.max_reference_images
+        h3_short = False
+        if model == H3_PER_CALL_MODEL:
+            duration = request_duration_seconds(
+                profile, sum(s.recommended_content_duration_seconds or 0 for s in segments[start:end])
+            )
+            h3_short = bool(duration and duration <= 15)
+            if h3_short:
+                limit = min(limit, H3_SHORT_REFERENCE_LIMIT)
+        if model in {MUSE_VIDEO_MODEL, H3_PER_CALL_MODEL, H3_VIDEO_MODEL, LUMEN_H3_STITCH} and (
+            operations[start] == "image_to_video"
+        ):
+            opening_id = opening_asset_id(shots[start])
+            if segments[start].segment_index > 1 or not opening_id or opening_id not in refs:
                 slots += 1
-        if slots > profile.max_reference_images:
-            return f"需要 {slots} 张引用图，当前模式上限为 {profile.max_reference_images} 张"
+        if slots > limit:
+            # Match the ordered assembler. Optional scene/prop context can move
+            # to the prompt, but identities, required props and the actual
+            # opening always need an image, even across an uncuttable action.
+            compact = model in {H3_VIDEO_MODEL, LUMEN_H3_STITCH, MUSE_VIDEO_MODEL} or (
+                h3_short and profile.verification_status == "verified"
+            )
+            if compact:
+                slots -= len((refs & assets.optional) - {opening_id})
+            if slots > limit:
+                return f"需要 {slots} 张引用图，当前模式上限为 {limit} 张"
     if end - start > 1:
         enforce_limits = (
             director
@@ -1561,6 +1687,7 @@ def _deterministic_segment(
     if not prompt:
         raise ValueError("generation segment prompt must not be empty")
     beat_content_hash = stable_hash(_adaptation_shot_payload(shot))
+    staging = shot.get("staging") or {}
     return GenerationSegment(
         id=_stable_segment_id(
             storyboard_revision=storyboard_revision,
@@ -1580,11 +1707,12 @@ def _deterministic_segment(
         transition=_shot_transition(shot),
         continuity_requirements=_continuity_requirements(shot),
         start_state=str(
-            _continuity_value(shot, "scene_state")
+            staging.get("start_state")
+            or _continuity_value(shot, "scene_state")
             or f"Established state before {beat_id}"
         ),
         action_progress=prompt,
-        end_state=f"Established state after {beat_id}",
+        end_state=str(staging.get("end_state") or f"Established state after {beat_id}"),
     )
 
 
@@ -1801,6 +1929,10 @@ def _continuity_value(shot: Mapping[str, Any], key: str) -> Any:
 def _shot_transition(
     shot: Mapping[str, Any],
 ) -> Literal["continuous", "cut", "match_cut"]:
+    if independent_opening(shot):
+        return "cut"
+    if _continuity_value(shot, "boundary") == "same_angle_continue":
+        return "continuous"
     mode = _continuity_value(shot, "mode")
     return (
         "continuous"
@@ -1934,7 +2066,7 @@ def _operation_value(value: Any) -> VideoOperation:
 
 
 def _profile_issues(
-    unit: GenerationUnit, *, director: bool
+    unit: GenerationUnit, *, director: bool, inherits_tail: bool
 ) -> list[GenerationPlanIssue]:
     profile = unit.profile
     result: list[GenerationPlanIssue] = []
@@ -1957,7 +2089,7 @@ def _profile_issues(
                 unit_id=unit.id,
             )
         )
-    needs_start = unit.predecessor_unit_id or unit.operation in {
+    needs_start = inherits_tail or unit.operation in {
         "image_to_video",
         "first_last_frame_to_video",
     }

@@ -42,6 +42,8 @@ export function EpisodeRow({ episode: e, editable, busy, regroup }: {
   function requestStatus(p: Preview) {
     if (finished) return "已生成";
     if (p.status === "blocked") return "受阻";
+    const unit = units.find(u => u.id === p.unit_id);
+    if (unit?.predecessor && unit.inherit_tail === false) return "同场串行 · 独立起幅";
     if (e.stage === "videos") return p.status === "ready" ? "独立生成" : "尾帧接力";
     return p.status === "ready" ? "可提交" : "等待接力";
   }
@@ -129,7 +131,7 @@ export function EpisodeRow({ episode: e, editable, busy, regroup }: {
             return <div className={runStyles.unit} key={u.id}>
               <div className={runStyles.unitMain}>
                 <strong>单元 {i + 1} · {u.shots.length} 镜</strong>
-                <span className={styles.badge}>{u.predecessor ? predecessor >= 0 ? "接单元 " + (predecessor + 1) + " 尾帧" : "等待指定前序" : "独立开场"}</span>
+                <span className={styles.badge}>{u.predecessor ? u.inherit_tail === false ? "等待前序 · 独立起幅" : predecessor >= 0 ? "接单元 " + (predecessor + 1) + " 尾帧" : "等待指定前序" : "独立开场"}</span>
               </div>
               <small className={styles.helpText}>请求 {u.requested} 秒 · 采用 {u.timeline} 秒</small>
               {u.operation && <small className={styles.helpText}>{modeNames[u.operation] ?? u.operation}

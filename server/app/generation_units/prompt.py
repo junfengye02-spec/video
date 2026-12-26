@@ -5,6 +5,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from server.app.lianjing import template_versions
+from server.app.generation_units.continuity import should_inherit_tail
+from server.app.staging_review import blocking_notes, voice_notes
 
 PROMPT_CONTRACT_VERSION = 2
 
@@ -65,10 +67,14 @@ def compile_generation_unit_prompt(
         "or introduce impossible motion."
     )
 
-    if contract["predecessor_unit_id"]:
+    if should_inherit_tail(unit, ordered_shots[0]):
         lines.append(
             "Continue from the adopted frame. Begin with the first NEW action. Never replay the preceding action."
         )
+    elif contract["predecessor_unit_id"]:
+        lines.append("New camera setup. Preserve prior blocking and prop state without copying the previous framing.")
+    if any(s.get("staging") for s in contract["segments"]):
+        lines.append("Keep room tone continuous across cuts. Only the assigned speaker lip-syncs. No added speech, music or subtitles.")
     lines.append("ORDERED NARRATIVE BEATS")
     for index, segment in enumerate(contract["segments"], start=1):
         lines.append(
@@ -80,12 +86,16 @@ def compile_generation_unit_prompt(
             lines.append(
                 f"Beat timing: {segment['start_seconds']:g}–{segment['end_seconds']:g} seconds within this clip."
             )
+        if notes := blocking_notes(segment.get("staging")):
+            lines.append(notes)
         lines.append(str(segment["prompt"]))
         if segment["start_state"]:
             lines.append(f"Start state: {segment['start_state']}")
         if segment["action_progress"] != segment["prompt"]:
             lines.append(f"Action progress: {segment['action_progress']}")
         for line in segment["dialogue"]:
+            if note := voice_notes(line):
+                lines.append(f"{line.get('speaker', '')}此句：{note}")
             if line.get("source") == "dub":
                 lines.append(
                     "External dialogue track. Do not generate speech for this line."
@@ -283,6 +293,9 @@ def generation_unit_prompt_contract(
         offset = round(offset + (segment["recommended_duration_seconds"] or 0), 6)
         segment["end_seconds"] = offset
         shot = shots_by_id[segment["shot_id"]]
+        if shot.get("staging"):
+            segment["staging"] = dict(shot["staging"])
+            segment["round_id"] = shot.get("round_id")
         segment["dialogue"] = (
             list(shot.get("dialogue") or []) if segment["segment_count"] == 1 else []
         )

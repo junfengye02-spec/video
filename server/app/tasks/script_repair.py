@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 
 from server.app.consistency import review_board_script, review_script
-from server.app.lianjing import template_versions
+from server.app.lianjing import repair_ids, template_versions
 from server.app.script_dialogue import analyze_script, speaker_identity
 from server.app.storyboard_generator import _history_entry
 from server.app.tasks.schemas import TaskItemSubmit, TaskSubmitRequest
@@ -158,6 +158,19 @@ def submission(store, row, board, workflow, text_model):
             if s["id"] in targets
         ],
     }
+    if any(s.get("staging") for s in shots):
+        # Give the script supervisor the surrounding cues without granting
+        # permission to edit adjacent shots, staging, or the source text.
+        paragraphs = [line.strip() for line in script.splitlines() if line.strip()]
+        context["相邻调度（只读）"] = [
+            {key: shot.get(key) for key in ("id", "scene_id", "round_id", "staging")}
+            for i, shot in enumerate(shots)
+            if any(s["id"] in targets for s in shots[max(i - 1, 0) : i + 2])
+        ]
+        context["原文（只读）"] = {
+            n: paragraphs[n - 1] for shot in shots if shot["id"] in targets
+            for n in shot.get("source_paragraphs") or [] if 0 < n <= len(paragraphs)
+        }
     timing_rule = (
         "timing 为镜内从 1 起的对白序号列表，只改指定句的起止秒。每句起止秒完整、正向且不越镜，"
         "除明确叠声外保持原顺序且不重叠，普通长句每秒 2.8 至 6 字。"
@@ -175,7 +188,7 @@ def submission(store, row, board, workflow, text_model):
             "attempt": attempt,
             "targets": targets,
         },
-        "template_versions": template_versions(18, 10),
+        "template_versions": template_versions(*repair_ids()),
         "prompt": prompt,
         "shot_count": len(targets),
         "text_model": text_model,

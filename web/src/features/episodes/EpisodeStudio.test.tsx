@@ -232,3 +232,62 @@ it("shows the 16 second request duration without replacing the Lumen model or st
   expect(screen.getByRole("button", {name: "分镜视频"})).toHaveTextContent("lumen-h3-30s-stitch");
   expect(start).not.toHaveBeenCalled();
 });
+
+it("检查有缺口的一集，采用后才更新对应正文", async () => {
+  const original = "人物小传\n小羽：警官\n第一集\n门开了。\n第二集\n【待补】";
+  const start = setup(true, original);
+  const check = vi.mocked(httpClient.json).mockResolvedValue({
+    candidate: "第二集\n她退后一步。",
+    findings: [{line: 2, reason: "缺动作", addition: "她退后一步。"}],
+  });
+  expect(check).not.toHaveBeenCalledWith("/api/script-completion/preview", expect.anything());
+  fireEvent.click(screen.getByText(/剧本检查与补全 · 1 集需核对/));
+  fireEvent.click(await enabledButton("检查并给出建议"));
+  const apply = await screen.findByRole("button", {name: "采用本集草稿"});
+  expect(check).toHaveBeenCalledWith("/api/script-completion/preview", {
+    method: "POST", body: expect.objectContaining({
+      script: "第二集\n【待补】", cast: "人物小传\n小羽：警官", episode: 2,
+      model: "gpt-5.5", outline_only: false, idempotency_key: expect.any(String),
+    }),
+  });
+  expect(screen.getByLabelText("剧本内容")).toHaveValue(original);
+  fireEvent.click(apply);
+  expect(screen.getByLabelText("剧本内容")).toHaveValue(original.replace("【待补】", "她退后一步。"));
+  expect(screen.queryByText("采用本集草稿")).not.toBeInTheDocument();
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("从大纲起草的建议可以放弃，修改原文会使旧草稿失效", async () => {
+  const original = "【剧情大纲】\n她回到了家。";
+  const start = setup(true, original);
+  vi.mocked(httpClient.json).mockResolvedValue({
+    candidate: original + "\n【剧本正文】\n她推开门。",
+    findings: [{line: 2, reason: "缺少正文", addition: "她推开门。"}],
+  });
+  fireEvent.click(screen.getByText(/剧本检查与补全/));
+  fireEvent.click(await enabledButton("起草本集正文"));
+  fireEvent.click(await screen.findByRole("button", {name: "保留原文"}));
+  expect(screen.getByLabelText("剧本内容")).toHaveValue(original);
+  fireEvent.click(await enabledButton("起草本集正文"));
+  await screen.findByRole("button", {name: "采用本集草稿"});
+  fireEvent.change(screen.getByLabelText("剧本内容"), { target: { value: original + "她敲门。" } });
+  expect(screen.queryByText("采用本集草稿")).not.toBeInTheDocument();
+  expect(screen.getByText("原文已变更，请重新检查。")).toBeVisible();
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("拒绝把补全内容写到分集人物资料里", async () => {
+  const original = "第二集\n【本集人物】\n小羽：警官\n【正文】\n待补";
+  setup(true, original);
+  const request = vi.mocked(httpClient.json).mockResolvedValue({
+    candidate: original.replace("小羽：警官", "小羽：警官\n新增人物"),
+    findings: [{line: 3, reason: "缺失", addition: "新增人物"}],
+  });
+  fireEvent.click(screen.getByText(/剧本检查与补全/));
+  fireEvent.click(await enabledButton("检查并给出建议"));
+  expect(await screen.findByRole("button", {name: "采用本集草稿"})).toBeDisabled();
+  expect(request).toHaveBeenCalledWith("/api/script-completion/preview", {
+    method: "POST", body: expect.objectContaining({ first_body_line: 4, max_added_chars: 9989 }),
+  });
+  expect(screen.getByLabelText("剧本内容")).toHaveValue(original);
+});

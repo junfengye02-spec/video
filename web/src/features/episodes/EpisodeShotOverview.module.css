@@ -332,3 +332,11 @@
   .search input::placeholder { color: transparent; }
   .search:has(input:placeholder-shown)::after { content: "搜索分镜"; position: absolute; left: 32px; pointer-events: none; color: var(--color-ink-muted); font-size: 12px; }
 }
+
+.staging {
+  display: block;
+  font-size: 12px;
+  line-height: 1.65;
+  opacity: 0.78;
+  overflow-wrap: anywhere;
+}

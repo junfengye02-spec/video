@@ -8,6 +8,8 @@ from sqlalchemy.orm import Session
 
 from server.app.projects.models import ProjectRecord
 
+SCRIPT_WORKSPACE = "script_workspace"
+
 
 class ProjectRepository:
     def __init__(self, db: Session):
@@ -37,7 +39,10 @@ class ProjectRepository:
         return list(
             self.db.scalars(
                 select(ProjectRecord)
-                .where(ProjectRecord.owner_user_id == owner_user_id)
+                .where(
+                    ProjectRecord.owner_user_id == owner_user_id,
+                    ProjectRecord.mode != SCRIPT_WORKSPACE,
+                )
                 .order_by(ProjectRecord.updated_at.desc(), ProjectRecord.id.desc())
             )
         )
@@ -47,6 +52,7 @@ class ProjectRepository:
             select(ProjectRecord).where(
                 ProjectRecord.id == project_id,
                 ProjectRecord.owner_user_id == owner_user_id,
+                ProjectRecord.mode != SCRIPT_WORKSPACE,
             )
         )
 
@@ -60,6 +66,7 @@ class ProjectRepository:
             .where(
                 ProjectRecord.id == project_id,
                 ProjectRecord.owner_user_id == owner_user_id,
+                ProjectRecord.mode != SCRIPT_WORKSPACE,
             )
             .with_for_update()
         )
@@ -86,6 +93,7 @@ class ProjectRepository:
             .where(
                 ProjectRecord.id == project_id,
                 ProjectRecord.owner_user_id == owner_user_id,
+                ProjectRecord.mode != SCRIPT_WORKSPACE,
             )
             .with_for_update(read=True)
         )

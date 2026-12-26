@@ -53,3 +53,18 @@ it("filters failed shots and restores the full list without opening the editor",
   expect(screen.getAllByRole("button", {name: /^查看镜头/})).toHaveLength(3);
   expect(open).not.toHaveBeenCalled();
 });
+
+it("shows the carried state, offscreen cue and independent camera without promising a tail", () => {
+  const project = story(2);
+  const second = project.storyboard.shots[1];
+  second.staging = { start_state: "信封尚未交出", end_state: "信封落桌", silent_characters: ["阿芸"] };
+  second.dialogue![0].voice_kind = "offscreen";
+  render(<EpisodeShotOverview project={project} units={[
+    { id: "a", shots: ["0"], scene: "渡口", requested: 4, timeline: 4, predecessor: null },
+    { id: "b", shots: ["1"], scene: "渡口", requested: 4, timeline: 4, predecessor: "a", inherit_tail: false },
+  ]} />);
+  expect(screen.getByText("按序生成 · 独立起幅")).toBeInTheDocument();
+  expect(screen.getByText(/信封尚未交出 → 信封落桌 · 阿芸全镜静默/)).toBeVisible();
+  expect(screen.getByText(/林岚 · 画外音/)).toBeVisible();
+  expect(screen.queryByText(/承接单元/)).toBeNull();
+});

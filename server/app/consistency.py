@@ -476,6 +476,9 @@ def review_script(
                     f"第 {index} 段{reason}：{text}",
                 )
             )
+    from server.app.staging_review import review_staging
+
+    issues.extend(review_staging(script, shots))
     if pacing_version == 1 and max_unit_seconds:
         from server.app.script_pacing import unit_timing_issues
 

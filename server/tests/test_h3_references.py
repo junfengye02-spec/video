@@ -224,3 +224,36 @@ def test_lumen_stitch_keeps_exact_alias_and_orders_picture_tags(tmp_path):
             prepare_video_generation_request(**opts, seconds=invalid)
     with pytest.raises(VideoModelInputError):
         prepare_video_generation_request(**opts, seconds=16, images=["x"] * 10)
+
+
+def test_directed_h3_uses_actual_tail_and_subject_slots_and_unique_speech(tmp_path):
+    args = _example(tmp_path, relay=True)
+    first = args["source_shots"][0]
+    first.update(
+        recommended_duration_seconds=3,
+        staging={"visible_characters": ["Lin", "Li"], "positions": {"Li": "画面右"},
+                 "gaze": {"Lin": "Li"}, "props_out": {"信": "Lin左手"}},
+        dialogue=[{"speaker": "Lin", "line_id": "2.1", "voice_kind": "onscreen",
+                   "silent_characters": ["Li"], "text": "我来交信。", "source": "native",
+                   "start_seconds": 0, "end_seconds": 2}],
+    )
+    preview = preview_generation_unit_request(**args)
+    prompt = preview["prompt"]
+    assert "<Subject 1> as <Picture 2>" in prompt and "<Subject 2> as <Picture 3>" in prompt
+    assert "首帧严格承接<Picture 1>" in prompt and "Li听此句时闭嘴" in prompt
+    assert "<d>[Chinese]我来交信。</d>" in prompt and prompt.count("我来交信。") == 1
+    assert "Lin→Li" in prompt and "信→Lin左手" in prompt
+    first["continuity"] = {"boundary": "cut_or_reverse"}
+    args["generation_unit"]["operation"] = "text_to_video"
+    preview = preview_generation_unit_request(**args)
+    assert preview["status"] == "waiting_dependency"
+    assert "独立起幅" in preview["prompt"] and "首帧严格承接" not in preview["prompt"]
+    assert "<Subject 1> as <Picture 1>" in preview["prompt"]
+
+
+def test_same_sheet_cannot_describe_two_people(tmp_path):
+    args = _example(tmp_path)
+    args["source_shots"][0]["staging"] = {"visible_characters": ["Lin","Li"]}
+    (tmp_path / "Lin.png").write_bytes((tmp_path / "Li.png").read_bytes())
+    preview = preview_generation_unit_request(**args)
+    assert preview["error"] == "duplicate_character_reference"

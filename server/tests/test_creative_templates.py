@@ -10,8 +10,8 @@ from server.app.storyboard_generator import (
 
 
 def test_versioned_templates_are_stage_scoped():
-    assert len(lianjing.template_versions(*range(1, 19))) == 18
-    for number in range(1, 19):
+    assert len(lianjing.template_versions(*range(1, 23))) == 22
+    for number in range(1, 23):
         template = lianjing.template(number)
         assert template["version"] == ("1.0.1" if number == 6 else "1.0")
         assert template["body"] and template["delivery"] and template["inputs"]
@@ -200,13 +200,13 @@ def test_template_library_is_read_only_and_requires_login(tmp_path):
         assert client.get("/api/episode-templates").status_code == 401
         app.dependency_overrides[require_user] = lambda: TEST_USER
         templates = client.get("/api/episode-templates").json()["templates"]
-        assert [t["id"] for t in templates] == [f"{n:02}" for n in range(1, 19)]
+        assert [t["id"] for t in templates] == [f"{n:02}" for n in range(1, 23)]
         assert all(t["body"] and t["purpose"] and t["delivery"] for t in templates)
         assert client.patch("/api/episode-templates", json={}).status_code == 405
 
 
 def test_batch_does_not_silently_upgrade_frozen_templates():
-    current = lianjing.template_versions(*range(1, 19))
+    current = lianjing.template_versions(*range(1, 23))
     lianjing.require_versions(current)
     lianjing.require_versions(None)  # older plans
     with pytest.raises(ValueError):

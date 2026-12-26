@@ -259,6 +259,7 @@ class ShotFrameReference(BaseModel):
 class ShotContinuity(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    boundary: Literal["auto", "scene_first_shot", "same_angle_continue", "cut_or_reverse"] = "auto"
     mode: Literal["carry", "cut", "match_cut"] = "cut"
     inherit_previous_tail: bool = False
     explicit_user_first_frame_asset_id: str | None = Field(default=None, max_length=128)
@@ -275,7 +276,23 @@ class ShotContinuity(BaseModel):
     scene_state: str = Field(default="", max_length=4000)
 
 
+class ShotStaging(BaseModel):
+    opening_characters: list[str] = Field(default_factory=list)
+    visible_characters: list[str] = Field(default_factory=list)
+    silent_characters: list[str] = Field(default_factory=list)
+    positions: dict[str, str] = Field(default_factory=dict)
+    gaze: dict[str, str] = Field(default_factory=dict)
+    props_in: dict[str, str] = Field(default_factory=dict)
+    props_out: dict[str, str] = Field(default_factory=dict)
+    start_state: str = Field(default="", max_length=2000)
+    end_state: str = Field(default="", max_length=2000)
+    move_evidence: str = Field(default="", max_length=2000)
+
+
 class DialogueLine(BaseModel):
+    line_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]*[.][1-9][0-9]*$")
+    silent_characters: list[str] | None = None
+    voice_kind: Literal["onscreen", "offscreen", "narration", "inner"] | None = None
     speaker: str = Field(min_length=1)
     text: str = Field(min_length=1)
     start_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -284,6 +301,8 @@ class DialogueLine(BaseModel):
 
 
 class ShotDirection(BaseModel):
+    round_id: str | None = Field(default=None, max_length=128)
+    staging: ShotStaging | None = None
     source_paragraphs: list[int] = Field(default_factory=list)
     dialogue: list[DialogueLine] = Field(default_factory=list)
     can_end_unit: bool = True

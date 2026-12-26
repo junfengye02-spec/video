@@ -17,6 +17,7 @@ from server.app.billing.execution import (
 )
 from server.app.billing.models import GenerationJob
 from server.app.billing.service import ProviderPricingUnavailable
+from server.app.generation_units.continuity import independent_opening, should_inherit_tail
 from server.app.generation_units.models import VideoGenerationUnit
 from server.app.generation_units.prompt import PROMPT_CONTRACT_VERSION
 from server.app.generation_units.publication import (
@@ -75,8 +76,9 @@ def execute_generation_unit_video(
             "Frozen generation unit series bible is invalid",
         )
     dependency = payload.get("dependency")
+    forbidden_tail = None
     if isinstance(dependency, dict):
-        _apply_previous_unit_tail(
+        forbidden_tail = _apply_previous_unit_tail(
             context=context,
             dependency=dependency,
             source_shots=source_shots,
@@ -86,6 +88,8 @@ def execute_generation_unit_video(
         )
 
     frozen_unit = dict(payload["generation_unit"])
+    if forbidden_tail:
+        frozen_unit["forbidden_tail_sha256"] = forbidden_tail
     frozen_unit["request_preview"] = payload.get("request_preview")
     frozen_unit["source_shot_versions"] = dict(payload["source_shot_versions"])
     frozen_unit["profile_revision"] = str(payload["profile_revision"])
@@ -258,6 +262,13 @@ def _load_and_validate_snapshot(
             if isinstance(dependency, dict)
             else None
         )
+        or (
+            isinstance(dependency, dict)
+            and source_shots
+            and "boundary" in (source_shots[0].get("continuity") or {})
+            and dependency.get("inherit_previous_tail")
+            != should_inherit_tail(raw_unit, source_shots[0])
+        )
         or raw_unit.get("timeline_duration_seconds") != record.timeline_duration_seconds
     ):
         raise PermanentTaskError(
@@ -358,7 +369,8 @@ def _apply_previous_unit_tail(
     series_bible: dict[str, Any],
     session_factory: Callable[[], Session],
     media_store: WorkbenchStore,
-) -> None:
+) -> str | None:
+    """Bind a real adopted tail or return its digest to exclude it on a reverse."""
     previous_id = str(dependency.get("previous_generation_unit_id") or "")
     previous_revision = int(dependency.get("previous_generation_unit_revision") or 0)
     with session_factory() as db:
@@ -379,7 +391,27 @@ def _apply_previous_unit_tail(
             or not (
                 media_store.project_dir(context.project_id) / previous.output_path
             ).is_file()
-            or not isinstance(tail, dict)
+        ):
+            raise TaskWaitingDependency(
+                PREVIOUS_GENERATION_UNIT_MISSING_CODE,
+                PREVIOUS_GENERATION_UNIT_MISSING_MESSAGE,
+            )
+        if not dependency.get("inherit_previous_tail"):
+            # A new angle still waits for the adopted predecessor, but does
+            # not need an extracted image. Reject renamed copies at dispatch.
+            if not (source_shots and independent_opening(source_shots[0]) and isinstance(tail, dict)):
+                return None
+            if tail.get("frame_sha256"):
+                return tail["frame_sha256"]
+            # Legacy publications may have a stored frame but no digest.
+            root = media_store.project_dir(context.project_id).resolve()
+            path = (root / str(tail.get("path") or "")).resolve()
+            if path.is_relative_to(root) and path.is_file():
+                with path.open("rb") as f:
+                    return hashlib.file_digest(f, "sha256").hexdigest()
+            return None
+        if (
+            not isinstance(tail, dict)
             or not tail.get("asset_id")
             or tail.get("frame_version") != previous_revision
             or tail.get("out_point_seconds", previous.timeline_duration_seconds)
@@ -397,8 +429,6 @@ def _apply_previous_unit_tail(
                 PREVIOUS_GENERATION_UNIT_MISSING_CODE,
                 PREVIOUS_GENERATION_UNIT_MISSING_MESSAGE,
             )
-    if not dependency.get("inherit_previous_tail"):
-        return
     tail_path = str(tail.get("path") or "")
     frame = media_store.project_dir(context.project_id) / tail_path
     if (
@@ -435,6 +465,7 @@ def _apply_previous_unit_tail(
     assets.append(asset)
     series_bible["assets"] = assets
     continuity = dict(source_shots[0].get("continuity") or {})
+    continuity.pop("explicit_user_first_frame_asset_id", None)
     continuity.update(
         {
             "mode": "carry",

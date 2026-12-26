@@ -15,6 +15,7 @@ from typing import Any, Literal
 import requests
 from pydantic import ValidationError
 
+from server.app import lianjing
 from server.app.billing.execution import (
     ProviderResultPending,
     ProviderResultUnavailable,
@@ -30,6 +31,7 @@ from server.app.character_planning import (
     resolve_characters,
 )
 from server.app.consistency import review_board_script
+from server.app.director_staging import STAGING_SCHEMA, DirectorBindings, script_lines
 from server.app.lianjing import (
     STORYBOARD,
     character_sheets_enabled,
@@ -54,7 +56,8 @@ from server.app.script_pacing import (
     pacing_guide,
     prepare_first_pass,
 )
-from server.app.script_preparation import DIRECTOR_SCHEMA, fit_dialogue_tail, paragraphs
+from server.app.script_preparation import director_schema, fit_dialogue_tail, paragraphs
+from server.app.staging_review import complete_handoffs
 
 PLANNING_MAX_COMPLETION_TOKENS = 12000
 
@@ -166,7 +169,7 @@ def prepare_storyboard_request(
     numbered = bool(script_ratio and not revision and shared_bible and shared_bible.get("source_guide"))
     system = instructions(*STORYBOARD) + PLAN_SCHEMA
     if revision == "script_repair":
-        system = instructions(18, 10) + (
+        system = instructions(*lianjing.repair_ids()) + (
             "Create a production-ready local storyboard correction. "
             '只返回 JSON {"storyboard":{"shots":[...]}}，每个问题镜头保留原始 id。'
             "仅按授权提供 recommended_duration_seconds 或完整 dialogue 数组，"
@@ -176,13 +179,18 @@ def prepare_storyboard_request(
     elif revision:
         system = instructions(18, 10) + PLAN_SCHEMA
     elif script_ratio:
-        system = script_instructions(script_ratio) + (DIRECTOR_SCHEMA if numbered else PLAN_SCHEMA)
+        staged = numbered and lianjing.staging_enabled()
+        system = script_instructions(script_ratio) + (director_schema(staged) if numbered else PLAN_SCHEMA)
         if numbered and shared_bible.get("pacing_version") == 1:
             system += PACING_INSTRUCTIONS
             shared_bible = {**shared_bible, "speech_windows": pacing_guide(prompt, shared_bible.get("cleanup"))}
+        if staged:
+            system += STAGING_SCHEMA
+            shared_bible = {**shared_bible, "script_lines": script_lines(prompt, shared_bible.get("cleanup"))}
         if numbered:
+            system += "输出紧凑 JSON，不要缩进或重复原文。"
+            system += "对白按 script_lines 绑定，" if staged else "对白只在 dialogue 中逐字保留，"
             system += (
-                "输出紧凑 JSON，不要缩进或重复原文。对白只在 dialogue 中逐字保留，"
                 "画面描述不复述对白。每个角色和资产仅定义一次，各镜头按 id 引用。"
                 "省略空的可选字段，保留完整的段号、动作与台词覆盖。"
             )
@@ -422,7 +430,10 @@ def _parse_billed_storyboard_response(
             episode_script=script,
         )
         board = value["storyboard"]
-        board["template_versions"] = template_versions(18, 10) if revision else storyboard_versions(script)
+        if revision == "script_repair":
+            board["template_versions"] = template_versions(*lianjing.repair_ids())
+        else:
+            board["template_versions"] = template_versions(18, 10) if revision else storyboard_versions(script)
         if script is not None:
             bible = value["series_bible"]
             bible["project_brief"] = script
@@ -501,6 +512,37 @@ def generate_short_drama_storyboard(
     )
 
 
+def _parse_staged_closures(text: str) -> dict:
+    """Recover only a shot closed between its final staging and empty dialogue."""
+    last = {}
+
+    def track_object(pairs):
+        nonlocal last
+        last = dict(pairs)
+        if len(last) != len(pairs):
+            raise _PlanFormatError("message.content")
+        return last
+
+    # Retry the entire document, never a substring. JSON's parser must have
+    # completed a shot (not a quoted string), then failed on the orphaned key.
+    decoder = json.JSONDecoder(object_pairs_hook=track_object)
+    for _ in range(8):
+        try:
+            return decoder.decode(text)
+        except json.JSONDecodeError as exc:
+            close = re.search(r'}\s*,\s*"dialogue"\s*$', text[:exc.pos])
+            if (
+                exc.msg != "Expecting ',' delimiter"
+                or not close or not re.match(r":\s*\[\s*\]\s*}", text[exc.pos:])
+                or not {"id", "scene_id", "staging"}.issubset(last)
+                or "dialogue" in last or next(reversed(last)) != "staging"
+                or not isinstance(last["staging"], dict)
+            ):
+                raise
+            text = text[:close.start()] + text[close.start() + 1:]
+    return decoder.decode(text)
+
+
 def _parse_json_object(content: Any) -> dict[str, Any]:
     # Accept a fenced, quoted or structured result. Never scan inside a broken
     # outer object for a decodable child: that would publish a partial plan.
@@ -514,7 +556,12 @@ def _parse_json_object(content: Any) -> dict[str, Any]:
             if not start:
                 raise _PlanFormatError("message.content")
             text = text[start.start():]
-        parsed, end = json.JSONDecoder().raw_decode(text)
+        try:
+            parsed, end = json.JSONDecoder().raw_decode(text)
+        except json.JSONDecodeError:
+            if not lianjing.staging_enabled():
+                raise
+            parsed, end = _parse_staged_closures(text), len(text)
         if text[end:].lstrip().startswith(("{", "[", ",")):
             raise _PlanFormatError("message.content")
     if isinstance(parsed, dict) and not any(
@@ -642,6 +689,11 @@ def _normalize_storyboard(
     remap = {}
     if sheets:
         character_ids, remap = resolve_characters(series_bible)
+    bindings = None
+    if episode_script and script_context and script_context.get("source_guide") and lianjing.staging_enabled():
+        bindings = DirectorBindings(
+            episode_script, script_context.get("cleanup"), series_bible["characters"], character_ids,
+        )
     asset_labels = {asset["id"]: asset["label"] for asset in series_bible["assets"]}
     shots: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -720,6 +772,9 @@ def _normalize_storyboard(
         direction = {k: source[k] for k in ("source_paragraphs","dialogue","can_end_unit") if k in source}
         if isinstance(direction.get("dialogue"), list):
             direction["dialogue"] = [_plan_fields(line) for line in direction["dialogue"]]
+        if bindings:
+            direction["round_id"] = _plan_id(source.get("round_id")) or None
+            bindings.direction(source, shot, direction)
         direction["predecessor_shot_id"] = _plan_id(source.get("predecessor_shot_id")) or None
         shot.update(ShotDirection.model_validate(direction).model_dump(exclude_none=True))
         shot["prompt"] = _normalize_shot_prompt(shot)
@@ -732,6 +787,12 @@ def _normalize_storyboard(
             has_predecessor=bool(shots and shots[-1]["episode_number"] == shot["episode_number"]
                 and (shots[-1]["scene_id"] == shot["scene_id"] or shot.get("predecessor_shot_id"))),
         )
+        if bindings:
+            boundary = _plan_fields(source.get("continuity")).get("boundary")
+            if boundary in ("same_angle_continue", "cut_or_reverse", "scene_first_shot"):
+                shot["continuity"]["boundary"] = boundary
+                if boundary in ("cut_or_reverse", "scene_first_shot"):
+                    shot["continuity"].update(mode="cut", inherit_previous_tail=False)
         shots.append(shot)
 
     ids = [shot["beat_id"] for shot in shots]
@@ -772,7 +833,11 @@ def _normalize_storyboard(
     fit_dialogue_tail(shots, script_context)
     if episode_script and script_context:
         shots = prepare_first_pass(shots, episode_script, script_context)
+    if bindings:
+        complete_handoffs(shots, episode_script or "")
     for shot in shots:
+        if bindings:
+            bindings.silence(shot)
         shot["history"] = [_history_entry(shot)]
         Shot(**shot)
 

@@ -364,8 +364,14 @@ def prepare_first_pass(shots: list[dict], script: str, context: dict) -> list[di
                 part["id"] = ident
                 part.pop("predecessor_shot_id", None)
                 part["continuity"].update(mode="carry", inherit_previous_tail=True)
+                if part.get("staging"):
+                    part["continuity"]["boundary"] = "same_angle_continue"
+                    part["staging"].update(start_state="", props_in={}, move_evidence="",
+                                           opening_characters=part["staging"]["visible_characters"])
             if i < len(groups) - 1:
                 part["can_merge_with_next"] = False
+                if part.get("staging"):
+                    part["staging"].update(end_state="", props_out={})
             part["prompt"] = (
                 f"同一段表演的第 {i + 1}/{len(groups)} 段，仅表演本段台词对应的动作，"
                 "从前段落点接续，不重复或提前演完整场。整场调度参考：" + shot["prompt"]

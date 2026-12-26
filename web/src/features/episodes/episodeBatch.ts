@@ -5,7 +5,7 @@ import { httpClient } from "../../platform/http/HttpClient";
 export type Ratio = NonNullable<DraftProjectRequest["script_aspect_ratio"]>;
 export interface Episode { title: string; script: string; context?: string }
 export interface Unit {
-  id: string; shots: string[]; scene: string | null; predecessor: string | null;
+  id: string; shots: string[]; scene: string | null; predecessor: string | null; inherit_tail?: boolean;
   reference_ids?: string[]; operation?: string;
   requested: number; timeline: number; reason?: string;
 }

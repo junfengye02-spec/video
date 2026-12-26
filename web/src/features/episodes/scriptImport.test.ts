@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseScript } from "./scriptImport";
+import { episodeSource, parseScript } from "./scriptImport";
 
 describe("parseScript", () => {
   it("以集标题为准，卷首资料里的分隔线不切集", () => {
@@ -51,4 +51,33 @@ describe("parseScript", () => {
     expect(result.outline).toBe("剧情大纲\n突遇大雨。");
     expect(result.episodes).toEqual([{ title: "新剧本", script: "【剧本正文】\n甲：下雨了。" }]);
   });
+});
+
+describe("episodeSource", () => {
+  it("保留相同前文、分隔线、换行符及后续集", () => {
+    const text = "待补\r\n---\r\n待补\r\n---\r\n待补";
+    const episode = episodeSource(text, 1);
+    expect(episode.source).toBe("待补");
+    expect(episode.replace("他转身。\n灯灭。")).toBe("待补\r\n---\r\n他转身。\r\n灯灭。\r\n---\r\n待补");
+  });
+
+  it("纯大纲可扩写，采用后识别剧级资料和正文", () => {
+    const text = "【剧情大纲】\n离家。";
+    const initial = episodeSource(text, 0);
+    expect(initial.outlineOnly).toBe(true);
+    const next = initial.replace(text + "\n【剧本正文】\n他提起包。");
+    expect(episodeSource(next, 0).outlineOnly).toBe(false);
+    expect(parseScript(next, "").outline).toBe(text);
+    expect(parseScript(next, "").episodes[0].script).toBe("【剧本正文】\n他提起包。");
+  });
+});
+
+it("含对白或场次的无标题单集不能当作纯大纲扩写", () => {
+  const outline = "剧情大纲\n她回家了。";
+  const bio = "【人物小传】\n小羽：警官";
+  expect(episodeSource(outline + "\n" + bio, 0).outlineOnly).toBe(true);
+  expect(episodeSource("剧情大纲：\n她回家了。", 0).outlineOnly).toBe(true);
+  for (const body of ["小羽：有人吗？", "1-1 日内 公寓", "△她敲了敲门。", bio + "\n小羽：有人吗？"]) {
+    expect(episodeSource(outline + "\n" + body, 0).outlineOnly).toBe(false);
+  }
 });

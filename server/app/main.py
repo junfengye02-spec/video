@@ -74,6 +74,7 @@ from server.app.generation_units.release_gate import (
     GenerationUnitsReleaseGateError,
     require_generation_units_release,
 )
+from server.app.generation_units.continuity import should_inherit_tail
 from server.app.generation_units.prompt import (
     compile_generation_unit_prompt,
     generation_unit_prompt_contract,
@@ -163,6 +164,7 @@ from server.app.projects.episode_runs import configure_episode_runs
 from server.app.projects.request_images import bind_episode_references, preview_images
 from server.app.lianjing import assess_evidence, storyboard_versions, template_versions
 from server.app.lianjing.router import router as episode_templates_router
+from server.app.script_completion import router as script_completion_router
 from server.app.lianjing.versions import using_templates
 from server.app.script_cleanup_settings import router as script_cleanup_router
 from server.app.script_preparation import director_context
@@ -4184,14 +4186,7 @@ def _generation_unit_task_request(
             source_shots,
             series_bible=series_bible,
         )
-        first_continuity = source_shots[0].get("continuity")
-        inherits_previous_tail = bool(
-            previous is not None
-            and not (
-                isinstance(first_continuity, dict)
-                and first_continuity.get("explicit_user_first_frame_asset_id")
-            )
-        )
+        inherits_previous_tail = should_inherit_tail(unit, source_shots[0])
         key = generation_unit_execution_key(
             project_id,
             unit.id,
@@ -4357,6 +4352,7 @@ def create_app(
     app.include_router(admin_video_model_router)
     app.include_router(task_router)
     app.include_router(episode_templates_router)
+    app.include_router(script_completion_router)
     app.include_router(script_cleanup_router)
     store = WorkbenchStore(projects_root=Path(projects_root), db_path=Path(db_path))
     events = EventBus()
@@ -9219,7 +9215,8 @@ def create_app(
             return
 
         storyboard, _ = _creative_workflow_state(store, pid)
-        shot_ids = [s["id"] for s in storyboard["shots"]]
+        shots_by_id = {s["id"]: s for s in storyboard["shots"]}
+        shot_ids = list(shots_by_id)
         if row.stage == "preview":
             payload = GenerationPlanPreviewRequest(
                 video_model=opts["video_model"], text_model=opts["text_model"],
@@ -9251,6 +9248,7 @@ def create_app(
                 "units": [{"id": unit.id, "shots": unit.shot_ids, "scene": unit.scene_id,
                            "predecessor": unit.predecessor_unit_id, "requested": unit.requested_duration_seconds,
                            "reason": unit.group_reason,
+                           "inherit_tail": should_inherit_tail(unit, shots_by_id[unit.shot_ids[0]]),
                            "timeline": unit.timeline_duration_seconds}
                           for unit in plan.generation_units if unit.status == "planned"],
             }

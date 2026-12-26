@@ -5,7 +5,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from server.app.video_catalog import H3_PER_CALL_MODEL, H3_VIDEO_MODEL, LUMEN_H3_STITCH
+from server.app.video_catalog import H3_PER_CALL_MODEL, H3_VIDEO_MODEL, LUMEN_H3_STITCH, MUSE_VIDEO_MODEL
 
 from server.app.media_files import (
     MAX_IMAGE_BYTES,
@@ -81,11 +81,11 @@ def bind_episode_references(units, requests, shots, assets, *, required):
         if not required:
             continue
         needed = set().union(*(by_shot.get(sid, set()) for sid in unit["shots"]))
-        # Only the compact H3 assembler may carry optional scenery/props
+        # Only the H3 and Muse assemblers may carry optional scenery/props
         # in the prompt instead of attaching an image for each one.
         contextual = {
             aid for aid in request.get("text_reference_ids", [])
-            if (request.get("model") in (H3_VIDEO_MODEL, LUMEN_H3_STITCH) or (
+            if (request.get("model") in (H3_VIDEO_MODEL, LUMEN_H3_STITCH, MUSE_VIDEO_MODEL) or (
                 request.get("model") == H3_PER_CALL_MODEL and 0 < float(request.get("seconds") or 0) <= 15
             ))
             and aid in lookup and lookup[aid].get("kind") in {"scene", "prop"}
@@ -103,6 +103,8 @@ def bind_episode_references(units, requests, shots, assets, *, required):
             return f"单元 {number} 缺少有效参考图（{'、'.join(invalid)}）。请核对资产、接力首帧占用和模型图片上限。"
         if request["operation"] == "text_to_video" or not request.get("images"):
             return f"单元 {number} 未绑定参考图或接力首帧。请先在资产库核对本单元的镜头关联。"
+        if request.get("error") == "duplicate_character_reference":
+            return f"单元 {number} 的不同角色引用了同一张造型图，请核对角色资产。"
         if request.get("status") == "blocked":
             return f"单元 {number} 的图片或首尾帧无法按要求提交，请检查请求附件。"
     return None

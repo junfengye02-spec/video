@@ -71,7 +71,7 @@ function episodeText(lines: string[], title: string, newline: string): EpisodeTe
   return context ? { title, script, context } : { title, script };
 }
 
-export function parseScript(text: string, title: string): ParsedScript {
+function scriptLayout(text: string) {
   const newline = text.includes("\r\n") ? "\r\n" : "\n";
   const lines = text.split(/\r\n?|\n/);
   const starts = lines.flatMap((line, index) => heading.test(line.trim()) ? [index] : []);
@@ -84,22 +84,68 @@ export function parseScript(text: string, title: string): ParsedScript {
   }
   const prefix = lines.slice(0, starts[0] ?? 0);
   const info = frontMatter(prefix, newline);
-  const name = title.trim() || info.title || "新剧本";
   // A bare prelude may contain dialogue. Only move recognizable front matter.
   if (!info.title && !info.cast && !info.outline && !/(?:赛道|总集数|备用名|题材)\s*[:：]/.test(info.notes)) {
     info.notes = "";
     if (starts.length) starts[0] = 0;
   }
-  const parts: string[][] = [];
+  const ranges: Array<[number, number]> = [];
   if (starts.length) {
-    starts.forEach((index, i) => parts.push(lines.slice(index, starts[i + 1])));
+    starts.forEach((start, i) => ranges.push([start, starts[i + 1] ?? lines.length]));
   } else {
-    parts.push([]);
-    for (const line of lines) {
-      if (line.trim() === "---") parts.push([]);
-      else parts[parts.length - 1].push(line);
-    }
+    let start = 0;
+    lines.forEach((line, i) => {
+      if (line.trim() === "---") {
+        ranges.push([start, i]);
+        start = i + 1;
+      }
+    });
+    ranges.push([start, lines.length]);
   }
+  return {info, lines, newline, ranges};
+}
+
+// A synopsis may precede an unlabelled script. Adding a body marker to such
+// input would move the original dialogue into the synopsis on the next import.
+function isOutlineOnly(lines: string[]) {
+  if (!lines.some(line => outlineHeading.test(label(line)))) return false;
+  if (lines.some(line => bodyHeading.test(line.trim()) || heading.test(line.trim()))) return false;
+  const {outline, notes, cast} = frontMatter(lines, "\n");
+  const scene = /^(?:[△▲▽]|(?:场景|场次|地点|时间|出场人物|旁白|画外音)[：:]|\d+\s*[-－.]\s*\d+|(?:内景|外景|日内|夜内|日外|夜外)\s*)/;
+  if (lines.some(line => scene.test(line.trim()))) return false;
+  const dialogue = /^[^：:，。！？\s]{1,18}\s*[：:]/;
+  if (outline.split("\n").some(line => !outlineHeading.test(label(line)) && dialogue.test(line.trim()))) return false;
+  if (notes.split("\n").some(line => dialogue.test(line.trim()) &&
+    !/^(?:赛道|总集数|类型|备用名|题材|集数|时长|短剧名称|剧本名称|剧名|片名|作者)\s*[:：]/.test(line.trim()))) return false;
+  // A repeated character cue after a cast list is likely to be dialogue.
+  const names = new Set<string>();
+  for (const line of cast.split("\n")) {
+    const name = line.trim().match(dialogue)?.[0].slice(0, -1).trim();
+    if (name && names.has(name)) return false;
+    if (name) names.add(name);
+  }
+  return true;
+}
+
+// Use the original lines here, before extracting cast notes or normalizing long paragraphs.
+// Looking up the episode by substring can otherwise replace an earlier identical scene.
+export function episodeSource(text: string, index: number) {
+  const {lines, newline, ranges} = scriptLayout(text);
+  const [start, end] = ranges[index];
+  const source = lines.slice(start, end).join("\n");
+  return {
+    source,
+    outlineOnly: ranges.length === 1 && isOutlineOnly(lines),
+    replace(candidate: string) {
+      return [...lines.slice(0, start), candidate, ...lines.slice(end)].join("\n").replace(/\n/g, newline);
+    },
+  };
+}
+
+export function parseScript(text: string, title: string): ParsedScript {
+  const {info, lines, newline, ranges} = scriptLayout(text);
+  const name = title.trim() || info.title || "新剧本";
+  const parts = ranges.map(([start, end]) => lines.slice(start, end));
   return {
     ...info,
     title: name,

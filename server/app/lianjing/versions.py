@@ -7,7 +7,7 @@ from sqlalchemy import Integer, String, Text, func, select, tuple_
 from sqlalchemy.orm import Mapped, mapped_column
 
 from server.app.db.base import Base, TimestampMixin
-from server.app.lianjing import _active, builtin, template_versions
+from server.app.lianjing import _active, _staging, builtin, template_versions
 
 
 class TemplateRevision(TimestampMixin, Base):
@@ -24,7 +24,7 @@ class TemplateRevision(TimestampMixin, Base):
 
 
 def current_versions(db):
-    versions = {f"{n:02}": builtin(n)["version"] for n in range(1, 19)}
+    versions = {f"{n:02}": builtin(n)["version"] for n in range(1, 23)}
     for n, rev in db.execute(
         select(TemplateRevision.number, func.max(TemplateRevision.revision)).group_by(
             TemplateRevision.number
@@ -59,6 +59,7 @@ def using_templates(db, frozen=None):
                 "version": row.version,
                 "body": row.body,
             }
+    staging_token = _staging.set("21" in versions or "22" in versions)
     token = _active.set(overrides)
     try:
         if any(template_versions(int(n)).get(n) != v for n, v in versions.items()):
@@ -66,6 +67,7 @@ def using_templates(db, frozen=None):
         yield
     finally:
         _active.reset(token)
+        _staging.reset(staging_token)
 
 
 def published_templates(fn):

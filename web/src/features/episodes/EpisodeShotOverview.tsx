@@ -245,6 +245,10 @@ function buildShotEntries(
       ...(shot.characters ?? []),
       ...(shot.props ?? []),
       dialogueText,
+      shot.round_id,
+      shot.staging?.start_state,
+      shot.staging?.end_state,
+      ...(shot.staging?.visible_characters ?? []),
       ...(unitByShotId.get(shot.id) ?? []).map(i => `单元${i + 1} 单元 ${i + 1} 单元 ${formatNumber(i)}`),
     ]
       .filter(Boolean)
@@ -477,7 +481,9 @@ export function EpisodeShotOverview({ project, units, onEdit }: Props) {
                     : null;
                 const dependencyText =
                   group.unit?.predecessor
-                    ? group.predecessorIndex >= 0
+                    ? group.unit.inherit_tail === false
+                      ? "按序生成 · 独立起幅"
+                      : group.predecessorIndex >= 0
                       ? `承接单元 ${formatNumber(group.predecessorIndex)} 尾帧`
                       : "承接前序尾帧"
                     : "独立开场";
@@ -556,12 +562,23 @@ export function EpisodeShotOverview({ project, units, onEdit }: Props) {
                                 {entry.actionText}
                               </span>
 
+                              {!compact && shot.staging && (shot.staging.start_state || shot.staging.end_state) && (
+                                <span className={styles.staging}>
+                                  {[shot.staging.start_state, shot.staging.end_state].filter(Boolean).join(" → ")}
+                                  {!!shot.staging.silent_characters?.length && (
+                                    <> · {shot.staging.silent_characters.join("、")}全镜静默</>
+                                  )}
+                                </span>
+                              )}
                               {dialogue.length > 0 && (
                                 <span className={styles.dialogueList}>
                                   {dialogue.map((line, lineIdx) => (
                                     <span key={lineIdx} className={styles.dialogueLine}>
                                       <span className={styles.speaker}>
                                         {line.speaker}
+                                        {line.voice_kind && line.voice_kind !== "onscreen"
+                                          ? " · " + ({ inner: "心声", narration: "旁白", offscreen: "画外音" }[line.voice_kind])
+                                          : ""}
                                       </span>
                                       <span className={styles.utterance}>
                                         「{line.text}」

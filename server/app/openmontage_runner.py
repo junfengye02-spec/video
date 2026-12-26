@@ -42,6 +42,7 @@ from server.app.generation_units.publication import (
     generation_unit_billing_operation,
 )
 from server.app.h3_prompt import build_h3_prompt
+from server.app.generation_units.continuity import independent_opening, should_inherit_tail
 from server.app.h3_references import h3_image, select_h3_references
 from server.app.keyring import key_environment
 from server.app.media_files import (
@@ -1568,9 +1569,7 @@ def _unit_request_inputs(
     h3 = model == H3_VIDEO_MODEL or h3_short or lumen
     limit = _provider_reference_image_limit(providers)
     predecessor = generation_unit.get("predecessor_unit_id")
-    inherited = bool(
-        predecessor and not shot["continuity"].get("explicit_user_first_frame_asset_id")
-    )
+    inherited = should_inherit_tail(generation_unit, source_shots[0])
     text_references = []
     if h3 or muse:
         ceiling = H3_SHORT_REFERENCE_LIMIT if h3_short else VIDEO_CATALOG[model]["video_image_limit"]
@@ -1579,12 +1578,15 @@ def _unit_request_inputs(
     if muse:
         shot["asset_ids"].sort(key=lambda aid: assets.get(str(aid), {}).get("kind") != "character")
     # Preserve existing Muse ordering when the actual sheets already fit.
-    if h3 or (muse and len(shot["asset_ids"]) + int(inherited) > limit):
+    has_start = inherited or bool(
+        (h3 or muse) and resolve_shot_keyframe_paths(project_dir, shot, assets)[0]
+    )
+    if h3 or (muse and len(shot["asset_ids"]) + int(has_start) > limit):
         linked = shot["asset_ids"]
         shot["asset_ids"], assets = select_h3_references(
             shot["asset_ids"],
             assets,
-            has_start=inherited or bool(resolve_shot_keyframe_paths(project_dir, shot, assets)[0]),
+            has_start=has_start,
             limit=limit,
             preferred_images=limit if muse or h3_short or lumen else 3,
             prefer_props=(h3_short or lumen) and inherited,
@@ -1673,6 +1675,13 @@ def _unit_request_inputs(
             purpose = "end_frame" if index else "start_frame"
         deferred = inherited and index == 0
         data = None if preview and deferred else Path(path).read_bytes()
+        # Compare original bytes before resizing or extracting a face crop.
+        forbidden = generation_unit.get("forbidden_tail_sha256")
+        if forbidden and data and hashlib.sha256(data).hexdigest() == forbidden:
+            raise VideoModelInputError(
+                "independent_opening_uses_previous_tail",
+                "独立机位引用了前序尾帧，请换用本镜构图图或人物、场景资产。",
+            )
         mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
         row = {"role": purpose, "asset_id": None if deferred else asset_id}
         if h3 and role and data:
@@ -1697,6 +1706,17 @@ def _unit_request_inputs(
         roles[len(image_rows) + 1] = role
         attach(row, body, "image/png")
     selector["encoded_images"] = encoded
+    if any(s.get("staging") for s in source_shots):
+        # Face and body crops from the same sheet are intentional. Reusing
+        # exactly the same source for two distinct actors is not.
+        sheet_owners = {}
+        for row in image_rows:
+            if row["role"] != "character":
+                continue
+            owner = (assets.get(row["asset_id"]) or {}).get("character_id") or row["asset_id"]
+            digest = row.get("source_sha256") or row["sha256"]
+            if digest and owner and sheet_owners.setdefault(digest, owner) != owner:
+                error = error or "duplicate_character_reference"
     if operation == "first_last_frame_to_video" and len(paths) < 2:
         error = "frame_reference_missing"
     if "predecessor_unit_id" in generation_unit:
@@ -1743,8 +1763,10 @@ def _unit_request_inputs(
             if other_labels:
                 selector["prompt"] += "\n场景与道具保持一致：" + "、".join(other_labels) + "。"
         elif not error and image_rows:
+            staged = any(s.get("staging") for s in source_shots)
+            seedance = staged and "seedance" in model.lower()
             bindings = [
-                f"Image {row['image_index']}: {row['role']}"
+                (f"@图片{row['image_index']}" if seedance else f"Image {row['image_index']}") + f": {row['role']}"
                 + (
                     f" ({roles[row['image_index']]['label']})"
                     if row["image_index"] in roles
@@ -1758,7 +1780,8 @@ def _unit_request_inputs(
             if any(row["role"] == "character" for row in image_rows):
                 if image_rows[0]["role"] == "start_frame":
                     bindings.append(
-                        "Start from Image 1 for camera, pose, lighting and movement. "
+                        ("Start from @图片1" if seedance else "Start from Image 1")
+                        + " for camera, pose, lighting and movement. "
                         "For anyone obscured or offscreen at the cut, use their named "
                         "character reference when they return, including reverse angles."
                     )
@@ -2069,6 +2092,11 @@ def _generation_unit_request_shot(
     first = dict(source_shots[0])
     last = source_shots[-1]
     continuity = dict(first.get("continuity") or {})
+    if independent_opening(first) and not should_inherit_tail(generation_unit, first):
+        continuity.pop("inherited_first_frame_asset_id", None)
+        continuity["inherit_previous_tail"] = False
+        if (continuity.get("first_frame") or {}).get("source") == "inherited":
+            continuity.pop("first_frame", None)
     last_continuity = last.get("continuity")
     if isinstance(last_continuity, dict) and isinstance(
         last_continuity.get("last_frame"), dict

@@ -3,6 +3,8 @@
 import re
 
 from server.app.video_catalog import LUMEN_H3_STITCH
+from server.app.staging_review import blocking_notes, voice_notes
+from server.app.generation_units.continuity import should_inherit_tail
 from server.app.generation_units.prompt import (
     compile_generation_unit_prompt,
     generation_unit_prompt_contract,
@@ -38,23 +40,28 @@ def _context(compiled, unit, shots):
     return style, locks, "\n".join(extra)
 
 
-def _references(rows, assets, locks, *, lumen=False):
+def _references(rows, assets, locks, *, lumen=False, relay=True, subjects=False):
     phrases = []
     characters = False
+    actor = 0
     for row in rows:
         index = row["image_index"]
-        number = f"<Picture {index}>" if lumen else f"图{index}"
+        number = f"<Picture {index}>" if lumen or subjects else f"图{index}"
         role = row["role"]
         asset = assets.get(row.get("asset_id")) or {}
         label = asset.get("label") or asset.get("name")
         if role == "start_frame":
             phrases.append(
                 f"首帧严格承接{number}的构图、站位、动作、道具与光线，接着演，不重演前一动作。"
+                if relay else f"开场按{number}确定机位、站位和光线，人物身份按各自造型图。"
             )
         elif role == "end_frame":
             phrases.append(f"末帧自然落到{number}的构图和姿态。")
         elif role == "character":
             characters = True
+            actor += 1
+            if subjects:
+                number = f"<Subject {actor}> as {number}"
             name = label or "人物"
             sheet = "五视图" if "五视图" in str(asset.get("prompt")) else "造型参考"
             lock = locks.pop(name, "")
@@ -87,8 +94,9 @@ def _dialogue(segment, text, names):
             if start is not None and end is not None
             else ""
         )
+        note = voice_notes(line)
         if line.get("source") == "dub":
-            lines.append(timing + "此句后期配音，现场不生成人声。")
+            lines.append(timing + "此句后期配音，现场不生成人声。" + note)
             continue
         words = str(line.get("text") or "").strip()
         if not words:
@@ -101,10 +109,17 @@ def _dialogue(segment, text, names):
             if re.search("旁白|画外音|内心|独白", speaker)
             else speaker + delivery + "说"
         )
+        if line.get("voice_kind") in ("inner", "offscreen", "narration"):
+            mode = {"inner": "心声", "offscreen": "画外音", "narration": "旁白"}[line["voice_kind"]]
+            voice = speaker + (mode if mode not in speaker else "") + delivery
         if words in text:
             lines.append(f"{timing}{voice}上述原句，仅一次。")
+        elif segment.get("staging") and segment.get("subject_tags"):
+            lines.append(f"{timing}{voice} <d>[Chinese]{words}</d>。")
         else:
             lines.append(f"{timing}{voice}：“{words}”")
+        if note:
+            lines.append(note)
     return "".join(lines)
 
 
@@ -200,7 +215,7 @@ def _beat(segment, shot, names, *, first, single_take, scene, relay):
         and segment["action_progress"] not in text
     ):
         text = _sentence(text) + segment["action_progress"]
-    result = timing + lead + (details + "，" if details else "") + _sentence(text)
+    result = timing + lead + blocking_notes(segment.get("staging")) + (details + "，" if details else "") + _sentence(text)
     result += _dialogue(segment, text, names)
     if (
         after
@@ -267,9 +282,19 @@ def build_h3_prompt(
     if len(segments) == 1 and not segments[0]["end_seconds"] and duration:
         segments[0]["end_seconds"] = duration
     relay = any(r["role"] == "start_frame" for r in image_rows)
+    lumen = unit.get("model_id") == LUMEN_H3_STITCH
+    staged = any(shot.get("staging") for shot in source_shots)
+    subjects = staged and not lumen
+    relay = relay and (not staged or should_inherit_tail(unit, source_shots[0]))
     lines = [_sentence(style) + _references(
-        image_rows, assets, locks, lumen=unit.get("model_id") == LUMEN_H3_STITCH,
+        image_rows, assets, locks, lumen=lumen, relay=relay, subjects=subjects,
     )]
+    if staged:
+        lines[0] += "各切点延续现场底噪；只按标注发声，不加旁白、配乐、字幕或水印。"
+        if unit.get("predecessor_unit_id") and not relay:
+            lines[0] += "新机位独立起幅，保持上段站位、持物手与光向。"
+        for segment in segments:
+            segment["subject_tags"] = subjects
     single_take = any(
         re.search(r"一镜到底|全程不切镜|one continuous take", s, re.IGNORECASE)
         for s in (style, extra, *(segment["prompt"] for segment in segments))

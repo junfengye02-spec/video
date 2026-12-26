@@ -7,6 +7,7 @@ import { GenerationModelPicker } from "../generation/GenerationModelPicker";
 import { batches, errorText, parseEpisodes, type Ratio, type Run } from "./episodeBatch";
 import { getCleanupSettings } from "../admin/scriptCleanup";
 import { parseScript } from "./scriptImport";
+import { ScriptCompletion } from "./ScriptCompletion";
 import { readWordScript } from "./wordImport";
 import { EpisodeTemplates } from "./EpisodeTemplates";
 import { readModels } from "./modelDefaults";
@@ -315,6 +316,9 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
                 : `${lengths[0]} / 10000 字`)}
             </small>
           </div>
+
+          {script.trim() && <ScriptCompletion script={script} parsed={parsed} model={textModel}
+            disabled={busy} onApply={onScript} />}
 
           {parts.length > 1 && <details className={createStyles.scopeDetails}>
             <summary className={createStyles.scopeSummary}>

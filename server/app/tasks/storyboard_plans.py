@@ -13,7 +13,7 @@ from server.app.billing.execution import (
     ProviderResultUnavailable,
 )
 from server.app.billing.service import ProviderPricingUnavailable
-from server.app.lianjing import storyboard_versions, template_versions
+from server.app.lianjing import repair_ids, storyboard_versions, template_versions
 from server.app.lianjing.versions import using_templates
 from server.app.projects.models import EpisodeItem, EpisodeRun
 from server.app.projects.repository import ProjectRepository
@@ -56,7 +56,7 @@ def execute_storyboard_plan(
         with session_factory() as db, using_templates(db, frozen or {}):
             repair = payload.get("repair")
             expected = (
-                template_versions(18, 10)
+                template_versions(*repair_ids())
                 if repair
                 else storyboard_versions(payload.get("script_ratio"))
             )

@@ -6,7 +6,7 @@ import { EpisodeTemplates } from "./EpisodeTemplates";
 afterEach(() => {cleanup(); vi.restoreAllMocks();});
 
 it("loads a read-only grouped catalog on first expansion", async () => {
-  const templates = Array.from({length:18}, (_, i) => ({
+  const templates = Array.from({length:22}, (_, i) => ({
     id: String(i+1).padStart(2, "0"), title: "规则" + (i+1), version: "1.0",
     body: "正文" + (i+1), delivery:"仅本阶段", purpose: "测试用途",
   }));
@@ -15,11 +15,11 @@ it("loads a read-only grouped catalog on first expansion", async () => {
   expect(read).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText(/内置提示词/));
   await screen.findByRole("navigation",{name:"提示词目录"});
-  expect(screen.getAllByRole("button",{name:/规则/})).toHaveLength(18);
+  expect(screen.getAllByRole("button",{name:/规则/})).toHaveLength(22);
   expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button",{name:/18 规则18/}));
-  expect(screen.getByRole("button",{name:/18 规则18/})).toHaveAttribute("aria-current","true");
-  expect(screen.getByText("正文18")).toBeVisible();
+  fireEvent.click(screen.getByRole("button",{name:/22 规则22/}));
+  expect(screen.getByRole("button",{name:/22 规则22/})).toHaveAttribute("aria-current","true");
+  expect(screen.getByText("正文22")).toBeVisible();
   expect(read).toHaveBeenCalledTimes(1);
   expect(read).toHaveBeenCalledWith("/api/episode-templates", {method:"GET"});
 });

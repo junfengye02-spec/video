@@ -19,6 +19,7 @@ const groups = [
   ["美术与资产", 4, 8],
   ["镜头与声音", 8, 12],
   ["生成与检查", 12, 18],
+  ["补全与调度", 18, 22],
 ] as const;
 
 export function EpisodeTemplates({ expanded = false }: { expanded?: boolean } = {}) {
@@ -29,7 +30,7 @@ export function EpisodeTemplates({ expanded = false }: { expanded?: boolean } = 
   }}>
     <summary>
       <span className={styles.summaryLead}>
-        <BookOpen size={14} aria-hidden />内置提示词 · 18 套
+        <BookOpen size={14} aria-hidden />内置提示词 · 22 套
       </span>
       <ChevronDown size={14} className={styles.chevron} aria-hidden />
     </summary>

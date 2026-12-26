@@ -11,6 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
+from server.app.generation_units.continuity import independent_opening
 from server.app.video_catalog import H3_PER_CALL_MODEL, H3_VIDEO_MODEL, LUMEN_H3_STITCH, MUSE_VIDEO_MODEL, VIDEO_CATALOG
 
 VideoOperation = Literal[
@@ -554,13 +555,21 @@ def request_duration_seconds(
 def operation_for_shot(shot: Mapping[str, Any]) -> VideoOperation:
     continuity = shot.get("continuity")
     value = continuity if isinstance(continuity, Mapping) else {}
-    first = _ready_frame(value.get("first_frame"))
+    independent = independent_opening(shot)
+    frame = value.get("first_frame")
+    if independent and isinstance(frame, Mapping) and frame.get("source") == "inherited":
+        frame = None
+    first = _ready_frame(frame) or (
+        not frame and bool(value.get("explicit_user_first_frame_asset_id"))
+    )
     last = _ready_frame(value.get("last_frame"))
     regeneration = str(shot.get("status") or "") == "complete"
     if regeneration and first and last:
         return "first_last_frame_to_video"
     if first or (
-        value.get("mode") == "carry" and value.get("inherit_previous_tail") is True
+        not independent
+        and value.get("mode") == "carry"
+        and value.get("inherit_previous_tail") is True
     ):
         return "image_to_video"
     return "text_to_video"

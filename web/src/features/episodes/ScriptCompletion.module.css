@@ -1,0 +1,26 @@
+.comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: var(--space-3);
+  min-width: 0;
+}
+.finding,
+.comparison > div {
+  min-width: 0;
+  font-size: 0.8125rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.finding p,
+.comparison pre {
+  font: inherit;
+  margin: var(--space-1) 0;
+  max-height: 16rem;
+  white-space: pre-wrap;
+  overflow: auto;
+}
+.finding p {
+  color: var(--color-ink-secondary);
+  border-left: 2px solid var(--color-accent);
+  padding-left: var(--space-2);
+}

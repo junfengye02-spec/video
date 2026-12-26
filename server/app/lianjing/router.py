@@ -30,7 +30,7 @@ def _public(item):
 
 
 def _number(key: str):
-    if key not in {f"{n:02}" for n in range(1, 19)}:
+    if key not in {f"{n:02}" for n in range(1, 23)}:
         raise HTTPException(404, "模板不存在")
     return int(key)
 
@@ -42,7 +42,7 @@ def episode_templates(
 ):
     with using_templates(db):
         return {
-            "templates": [_public(template(n)) for n in range(1, 19)],
+            "templates": [_public(template(n)) for n in range(1, 23)],
             "can_manage": current.role == "admin",
         }
 

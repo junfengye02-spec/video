@@ -547,6 +547,7 @@ export interface ShotFrameReference {
 }
 
 export interface ShotContinuity {
+  boundary?: "auto" | "scene_first_shot" | "same_angle_continue" | "cut_or_reverse";
   mode: ShotContinuityMode;
   inherit_previous_tail: boolean;
   explicit_user_first_frame_asset_id: string | null;
@@ -566,7 +567,20 @@ export interface Shot {
   can_end_unit?: boolean;
   predecessor_shot_id?: string | null;
   source_paragraphs?: number[];
-  dialogue?: { speaker: string; text: string; start_seconds?: number | null; end_seconds?: number | null; source: "native" | "dub" }[];
+  round_id?: string | null;
+  staging?: {
+    opening_characters?: string[];
+    visible_characters?: string[];
+    silent_characters?: string[];
+    start_state?: string;
+    end_state?: string;
+    move_evidence?: string;
+    positions?: Record<string, string>;
+    gaze?: Record<string, string>;
+    props_in?: Record<string, string>;
+    props_out?: Record<string, string>;
+  } | null;
+  dialogue?: { speaker: string; text: string; line_id?: string | null; silent_characters?: string[]; voice_kind?: "onscreen" | "offscreen" | "narration" | "inner"; start_seconds?: number | null; end_seconds?: number | null; source: "native" | "dub" }[];
   id: string;
   scene_id: string;
   index: number;
