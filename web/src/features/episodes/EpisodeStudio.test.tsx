@@ -9,7 +9,7 @@ import { defaultsKey } from "./modelDefaults";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); localStorage.removeItem(defaultsKey); });
 
-function setup(configured = true, initialScript = "推门。\n---\n回头。") {
+function setup(configured = true, initialScript = "推门。\n---\n回头。", flexibleLumen = false) {
   if (!vi.isMockFunction(httpClient.json)) {
     vi.spyOn(httpClient, "json").mockResolvedValue({enabled:false, model:"gpt-6.3-astra"});
   }
@@ -29,8 +29,14 @@ function setup(configured = true, initialScript = "推门。\n---\n回头。") {
       ...profile, model_id: "Dreamina Seedance 2.6 flash", min_duration_seconds: null, max_duration_seconds: null,
       duration_mode: "fixed", fixed_duration_seconds: 10,
     }, {
-      ...profile, model_id: "lumen-h3-30s-stitch", min_duration_seconds: null, max_duration_seconds: null,
-      duration_mode: "fixed", fixed_duration_seconds: 16,
+      ...profile, model_id: "lumen-h3-30s-stitch",
+      ...(flexibleLumen ? {
+        duration_mode: "flexible" as const, fixed_duration_seconds: null,
+        min_duration_seconds: 16, max_duration_seconds: 30, step_duration_seconds: 1,
+      } : {
+        duration_mode: "fixed" as const, fixed_duration_seconds: 16,
+        min_duration_seconds: null, max_duration_seconds: null,
+      }),
     }] : [],
   }));
   vi.spyOn(batches, "list").mockResolvedValue({runs: []});
@@ -231,6 +237,15 @@ it("shows the 16 second request duration without replacing the Lumen model or st
   fireEvent.click(screen.getByText("高级设置"));
   expect(await screen.findByText(/每个视频单元固定请求 16 秒。该渠道固定为 720p 档/)).toBeVisible();
   expect(screen.getByRole("button", {name: "分镜视频"})).toHaveTextContent("lumen-h3-30s-stitch");
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("keeps the Lumen resolution visible when the admin allows flexible durations", async () => {
+  localStorage.setItem(defaultsKey, JSON.stringify({video: "lumen-h3-30s-stitch"}));
+  const start = setup(true, "推门。", true);
+  expect(await screen.findByText(/单次生成 16–30 秒/)).toBeVisible();
+  expect(screen.getByText("该渠道固定为 720p 档。")).toBeVisible();
+  expect(screen.queryByText(/每个视频单元固定请求/)).toBeNull();
   expect(start).not.toHaveBeenCalled();
 });
 

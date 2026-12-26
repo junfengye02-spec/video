@@ -449,9 +449,10 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
                   min={1} max={7200} disabled={busy} onChange={e => setSeconds(e.target.value)} />
               </label>}
             </div>
-            {videoModel === "lumen-h3-30s-stitch" && videoProfile?.duration_mode === "fixed" && (
+            {videoModel === "lumen-h3-30s-stitch" && (
               <small className={createStyles.help}>
-                每个视频单元固定请求 {videoProfile.fixed_duration_seconds} 秒。该渠道固定为 720p 档。
+                {videoProfile?.duration_mode === "fixed" && `每个视频单元固定请求 ${videoProfile.fixed_duration_seconds} 秒。`}
+                该渠道固定为 720p 档。
               </small>
             )}
             {videoProfile?.duration_mode === "flexible" && videoProfile.step_duration_seconds === 1 && (
