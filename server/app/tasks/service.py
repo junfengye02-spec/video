@@ -1756,9 +1756,19 @@ class TaskService:
         self, batch: TaskBatch, *, include_items: bool
     ) -> TaskBatchResponse:
         items = self._items(batch.id) if include_items else []
-        dependency_map = (
-            self._dependency_statuses([item.id for item in items]) if items else {}
-        )
+        # Workers can advance between SELECTs. Read only edges here and use
+        # the same status snapshot for each item and every reference to it.
+        dependency_map: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        if items:
+            statuses = {item.id: item.status for item in items}
+            edges = self.db.execute(
+                select(TaskDependency.task_item_id, TaskDependency.depends_on_item_id)
+                .where(TaskDependency.batch_id == batch.id)
+                .order_by(TaskDependency.created_at, TaskDependency.depends_on_item_id)
+            )
+            for item_id, parent_id in edges:
+                if parent_id in statuses:
+                    dependency_map[item_id].append((parent_id, statuses[parent_id]))
         return TaskBatchResponse(
             id=batch.id,
             project_id=batch.project_id,

@@ -775,6 +775,30 @@ def test_submission_is_idempotent_and_rejects_key_reuse_with_new_payload(task_st
         _submit(task_store, changed)
 
 
+def test_batch_dependencies_share_item_snapshot_during_claim(task_store, monkeypatch):
+    batch_id, _ = _submit(task_store, _request(key="read-race", items=[
+        {"idempotency_key": "first", "input": {}},
+        {"idempotency_key": "second", "input": {}, "depends_on": ["first"]},
+    ]))
+    with task_store() as db:
+        service = TaskService(db)
+        read_items = service._items
+
+        def claim_after_read(batch_id):
+            items = read_items(batch_id)
+            with task_store() as worker:
+                TaskService(worker).transition_item(items[0].id, "running")
+                worker.commit()
+            return items
+
+        monkeypatch.setattr(service, "_items", claim_after_read)
+        response = service.batch_response(db.get(TaskBatch, batch_id), include_items=True)
+        first, last = response.items
+        assert last.dependencies[0].item_id == first.id
+        assert last.dependencies[0].status == first.status == "queued"
+    assert _items(task_store, batch_id)[0].status == "running"
+
+
 def test_dependencies_block_unlock_and_propagate_failure(task_store):
     successful_id, _ = _submit(
         task_store,
