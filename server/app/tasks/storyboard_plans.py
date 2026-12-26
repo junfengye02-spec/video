@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -23,6 +24,7 @@ from server.app.provider.newapi import (
     NewApiRateLimited,
 )
 from server.app.script_cleanup_billing import billed_cleanup
+from server.app.script_completion_billing import billed_completion
 from server.app.storage import WorkbenchStore
 from server.app.storyboard_generator import (
     generate_short_drama_storyboard_billed_result,
@@ -58,7 +60,7 @@ def execute_storyboard_plan(
             expected = (
                 template_versions(*repair_ids())
                 if repair
-                else storyboard_versions(payload.get("script_ratio"))
+                else storyboard_versions(payload.get("script_ratio"), completion=bool(payload.get("completion_model")))
             )
             if frozen is not None and frozen != expected:
                 raise ValueError("Frozen storyboard templates unavailable")
@@ -85,13 +87,21 @@ def execute_storyboard_plan(
             with newapi_context(settings) as newapi:
                 shared = payload.get("shared_bible")
                 cleanup_metadata = {}
+                completion_metadata = {}
+                script = str(payload["prompt"])
+                if payload.get("completion_model") and payload.get("script_ratio") and not repair:
+                    script, completion_metadata = billed_completion(
+                        db=db, newapi=newapi, settings=settings, media_store=media_store,
+                        context=context,
+                    )
+                    context.report_progress(12)
                 if payload.get("cleanup_model") and payload.get("script_ratio") and not repair:
                     cleanup, cleanup_metadata = billed_cleanup(
                         db=db,
                         newapi=newapi,
                         settings=settings,
                         media_store=media_store,
-                        context=context,
+                        context=replace(context, input_snapshot={**payload, "prompt": script}),
                     )
                     context.report_progress(20)
                     if cleanup is not None:
@@ -104,7 +114,7 @@ def execute_storyboard_plan(
                     user_id=context.owner_user_id,
                     project_id=context.project_id,
                     title=project.title,
-                    prompt=str(payload["prompt"]),
+                    prompt=script,
                     model=str(payload["text_model"]),
                     shot_count=payload.get("shot_count"),
                     shared_bible=shared,
@@ -146,6 +156,8 @@ def execute_storyboard_plan(
         ) from exc
 
     if payload.get("script_ratio"):
+        if completion_metadata:
+            generated.value["storyboard"]["template_versions"] = expected
         bible = generated.value["series_bible"]
         rules = bible.get("visual_rules")
         bible["visual_rules"] = {
@@ -156,6 +168,7 @@ def execute_storyboard_plan(
     return TaskExecutionResult(
         {
             **cleanup_metadata,
+            **completion_metadata,
             "billing_job_id": generated.job_id,
             "plan": generated.value,
             "request_fingerprint": str(payload["request_fingerprint"]),

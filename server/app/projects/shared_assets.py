@@ -1,5 +1,6 @@
 """Episode-local copies of verified references across episodes."""
 
+from collections import Counter
 from fastapi import HTTPException
 from sqlalchemy import select
 
@@ -56,6 +57,83 @@ def _episode_sources(db, run_id, project_id, *, references=False):
         yield source, run.owner_user_id, item.script
 
 
+def _previous_import(db, run_id, project_id):
+    """A second import may use only this user's same episode and visual brief."""
+    run = db.get(EpisodeRun, run_id)
+    item = db.get(EpisodeItem, project_id)
+    target = db.get(ProjectRecord, project_id)
+    if (not run or not run.options.get("reuse_import_assets") or not item or not target
+            or item.run_id != run.id or target.owner_user_id != run.owner_user_id):
+        return
+    original = item.details.get("original_script") or item.script
+    query = (
+        select(EpisodeItem, EpisodeRun)
+        .join(EpisodeRun, EpisodeRun.id == EpisodeItem.run_id)
+        .join(ProjectRecord, ProjectRecord.id == EpisodeItem.project_id)
+        .where(
+            EpisodeRun.id != run.id,
+            EpisodeRun.owner_user_id == run.owner_user_id,
+            EpisodeRun.status.in_(("paused", "complete", "attention", "review", "requests")),
+            EpisodeItem.position == item.position,
+            EpisodeItem.title == item.title,
+            EpisodeItem.stage.in_(("preview", "requests", "videos", "compose", "rendering", "complete")),
+            ProjectRecord.owner_user_id == run.owner_user_id,
+        )
+        .order_by(EpisodeRun.created_at.desc(), EpisodeRun.id.desc())
+    )
+    for previous, other in db.execute(query):
+        if (original.strip() != (previous.details.get("original_script") or previous.script).strip()
+                or item.details.get("script_context") != previous.details.get("script_context")
+                or any(run.options.get(k) != other.options.get(k) for k in ("ratio", "style", "script_info"))):
+            continue
+        yield previous, run.owner_user_id, original
+
+
+def _primary(record):
+    return (
+        record.get("kind") in {"scene", "prop", "character"}
+        and record.get("source_type", "ai_generated") == "ai_generated"
+        and record.get("reference_purpose", "primary") == "primary"
+        and not record.get("needs_review")
+        and record.get("status") == "ready"
+        and record.get("media_asset_id") and record.get("generation_job_id")
+        and record.get("reference_images") and record.get("prompt")
+        and record.get("id") and record.get("label")
+        and isinstance(record.get("version"), int) and record["version"] >= 2
+        and (record["kind"] != "character" or (record.get("character_id") and record.get("look_id")))
+    )
+
+
+def import_catalog(db, store, run_id, project_id):
+    """Give the director continuity anchors only. Never send paths or prior shot lists."""
+    repo = MediaAssetRepository(db, store)
+    keys = ("id", "kind", "label", "description", "character_id", "look_id")
+    for previous, owner, _ in _previous_import(db, run_id, project_id):
+        catalog = []
+        for record in store.read_asset_library(previous.project_id):
+            if not _primary(record):
+                continue
+            asset = repo.get_owned(record["media_asset_id"], owner)
+            if (asset and asset.origin_project_id == previous.project_id and asset.status == "ready"
+                    and asset.source_type == "ai_generated"
+                    and asset.generation_job_id == record["generation_job_id"]
+                    and asset.storage_path == record["reference_images"][0]
+                    and (asset.label, asset.kind, asset.prompt) == (record["label"], record["kind"], record["prompt"])):
+                try:
+                    if _candidate_path(store, previous.project_id, asset, project_id) is None:
+                        continue
+                except (HTTPException, OSError, ValueError):
+                    continue
+                catalog.append({k: record[k] for k in keys if record.get(k)})
+        if catalog:
+            return catalog
+    return []
+
+
+def reuse_import_references(db, store, run_id, project_id):
+    return reuse_references(db, store, run_id, project_id, reimport=True)
+
+
 def shared_bible(db, store, run_id, project_id):
     """Carry forward visible identity only. Exclude arcs, relationships and story roles."""
     characters = {}
@@ -107,7 +185,7 @@ def _candidate_path(store, source_id, asset, target_id):
     return source, destination, relative
 
 
-def reuse_references(db, store, run_id, project_id, *, waiting=None):
+def reuse_references(db, store, run_id, project_id, *, waiting=None, reimport=False):
     # Reuse the same journal and version-checked binding as generated asset publication.
     from server.app.main import (
         WORKFLOW_ARTIFACT_PATHS,
@@ -119,26 +197,47 @@ def reuse_references(db, store, run_id, project_id, *, waiting=None):
     targets = {
         item["id"]: item
         for item in store.read_asset_library(project_id)
-        if item.get("kind") in {"character", "prop"}
+        if item.get("kind") in ({"character", "prop", "scene"} if reimport else {"character", "prop"})
         and not item.get("reference_images")
         and not item.get("needs_review")
         and item.get("prompt")
         and item.get("reference_purpose", "primary") == "primary"
     }
     reused = []
-    for episode, owner, _ in _episode_sources(db, run_id, project_id, references=True):
+    sources = (_previous_import(db, run_id, project_id) if reimport
+               else _episode_sources(db, run_id, project_id, references=True))
+    fields = ("kind", "label", "character_id", "look_id")
+    if not reimport:
+        fields += ("prompt",)
+    for episode, owner, _ in sources:
         source_id = episode.project_id
         if not targets:
             break
-        for record in store.read_asset_library(source_id):
-            target = targets.get(record.get("id"))
+        source_records = store.read_asset_library(source_id)
+        if reimport:
+            def identity(asset):
+                return tuple(asset.get(k) for k in fields)
+
+            # IDs belong to the new plan. Names are safe anchors only when
+            # exactly one outfit/state on each side resolves to that name.
+            unique = Counter(identity(t) for t in targets.values())
+            source_records = [r for r in source_records if _primary(r)]
+            old = Counter(identity(r) for r in source_records)
+            by_identity = {
+                identity(t): t["id"] for t in targets.values()
+                if unique[identity(t)] == old[identity(t)] == 1
+            }
+        for record in source_records:
+            key = by_identity.get(identity(record)) if reimport else record.get("id")
+            target = targets.get(key)
             if (
                 not target
+                or (reimport and target.get("version", 1) != 1)
                 or record.get("needs_review")
                 or record.get("reference_purpose", "primary") != "primary"
                 or any(
                     record.get(k) != target.get(k)
-                    for k in ("kind", "label", "prompt", "character_id", "look_id")
+                    for k in fields
                 )
             ):
                 continue
@@ -154,7 +253,7 @@ def reuse_references(db, store, run_id, project_id, *, waiting=None):
             ):
                 waiting.add(target["id"])
             if (
-                record.get("version") != version + 1
+                (not reimport and record.get("version") != version + 1)
                 or record.get("status") != "ready"
                 or not record.get("media_asset_id")
             ):
@@ -172,7 +271,7 @@ def reuse_references(db, store, run_id, project_id, *, waiting=None):
                 or asset.generation_job_id != record.get("generation_job_id")
                 or record.get("reference_images", [])[:1] != [asset.storage_path]
                 or (asset.kind, asset.label, asset.prompt)
-                != (target["kind"], target["label"], target["prompt"])
+                != (target["kind"], target["label"], record["prompt"])
             ):
                 continue
             try:

@@ -234,3 +234,14 @@ it("leaves a new single episode draft idle until its own one-click action", asyn
   expect(send).toHaveBeenCalledWith("/api/episode-runs/r/episodes/start?append=true", {method:"POST", body:{positions:[0]}});
   await screen.findByText(/已加入 1 集/);
 });
+
+it.each([
+  ["applied", "已采用自动补全的剧本"],
+  ["unchanged", "剧本检查完成，无需补全"],
+  ["skipped", "已跳过自动补全，保留原文"],
+] as const)("在集详情中显示剧本补全结果 %s", (completion_status, label) => {
+  const initial = videoRun({completion_status, stage: "review", task_status: null});
+  render(<RunDashboard id={initial.id} initial={initial} />);
+  fireEvent.click(screen.getByRole("button", {name: /夜车/}));
+  expect(screen.getByText(label)).toBeVisible();
+});

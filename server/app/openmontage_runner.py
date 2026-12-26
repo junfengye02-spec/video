@@ -84,7 +84,10 @@ VIDEO_GENERATION_SIZES = {
     "4:3": "960x720",
     "3:4": "720x960",
 }
-MUSE_SIZES = {**VIDEO_GENERATION_SIZES, "1:1": "720x720", "21:9": "1680x720"}
+# Lumen Stitch exposes just the locked 720p tier. Delivery resolution
+# is independent of the requested source dimensions.
+LUMEN_SIZES = {**VIDEO_GENERATION_SIZES, "1:1": "720x720"}
+MUSE_SIZES = {**LUMEN_SIZES, "21:9": "1680x720"}
 VIDEO_OUTPUT_SIZES = {
     "16:9": (1920, 1080),
     "9:16": (1080, 1920),
@@ -617,7 +620,9 @@ def build_video_selector_inputs(
         "model_variant": video_model,
         "aspect_ratio": aspect_ratio,
         "size": (
-            MUSE_SIZES[aspect_ratio] if video_model == MUSE_VIDEO_MODEL else video_generation_size(aspect_ratio)
+            MUSE_SIZES[aspect_ratio] if video_model == MUSE_VIDEO_MODEL
+            else LUMEN_SIZES[aspect_ratio] if video_model == LUMEN_H3_STITCH
+            else video_generation_size(aspect_ratio)
         ),
         "duration": str(duration) if video_model in VIDEO_CATALOG else f"{duration:g}",
         "output_path": str(output_path),
@@ -910,6 +915,8 @@ def prepare_video_generation_request(
 
     # Keep the project's aspect ratio. NewAPI chooses 720p, H3 768p or the
     # adaptive H3 template for the requested duration, including 20/30s.
+    if model == LUMEN_H3_STITCH and not aspect_ratio and size == "720x720":
+        aspect_ratio = "1:1"
     aspect = aspect_ratio or next(
         (ratio for ratio, pixels in VIDEO_GENERATION_SIZES.items() if pixels == size),
         size,
@@ -924,7 +931,7 @@ def prepare_video_generation_request(
     if model == LUMEN_H3_STITCH:
         # OpenAI-compatible video route. Preserve the ordered images array
         # and override the duration suggested by the alias, including on quotes.
-        body["size"] = "720x720" if aspect == "1:1" else VIDEO_GENERATION_SIZES[aspect]
+        body["size"] = LUMEN_SIZES[aspect]
     # The two fixed 768p H3 models encode their duration in the model ID.
     fixed = len(durations) == 1
     if not fixed:
@@ -1897,6 +1904,11 @@ def generate_billed_generation_unit(
         project_aspect_ratio=project_aspect_ratio,
     )
     expected = generation_unit.get("request_preview")
+    if (model_id == LUMEN_H3_STITCH and expected and expected.get("size") == "1080x1080"
+            and selector_inputs["aspect_ratio"] == "1:1"):
+        # Legacy previews showed export dimensions. The wire request was
+        # already 720x720, so compare all other frozen fields unchanged.
+        expected = {**expected, "size": LUMEN_SIZES["1:1"]}
     if model_id == MUSE_VIDEO_MODEL and expected:
         expected = _bounded_muse_preview(expected, VIDEO_CATALOG[model_id]["video_image_limit"])
     if summary["error"] or (expected and expected != summary):

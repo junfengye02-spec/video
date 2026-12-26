@@ -450,7 +450,7 @@ export function VideoModelAdminPage() {
                         </span>
                       </label>}
                       {lumen ? <small id={validationId} className={invalid ? styles.validation : undefined}>
-                        {locale === "en" ? "16–30 seconds, whole seconds only." : "每个视频单元可设 16–30 秒，请填写整数。"}
+                        {locale === "en" ? "720p · Fixed by provider. Set 16–30 whole seconds per unit." : "720p · 渠道固定。每个视频单元可设 16–30 秒，请填写整数。"}
                       </small> : invalid ? <small id={validationId} className={styles.validation}>{draft.mode === "fixed" ? copy.invalidDuration : copy.invalidRule}</small> : null}
                       <Button
                         variant="primary"

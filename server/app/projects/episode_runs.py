@@ -54,6 +54,7 @@ class ScriptInfo(CredentialFreeRequest):
 class EpisodeInput(CredentialFreeRequest):
     context: str = Field(default="", max_length=6000)
     selected: bool = True
+    completion_reviewed: bool = False
     title: str = Field(min_length=1, max_length=255)
     script: str = Field(min_length=1, max_length=10000)
 
@@ -70,6 +71,8 @@ class RegroupInput(CredentialFreeRequest):
 
 class RunInput(CredentialFreeRequest):
     script_info: ScriptInfo | None = None
+    reuse_import_assets: bool = False
+    completion_model: str | None = Field(default=None, min_length=1, max_length=200)
     cleanup_model: str | None = Field(default=None, min_length=1, max_length=200)
     project_title: str | None = Field(default=None, max_length=255)
     idempotency_key: str = Field(min_length=8, max_length=128)
@@ -90,6 +93,10 @@ class RunInput(CredentialFreeRequest):
 
     @model_validator(mode="after")
     def validate_script(self):
+        if self.completion_model is not None:
+            self.completion_model = self.completion_model.strip()
+            if not self.completion_model:
+                raise ValueError("Blank completion model")
         if self.cleanup_model is not None:
             self.cleanup_model = self.cleanup_model.strip()
             if not self.cleanup_model:
@@ -185,7 +192,7 @@ def _response(db, run):
             **recovery,
             "completed": task.completed_items if task else 0, "total": task.total_items if task else 0,
             "task_status": task.status if task else None,
-            **{k: v for k, v in row.details.items() if k != "script_context"},
+            **{k: v for k, v in row.details.items() if k not in ("script_context", "original_script")},
             **({"provider_progress": readings.get(task.id, [])} if task and row.stage == "videos" else {}),
         })
     return {"id": run.id, "status": run.status, "episodes": episodes, "spent_units": spent,
@@ -208,7 +215,10 @@ def stage_run(db, owner_id, payload: RunInput, *, draft: bool, fingerprint: str)
         db.add(EpisodeItem(project_id=uuid.uuid4().hex, run_id=run.id,
                            position=index, stage="queued" if episode.selected and not draft else "draft",
                            title=episode.title, script=episode.script,
-                           details={"script_context": episode.context} if episode.context else {}))
+                           details={
+                               **({"script_context": episode.context} if episode.context else {}),
+                               **({"completion_reviewed": True} if episode.completion_reviewed else {}),
+                           }))
     return run
 
 
@@ -219,11 +229,17 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
     def start(payload: RunInput, current: Current, db: Database):
         # Preserve the original start key for clients that omit the new title.
         inputs = payload.model_dump(exclude={"project_title"} if payload.project_title is None else set())
+        if not payload.reuse_import_assets:
+            inputs.pop("reuse_import_assets")
+        if not payload.completion_model:
+            inputs.pop("completion_model")
         if not payload.cleanup_model:
             inputs.pop("cleanup_model")
         if not payload.script_info:
             inputs.pop("script_info")
         for episode in inputs["episodes"]:
+            if not episode["completion_reviewed"]:
+                episode.pop("completion_reviewed")
             if not episode["context"]:
                 episode.pop("context")
             if episode["selected"]:

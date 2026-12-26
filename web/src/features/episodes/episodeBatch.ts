@@ -20,6 +20,7 @@ export interface EpisodeProgress {
   asset_retry_key?: string;
   asset_failures?: {label: string; reason: string; retryable: boolean}[];
   provider_progress?: { position: number; progress: number }[];
+  completion_status?: "applied" | "unchanged" | "skipped";
   cleanup_status?: "complete" | "fallback" | "pending" | "awaiting_payment";
   reused_assets?: string[]; waiting_assets?: string[];
   repair_attempts?: number; priority?: boolean; manual_groups?: Grouping;

@@ -6,14 +6,20 @@ import { Button, Dialog, SelectMenu, Surface } from "../../shared/ui";
 import { GenerationModelPicker } from "../generation/GenerationModelPicker";
 import { batches, errorText, parseEpisodes, type Ratio, type Run } from "./episodeBatch";
 import { getCleanupSettings } from "../admin/scriptCleanup";
-import { parseScript } from "./scriptImport";
-import { ScriptCompletion } from "./ScriptCompletion";
+import { parseScript, type ParsedScript } from "./scriptImport";
+import { ScriptCompletion, type ManualCheck } from "./ScriptCompletion";
 import { readWordScript } from "./wordImport";
 import { EpisodeTemplates } from "./EpisodeTemplates";
 import { readModels } from "./modelDefaults";
 import { RunDashboard } from "./RunDashboard";
 import styles from "./EpisodeStudio.module.css";
 import createStyles from "./EpisodeCreate.module.css";
+
+type ReviewedEpisode = Pick<ParsedScript, "cast" | "outline" | "notes"> & {
+  model: string;
+  script: string;
+  context?: string;
+};
 
 interface Props {
   script: string;
@@ -52,6 +58,7 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
   const [auto, setAuto] = useState(true);
   const [reviewRequests, setReviewRequests] = useState(false);
   const [references, setReferences] = useState(true);
+  const [reuseImportAssets, setReuseImportAssets] = useState(true);
   const [videoProfile, setVideoProfile] = useState<VideoModelProfile | null>(null);
   const [videoModel, setVideoModel] = useState(() => readModels().video);
   const [imageModel, setImageModel] = useState(() => readModels().image);
@@ -69,6 +76,11 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
   const input = useRef<HTMLTextAreaElement>(null);
   const ctaRef = useRef<HTMLButtonElement>(null);
 
+  const [autoComplete, setAutoComplete] = useState(true);
+  const [completionOverride, setCompletionOverride] = useState<string>();
+  const completionModel = completionOverride ?? textModel;
+  const [manualCheck, setManualCheck] = useState<ManualCheck>("idle");
+  const [checks, setChecks] = useState<Record<number, ReviewedEpisode>>({});
   const [cleanup, setCleanup] = useState({ enabled: false, model: "gpt-6.3-astra" });
   const [preview, setPreview] = useState(0);
   const editedCleanup = useRef(false);
@@ -92,7 +104,22 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
   const selectedIndices = multiple
     ? episodes.map((_, i) => i).filter(i => !excluded.includes(i))
     : [0];
+  // The generation input for one episode is independent of its neighbours.
+  // Changing shared character notes, the outline or the model invalidates the review.
+  const reviewed = episodes.map((episode, i) => {
+    const prior = checks[i];
+    return prior?.model === completionModel && prior.script === episode.script && prior.context === episode.context &&
+      prior.cast === cast && prior.outline === outline && prior.notes === notes;
+  });
+  function markReviewed(index: number, source: ParsedScript) {
+    const {script, context} = source.episodes[index];
+    setChecks(previous => ({ ...previous, [index]: {
+      script, context, model: completionModel, cast: source.cast, outline: source.outline, notes: source.notes,
+    }}));
+  }
   const selectedCount = selectedIndices.length;
+  const reviewedCount = selectedIndices.filter(i => reviewed[i]).length;
+  const toCheck = selectedCount - reviewedCount;
   const rangeLabel = formatEpisodeRanges(selectedIndices);
   const shortRange = rangeLabel.length > 24 ? `已选 ${selectedCount} 集` : rangeLabel;
   const lengths = useMemo(() => episodes.map(e => Array.from(e.script).length), [episodes]);
@@ -111,7 +138,11 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
   const staged = !auto || reviewRequests;
   const picker = { strings: getStrings("zh").modelCatalog, compact: false, required: true, disabled: busy };
 
-  const blockReason = selectedCount === 0
+  const checkBlock = manualCheck === "checking" ? "正在检查剧本，请稍候"
+    : autoComplete && manualCheck === "decision" ? "请在「剧本检查与补全」中选择采用草稿或保留原文"
+    : autoComplete && manualCheck === "uncertain" ? "上次检查结果未确认，请重试检查或关闭自动补全"
+    : autoComplete && !completionModel.trim() ? "请选择补全模型" : "";
+  const blockReason = checkBlock || (selectedCount === 0
     ? "请至少选择 1 集"
     : !script.trim()
       ? "请先粘贴或导入剧本"
@@ -121,7 +152,7 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
           ? "请填写 1 至 7200 之间的秒数"
           : auto && configuredVideo !== true
             ? configuredVideo === null ? "正在检查视频模型，若无法加载请检查高级设置" : "请在高级设置中选择已配置时长的视频模型"
-            : "";
+            : "");
 
   const ctaLabel = selectedCount === 0
     ? "请选择分集"
@@ -147,6 +178,12 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
       : `目标 ${parsedSeconds || 0} 秒（最多自动延长 10%）`;
 
   const steps: string[] = [];
+  if (autoComplete) {
+    if (toCheck) steps.push(`检查并自动补全${multiple ? "所选 " + toCheck + " 集" : "剧本"}（${completionModel}，按文本用量计费）`);
+    if (reviewedCount) steps.push(`${multiple ? reviewedCount + " 集" : "剧本"}已手动核对，不重复补全或收取补全费用`);
+  } else {
+    steps.push("自动补全已关闭，按编辑框中的剧本制作");
+  }
   if (cleanup.enabled) steps.push(`按集标注场景和对白（${cleanup.model}，按文本用量计费）`);
   steps.push(`规划资产与分镜（${textModel}）`);
   if (!auto) {
@@ -217,11 +254,16 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
       project_title: parsed.title,
       ...(cast || outline || notes ? { script_info: { cast, outline, notes } } : {}),
       ...(cleanup.enabled ? { cleanup_model: cleanup.model } : {}),
-      episodes: episodes.map((ep, i) => ({ ...ep, selected: !multiple || !excluded.includes(i) })),
+      ...(autoComplete ? { completion_model: completionModel } : {}),
+      episodes: episodes.map((ep, i) => ({
+        ...ep, selected: !multiple || !excluded.includes(i),
+        ...(autoComplete && reviewed[i] ? { completion_reviewed: true } : {}),
+      })),
       style,
       ratio,
       auto,
       references,
+      reuse_import_assets: reuseImportAssets,
       review_requests: reviewRequests,
       allow_longer: policy !== "strict",
       concurrency: multiple ? Math.min(concurrency, episodes.length) : 1,
@@ -317,8 +359,29 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
             </small>
           </div>
 
-          {script.trim() && <ScriptCompletion script={script} parsed={parsed} model={textModel}
-            disabled={busy} onApply={onScript} />}
+          <div className={createStyles.completion}>
+            <div className={createStyles.completionControls}>
+              <label className={createStyles.checkRow}>
+                <input type="checkbox" checked={autoComplete} disabled={busy}
+                  onChange={e => setAutoComplete(e.target.checked)} />
+                <span>自动补全剧本</span>
+              </label>
+              <GenerationModelPicker {...picker} required={autoComplete} capability="text" label="补全模型"
+                value={completionModel} disabled={busy || manualCheck === "checking"}
+                onChange={value => setCompletionOverride(value === textModel ? undefined : value)} />
+            </div>
+            <small className={createStyles.help}>
+              {autoComplete
+                ? `导入和编辑不计费。确认制作后，自动检查${multiple ? "所选分集" : "剧本"}并补写缺失内容，按文本用量计费。`
+                : "仅在手动检查时使用补全模型。制作时保留编辑框中的剧本。"}
+              {completionOverride === undefined && "补全模型跟随导演，可单独更换。"}
+            </small>
+            {autoComplete && reviewedCount > 0 && <small role="status" className={createStyles.help}>
+              {multiple ? `已选分集中有 ${reviewedCount} 集` : "剧本"}已手动核对，制作时不再补全。
+            </small>}
+          </div>
+          <ScriptCompletion script={script} parsed={parsed} model={completionModel} reviewed={reviewed}
+            disabled={busy} onApply={onScript} onReviewed={markReviewed} onStatus={setManualCheck} />
 
           {parts.length > 1 && <details className={createStyles.scopeDetails}>
             <summary className={createStyles.scopeSummary}>
@@ -388,7 +451,7 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
             </div>
             {videoModel === "lumen-h3-30s-stitch" && videoProfile?.duration_mode === "fixed" && (
               <small className={createStyles.help}>
-                每个视频单元固定请求 {videoProfile.fixed_duration_seconds} 秒。建议先试一段，确认渠道实际返回的时长。
+                每个视频单元固定请求 {videoProfile.fixed_duration_seconds} 秒。该渠道固定为 720p 档。
               </small>
             )}
             {videoProfile?.duration_mode === "flexible" && videoProfile.step_duration_seconds === 1 && (
@@ -460,6 +523,15 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
                   onChange={e => setReferences(e.target.checked)} />
                 <span>自动准备参考图</span>
               </label>
+
+              <div>
+                <label className={createStyles.checkRow}>
+                  <input name="reuse_import_assets" type="checkbox" checked={reuseImportAssets} disabled={busy}
+                    onChange={e => setReuseImportAssets(e.target.checked)} />
+                  <span>沿用同一剧本的已有资产</span>
+                </label>
+                <small className={createStyles.help}>仅沿用本账号中分集原稿与设定均匹配的角色造型、场景和道具，不复用旧视频。</small>
+              </div>
 
               {multiple && <SelectMenu label="同时制作上限" disabled={busy} value={String(concurrency)}
                 onValueChange={n => setConcurrency(Number(n))}

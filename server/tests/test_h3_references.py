@@ -257,3 +257,20 @@ def test_same_sheet_cannot_describe_two_people(tmp_path):
     (tmp_path / "Lin.png").write_bytes((tmp_path / "Li.png").read_bytes())
     preview = preview_generation_unit_request(**args)
     assert preview["error"] == "duplicate_character_reference"
+
+
+def test_lumen_square_preview_matches_locked_tier_without_resizing_delivery(tmp_path):
+    import json
+    from server.app.openmontage_runner import VIDEO_OUTPUT_SIZES, prepare_video_generation_request
+
+    args = _example(tmp_path)
+    model = "lumen-h3-30s-stitch"
+    args.update(project_aspect_ratio="1:1")
+    args["generation_unit"].update(model_id=model, requested_duration_seconds=16)
+    preview = preview_generation_unit_request(**args)
+    assert preview["size"] == "720x720"
+    for size in ("720x720", "1080x1080"):
+        wire = prepare_video_generation_request(model=model, size=size, prompt="a\n---\nb", seconds=16)
+        body = json.loads(wire.content)
+        assert body["size"] == "720x720" and body["aspect_ratio"] == "1:1"
+    assert VIDEO_OUTPUT_SIZES["1:1"] == (1080, 1080)

@@ -168,7 +168,9 @@ from server.app.script_completion import router as script_completion_router
 from server.app.lianjing.versions import using_templates
 from server.app.script_cleanup_settings import router as script_cleanup_router
 from server.app.script_preparation import director_context
-from server.app.projects.shared_assets import bind_previous_episode_tail, shared_bible, reuse_references
+from server.app.projects.shared_assets import (
+    bind_previous_episode_tail, import_catalog, shared_bible, reuse_import_references, reuse_references,
+)
 from server.app.projects.models import EpisodeItem, EpisodeRun
 from server.app.projects import asset_retry
 from server.app.storyboard_generator import (
@@ -4890,12 +4892,19 @@ def create_app(
                     "storyboard_result_invalid",
                     "Storyboard task returned an invalid plan",
                 )
+            script = str(context.input_snapshot["prompt"])
+            if context.input_snapshot.get("completion_model") and result.get("completion_status") == "applied":
+                # The director parser binds project_brief to the exact text it received.
+                script = plan["series_bible"]["project_brief"]
+                creative_workflow["brief"] = {
+                    **creative_workflow["brief"], "story_outline": script[:6000]
+                }
             storyboard, workflow, continuity_plan = _publish_storyboard_plan_result(
                 db=publish_db,
                 workbench=store,
                 project=project,
                 creative_workflow=creative_workflow,
-                prompt=str(context.input_snapshot["prompt"]),
+                prompt=script,
                 video_model=str(context.input_snapshot["video_model"]),
                 text_model=str(context.input_snapshot.get("text_model") or ""),
                 result=deepcopy(plan),
@@ -5755,6 +5764,7 @@ def create_app(
 
     def queue_storyboard(
         project_id, authorized_project, workbench, db, settings, payload, shared_bible=None, cleanup_model=None,
+        completion_model=None,
     ):
         current_storyboard, creative_workflow = (
             _require_creative_brief_ready_for_planning(workbench, project_id)
@@ -5827,8 +5837,12 @@ def create_app(
                 frozen_input["shared_bible"] = shared_bible
             if cleanup_model:
                 frozen_input["cleanup_model"] = cleanup_model
+            if completion_model:
+                frozen_input["completion_model"] = completion_model
         with using_templates(db):
-            frozen_input["template_versions"] = storyboard_versions(frozen_input.get("script_ratio"))
+            frozen_input["template_versions"] = storyboard_versions(
+                frozen_input.get("script_ratio"), completion=bool(frozen_input.get("completion_model"))
+            )
         canonical = json.dumps(
             {"project_id": project_id, **frozen_input},
             ensure_ascii=False,
@@ -9105,12 +9119,28 @@ def create_app(
                 row.details = {**row.details, "shots": len(board.get("shots", [])),
                                "review_issues": [i["message"] for i in issues],
                                "templates": board.get("template_versions", {})}
+                if planned and opts.get("completion_model") and not row.details.get("completion_reviewed"):
+                    completion_status = db.scalar(select(
+                        TaskItem.result_snapshot["completion_status"].as_string()
+                    ).where(TaskItem.batch_id == task.id, TaskItem.position == 0))
+                    if completion_status:
+                        row.details = {**row.details, "completion_status": completion_status}
+                    if completion_status == "applied":
+                        # Keep the import for comparison. All later reviews, including
+                        # local repairs, must index the same script as the director.
+                        row.details = {**row.details, "original_script": row.script}
+                        row.script = store.read_artifact(pid, "series_bible.json")["project_brief"]
                 if planned and opts.get("cleanup_model"):
                     cleanup_status = db.scalar(select(
                         TaskItem.result_snapshot["cleanup_status"].as_string()
                     ).where(TaskItem.batch_id == task.id, TaskItem.position == 0))
                     if cleanup_status:
                         row.details = {**row.details, "cleanup_status": cleanup_status}
+                if planned and opts.get("reuse_import_assets") and opts["references"]:
+                    repo.require_owned_for_update(pid, owner)
+                    reused = reuse_import_references(db, store, run.id, pid)
+                    if reused:
+                        row.details = {**row.details, "reused_assets": reused}
                 if planned and row.details.get("previous_tail_asset_id"):
                     repo.require_owned_for_update(pid, owner)
                     bind_previous_episode_tail(db, store, run, row, board)
@@ -9138,6 +9168,10 @@ def create_app(
                 if first and first.position < row.position and first.stage == "planning":
                     return
             visible = shared_bible(db, store, run.id, pid)
+            if opts.get("reuse_import_assets") and opts["references"]:
+                catalog = import_catalog(db, store, run.id, pid)
+                if catalog:
+                    visible["imported_assets"] = catalog
             # Read only the local duration contracts, before any provider call.
             profiles = [
                 video_model_profile(opts["video_model"], op, db=db)
@@ -9152,7 +9186,8 @@ def create_app(
             plan = queue_storyboard(pid, project, store, db, settings, StoryboardPlanRequest(
                 prompt_profile="lianjing", prompt=row.script, project_type="single_video",
                 text_model=opts["text_model"], video_model=opts["video_model"], control_end_frames=False,
-            ), shared_bible=context, cleanup_model=opts.get("cleanup_model"))
+            ), shared_bible=context, cleanup_model=opts.get("cleanup_model"),
+                completion_model=None if row.details.get("completion_reviewed") else opts.get("completion_model"))
             row.task_id = plan.task_id
             return
         if row.stage == "review":

@@ -63,10 +63,12 @@ def instructions(*ids: int) -> str:
     return "\n\n".join(rules) + "\n\n"
 
 
-def storyboard_versions(script_ratio: str | None = None) -> dict[str, str]:
+def storyboard_versions(script_ratio: str | None = None, *, completion: bool = False) -> dict[str, str]:
     ids = SCRIPT if script_ratio else STORYBOARD
     if script_ratio and staging_enabled():
         ids = (*ids, 21)
+    if script_ratio and completion:
+        ids = (*ids, 19, 20)
     return template_versions(*ids, 10)
 
 

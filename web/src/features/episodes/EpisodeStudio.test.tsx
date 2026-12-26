@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { httpClient } from "../../platform/http/HttpClient";
+import { ApiError, httpClient } from "../../platform/http/HttpClient";
 import { generationService } from "../generation/GenerationService";
 import { batches, type Run } from "./episodeBatch";
 import { EpisodeStudio } from "./EpisodeStudio";
@@ -21,7 +21,7 @@ function setup(configured = true, initialScript = "推门。\n---\n回头。") {
     duration_configuration_status: "configured" as const,
   };
   vi.spyOn(generationService, "listModels").mockImplementation(async capability => ({
-    capability, models: capability === "video" ? ["Muse 2 Video", "muse-video-2.0", "Dreamina Seedance 2.6 flash", "lumen-h3-30s-stitch"] : ["gpt-5.5", "gpt-image-2"],
+    capability, models: capability === "video" ? ["Muse 2 Video", "muse-video-2.0", "Dreamina Seedance 2.6 flash", "lumen-h3-30s-stitch"] : capability === "text" ? ["gpt-5.5", "gpt-5.5-mini", "gpt-alt"] : ["gpt-image-2"],
     profiles: configured && capability === "video" ? [{
       ...profile, model_id: "muse-video-2.0", fixed_duration_seconds: null,
       duration_mode: "flexible", min_duration_seconds: 4, max_duration_seconds: 15, step_duration_seconds: 1,
@@ -37,8 +37,9 @@ function setup(configured = true, initialScript = "推门。\n---\n回头。") {
   const start = vi.spyOn(batches, "start");
   function Editor() {
     const [script, setScript] = useState(initialScript);
-    return <EpisodeStudio title="雨夜" script={script} textModel="gpt-5.5"
-      onScript={setScript} onTitle={vi.fn()} onTextModel={vi.fn()} onBack={vi.fn()} />;
+    const [director, setDirector] = useState("gpt-5.5");
+    return <EpisodeStudio title="雨夜" script={script} textModel={director}
+      onScript={setScript} onTitle={vi.fn()} onTextModel={setDirector} onBack={vi.fn()} />;
   }
   render(<Editor />);
   return start;
@@ -129,7 +130,7 @@ it("keeps the entire script when making only the first episode, with no spending
   expect(start.mock.calls[0][0]).not.toHaveProperty("budget_units");
   expect(start).toHaveBeenCalledWith(expect.objectContaining({
     auto:true, allow_longer:true, references:true, review_requests:false, duration_policy:"director",
-    project_title:"雨夜", concurrency:2,
+    project_title:"雨夜", concurrency:2, completion_model:"gpt-5.5", reuse_import_assets:true,
     episodes:[
       {title:"雨夜 · 第 1 集",script:"推门。",selected:true},
       {title:"雨夜 · 第 2 集",script:"回头。",selected:false},
@@ -228,7 +229,7 @@ it("shows the 16 second request duration without replacing the Lumen model or st
   localStorage.setItem(defaultsKey, JSON.stringify({video: "lumen-h3-30s-stitch"}));
   const start = setup();
   fireEvent.click(screen.getByText("高级设置"));
-  expect(await screen.findByText(/每个视频单元固定请求 16 秒/)).toBeVisible();
+  expect(await screen.findByText(/每个视频单元固定请求 16 秒。该渠道固定为 720p 档/)).toBeVisible();
   expect(screen.getByRole("button", {name: "分镜视频"})).toHaveTextContent("lumen-h3-30s-stitch");
   expect(start).not.toHaveBeenCalled();
 });
@@ -290,4 +291,137 @@ it("拒绝把补全内容写到分集人物资料里", async () => {
     method: "POST", body: expect.objectContaining({ first_body_line: 4, max_added_chars: 9989 }),
   });
   expect(screen.getByLabelText("剧本内容")).toHaveValue(original);
+});
+
+async function chooseModel(label: string, value: string) {
+  fireEvent.click(await screen.findByRole("button", {name: label}));
+  fireEvent.click(await screen.findByRole("menuitem", {name: value}));
+}
+
+it("补全默认开启，确认前导入、编辑和更换模型均不请求生成", async () => {
+  const start = setup(true, "").mockResolvedValue(run);
+  expect(screen.getByLabelText("自动补全剧本")).toBeChecked();
+  expect(await screen.findByRole("button", {name: "补全模型"})).toBeVisible();
+  const file = {name: "雨夜.md", text: async () => "推门。"};
+  fireEvent.change(screen.getByLabelText("导入剧本"), {target: {files: [file]}});
+  await screen.findByDisplayValue("推门。");
+  fireEvent.change(screen.getByLabelText("剧本内容"), {target: {value: "他推门。"}});
+  fireEvent.click(screen.getByText("高级设置"));
+  await chooseModel("导演与分镜", "gpt-alt");
+  expect(screen.getByRole("button", {name: "补全模型"})).toHaveTextContent("gpt-alt");
+  await chooseModel("补全模型", "gpt-5.5-mini");
+  await chooseModel("导演与分镜", "gpt-5.5");
+  fireEvent.click(await enabledButton("一键成片"));
+  expect(screen.getByRole("dialog")).toHaveTextContent("检查并自动补全剧本（gpt-5.5-mini");
+  expect(start).not.toHaveBeenCalled();
+  expect(httpClient.json).not.toHaveBeenCalledWith("/api/script-completion/preview", expect.anything());
+  fireEvent.click(await enabledButton("确认生成"));
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({
+    text_model: "gpt-5.5", completion_model: "gpt-5.5-mini",
+    episodes: [{title: "雨夜", script: "他推门。", selected: true}],
+  }));
+});
+
+it("关闭自动补全不发送补全模型和检查标记", async () => {
+  const start = setup(true, "开门。").mockResolvedValue(run);
+  fireEvent.click(screen.getByLabelText("自动补全剧本"));
+  fireEvent.click(await enabledButton("一键成片"));
+  expect(screen.getByRole("dialog")).toHaveTextContent("自动补全已关闭");
+  fireEvent.click(await enabledButton("确认生成"));
+  expect(start.mock.calls[0][0]).not.toHaveProperty("completion_model");
+  expect(start.mock.calls[0][0]).not.toHaveProperty("episodes.0.completion_reviewed");
+});
+
+it.each(["采用本集草稿", "保留原文"])("手动%s后只跳过该集，再编辑其他集不产生重复费用", async action => {
+  const original = "甲进门。\n---\n【待补】";
+  const start = setup(true, original).mockResolvedValue(run);
+  await chooseModel("补全模型", "gpt-5.5-mini");
+  vi.mocked(httpClient.json).mockResolvedValue({
+    candidate: "乙回头。", findings: [{line: 1, reason: "缺少动作", addition: "乙回头。"}],
+  });
+  fireEvent.click(screen.getByText(/剧本检查与补全/));
+  fireEvent.click(await enabledButton("检查并给出建议"));
+  const decide = await screen.findByRole("button", {name: action});
+  expect(httpClient.json).toHaveBeenCalledWith("/api/script-completion/preview", {
+    method: "POST", body: expect.objectContaining({model: "gpt-5.5-mini", episode: 2, script: "【待补】"}),
+  });
+  expect(screen.getByRole("button", {name: "一键成片 · 2 集"})).toBeDisabled();
+  expect(screen.getByLabelText("剧本内容")).toHaveValue(original);
+  fireEvent.click(decide);
+  const second = action === "保留原文" ? "【待补】" : "乙回头。";
+  fireEvent.change(screen.getByLabelText("剧本内容"), {target: {value: "甲出门。\n---\n" + second}});
+  fireEvent.click(await enabledButton("一键成片 · 2 集"));
+  expect(screen.getByRole("dialog")).toHaveTextContent("1 集已手动核对");
+  fireEvent.click(await enabledButton("确认并生成 2 集"));
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({
+    completion_model: "gpt-5.5-mini", episodes: [
+      {title: "雨夜 · 第 1 集", script: "甲出门。", selected: true},
+      {title: "雨夜 · 第 2 集", script: second, selected: true, completion_reviewed: true},
+    ],
+  }));
+});
+
+it.each(["未修改", "资料", "正文", "模型"])("手动检查无需补全后按内容和模型决定是否沿用结果（%s）", async kind => {
+  const original = "人物小传\n甲：警官\n第一集\n开门。";
+  const start = setup(true, original).mockResolvedValue(run);
+  vi.mocked(httpClient.json).mockResolvedValue({candidate: "第一集\n开门。", findings: []});
+  fireEvent.click(screen.getByText(/剧本检查与补全/));
+  fireEvent.click(await enabledButton("检查并给出建议"));
+  await screen.findByText("未发现需要补写的内容。");
+  if (kind === "模型") await chooseModel("补全模型", "gpt-5.5-mini");
+  if (kind === "正文" || kind === "资料") {
+    const value = kind === "正文" ? original + "关门。" : original.replace("警官", "医生");
+    fireEvent.change(screen.getByLabelText("剧本内容"), {target: {value}});
+  }
+  fireEvent.click(await enabledButton("一键成片"));
+  fireEvent.click(await enabledButton("确认生成"));
+  if (kind === "未修改") expect(start.mock.calls[0][0]).toHaveProperty("episodes.0.completion_reviewed", true);
+  else expect(start.mock.calls[0][0]).not.toHaveProperty("episodes.0.completion_reviewed");
+});
+
+it("手动检查等待回执时避免重复付费，重试使用同一标识", async () => {
+  setup(true, "开门。");
+  const request = vi.mocked(httpClient.json)
+    .mockRejectedValueOnce(new ApiError(409, "pending", "provider_result_pending"))
+    .mockResolvedValueOnce({candidate: "开门。", findings: []});
+  fireEvent.click(screen.getByText(/剧本检查与补全/));
+  fireEvent.click(await enabledButton("检查并给出建议"));
+  await screen.findByText(/上次检查结果未确认/);
+  expect(screen.getByRole("button", {name: "一键成片"})).toBeDisabled();
+  fireEvent.click(await enabledButton("重试本次检查"));
+  await screen.findByText("未发现需要补写的内容。");
+  const calls = request.mock.calls.filter(([url]) => url === "/api/script-completion/preview");
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).toEqual(calls[1]);
+  expect(await enabledButton("一键成片")).toBeEnabled();
+});
+
+it("检查请求在途时暂停制作入口，未采用的草稿不会在关闭自动补全后覆盖原文", async () => {
+  const start = setup(true, "他进门。").mockResolvedValue(run);
+  let finish!: (result: unknown) => void;
+  vi.mocked(httpClient.json).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  fireEvent.click(screen.getByText(/剧本检查与补全/));
+  fireEvent.click(await enabledButton("检查并给出建议"));
+  expect(screen.getByRole("button", {name: "一键成片"})).toBeDisabled();
+  expect(screen.getByText("正在检查剧本，请稍候")).toBeVisible();
+  finish({findings: [{line: 1, reason: "缺动作", addition: "他停住。"}], candidate: "他进门。\n他停住。"});
+  await screen.findByRole("button", {name: "采用本集草稿"});
+  fireEvent.click(screen.getByLabelText("自动补全剧本"));
+  fireEvent.click(await enabledButton("一键成片"));
+  fireEvent.click(await enabledButton("确认生成"));
+  expect(start.mock.calls[0][0]).not.toHaveProperty("completion_model");
+  expect(start.mock.calls[0][0]).toHaveProperty("episodes.0.script", "他进门。");
+});
+
+it("同剧本资产复用默认开启，可以独立关闭并保留参考图生成", async () => {
+  const start = setup(true, "他进门。").mockResolvedValue(run);
+  fireEvent.click(screen.getByText("高级设置"));
+  const toggle = screen.getByLabelText("沿用同一剧本的已有资产");
+  expect(toggle).toBeChecked();
+  expect(screen.getByText(/仅沿用本账号中分集原稿与设定均匹配.*不复用旧视频/)).toBeVisible();
+  fireEvent.click(toggle);
+  expect(screen.getByLabelText("自动准备参考图")).toBeChecked();
+  fireEvent.click(await enabledButton("一键成片"));
+  fireEvent.click(await enabledButton("确认生成"));
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({references: true, reuse_import_assets: false}));
 });

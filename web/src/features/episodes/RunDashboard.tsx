@@ -9,6 +9,12 @@ import { EpisodeRow } from "./EpisodeRow";
 import styles from "./EpisodeStudio.module.css";
 import runStyles from "./EpisodeRun.module.css";
 
+const completionLabels: Record<NonNullable<EpisodeProgress["completion_status"]>, string> = {
+  applied: "已采用自动补全的剧本",
+  unchanged: "剧本检查完成，无需补全",
+  skipped: "已跳过自动补全，保留原文",
+};
+
 const cleanupLabels: Record<NonNullable<EpisodeProgress["cleanup_status"]>, string> = {
   complete: "已采用 AI 清洗标注",
   fallback: "AI 清洗未成功，已按规则继续",
@@ -351,6 +357,9 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
                 recheck={pid => void perform(() => batches.recheck(run.id, pid),
                   () => setStatusNotice(`第 ${i + 1} 集已查询，请查看最新状态。`))}
                 retry={(pid, key) => void perform(() => batches.retryVideo(run.id, pid, key))} />}
+              {!assetsOnly && episode.completion_status && (
+                <small className={runStyles.helperNote}>{completionLabels[episode.completion_status]}</small>
+              )}
               {!assetsOnly && episode.cleanup_status && (
                 <small className={runStyles.helperNote}>{cleanupLabels[episode.cleanup_status]}</small>
               )}

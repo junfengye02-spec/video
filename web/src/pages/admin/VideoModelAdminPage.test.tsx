@@ -274,6 +274,7 @@ it("edits the Lumen default in whole seconds from 16 to 30", async () => {
   render(<VideoModelAdminPage />);
   const field = await screen.findByRole("spinbutton", {name: /lumen-h3-30s-stitch/});
   expect(field).toHaveValue(16);
+  expect(screen.getByText(/720p · 渠道固定/)).toBeVisible();
   const review = screen.getByRole("button", {name: "复核变更"});
   for (const value of ["15", "16.5", "31"]) {
     fireEvent.change(field, {target: {value}});

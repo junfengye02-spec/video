@@ -242,6 +242,28 @@
   line-height: 1.5;
 }
 
+.completion {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--color-line);
+  min-width: 0;
+}
+
+.completionControls {
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, 17rem);
+  gap: var(--space-2);
+  align-items: end;
+}
+
+@media (max-width: 520px) {
+  .completionControls {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
+  }
+}
+
 .scopeDetails {
   border-top: 1px solid var(--color-line);
   background: var(--color-surface);
