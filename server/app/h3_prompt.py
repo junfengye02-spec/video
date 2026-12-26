@@ -2,6 +2,7 @@
 
 import re
 
+from server.app.video_catalog import LUMEN_H3_STITCH
 from server.app.generation_units.prompt import (
     compile_generation_unit_prompt,
     generation_unit_prompt_contract,
@@ -37,11 +38,12 @@ def _context(compiled, unit, shots):
     return style, locks, "\n".join(extra)
 
 
-def _references(rows, assets, locks):
+def _references(rows, assets, locks, *, lumen=False):
     phrases = []
     characters = False
     for row in rows:
-        number = f"图{row['image_index']}"
+        index = row["image_index"]
+        number = f"<Picture {index}>" if lumen else f"图{index}"
         role = row["role"]
         asset = assets.get(row.get("asset_id")) or {}
         label = asset.get("label") or asset.get("name")
@@ -237,7 +239,9 @@ def build_h3_prompt(
     if len(segments) == 1 and not segments[0]["end_seconds"] and duration:
         segments[0]["end_seconds"] = duration
     relay = any(r["role"] == "start_frame" for r in image_rows)
-    lines = [_sentence(style) + _references(image_rows, assets, locks)]
+    lines = [_sentence(style) + _references(
+        image_rows, assets, locks, lumen=unit.get("model_id") == LUMEN_H3_STITCH,
+    )]
     single_take = any(
         re.search(r"一镜到底|全程不切镜|one continuous take", s, re.IGNORECASE)
         for s in (style, extra, *(segment["prompt"] for segment in segments))

@@ -9,6 +9,7 @@ from typing import TypedDict
 
 H3_VIDEO_MODEL = "MiniMax H3"
 H3_PER_CALL_MODEL = "MiniMax H3 30s 按次"
+LUMEN_H3_STITCH = "lumen-h3-30s-stitch"
 H3_SHORT_REFERENCE_LIMIT = 7
 MUSE_VIDEO_MODEL = "muse-video-2.0"
 DEFAULT_VIDEO_MODEL = MUSE_VIDEO_MODEL
@@ -122,6 +123,15 @@ VIDEO_CATALOG: dict[str, VideoContract] = {
         "video_modes": ["image-to-video", "reference-video", "text-to-video"],
         "video_image_limit": 9,
         "video_aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+    },
+    # Local 15s request policy for this gateway alias. Always send the duration
+    # explicitly, even though the project has only one duration to choose from.
+    LUMEN_H3_STITCH: {
+        "video_default_seconds": 15,
+        "video_durations": [15],
+        "video_modes": ["image-to-video", "reference-video", "text-to-video"],
+        "video_image_limit": 9,
+        "video_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
     },
     H3_PER_CALL_MODEL: {
         "video_default_seconds": 15,

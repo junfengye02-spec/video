@@ -156,3 +156,60 @@ def test_h3_per_call_fixed_15_retains_wire_model_and_carry_budget(tmp_path):
     assert len(payload["input_reference"]) == 7
     with pytest.raises(VideoModelInputError, match="7"):
         prepare_video_generation_request(**options, images=["test"] * 8)
+
+
+def test_lumen_stitch_uses_15_second_units_with_same_scene_relay():
+    from server.app.video_model_profiles import build_generation_plan, model_profiles
+    from server.tests.test_script_pacing import shot
+
+    model = "lumen-h3-30s-stitch"
+    profiles = {p.operation: p for p in model_profiles([model])}
+    assert set(profiles) == {"text_to_video", "image_to_video"}
+    for p in profiles.values():
+        assert p.duration_mode == "fixed" and p.fixed_duration_seconds == 15
+        assert p.supports_multi_shot_prompt and p.max_reference_images == 9
+        assert p.supports_start_frame == (p.operation == "image_to_video")
+        assert not p.supports_end_frame
+    shots = [shot(i, n) for i, n in enumerate([6, 9, 5, 10], 1)]
+    plan = build_generation_plan(storyboard={"duration_policy": "director", "shots": shots}, model_id=model)
+    assert plan.can_generate
+    first, second = plan.generation_units
+    assert first.requested_duration_seconds == second.requested_duration_seconds == 15
+    assert first.shot_ids == ["s1", "s2"] and second.shot_ids == ["s3", "s4"]
+    assert second.predecessor_unit_id == first.id
+
+
+def test_lumen_stitch_keeps_exact_alias_and_orders_picture_tags(tmp_path):
+    import json
+    import pytest
+    from server.app.openmontage_runner import VideoModelInputError, prepare_video_generation_request
+
+    model = "lumen-h3-30s-stitch"
+    args = _example(tmp_path, relay=True)
+    args["generation_unit"].update(
+        model_id=model, requested_duration_seconds=15,
+        profile=video_model_profile(model, "image_to_video").model_dump(),
+    )
+    preview = preview_generation_unit_request(**args)
+    assert preview["status"] == "waiting_dependency"
+    assert [row["asset_id"] for row in preview["images"]][:3] == [None, "Lin", "Li"]
+    assert "<Picture 1>" in preview["prompt"] and "<Picture 2>为Lin" in preview["prompt"]
+    args["source_shots"][0]["continuity"] = {
+        "mode": "carry", "inherit_previous_tail": True, "inherited_first_frame_asset_id": "prior",
+        "first_frame": {"asset_id": "prior", "status": "ready", "source": "inherited"},
+    }
+    selector, request = _unit_request_inputs(**args)
+    assert request == preview
+    opts = dict(model=model, size="720x1280", prompt=request["prompt"])
+    raw = prepare_video_generation_request(**opts, seconds=15, images=selector["encoded_images"])
+    body = json.loads(raw.content)
+    assert raw.path == "/v1/videos" and body["model"] == model and body["seconds"] == "15"
+    assert body["size"] == "720x1280" and body["aspect_ratio"] == "9:16"
+    assert body["images"] == selector["encoded_images"]
+    text_only = json.loads(prepare_video_generation_request(**opts, seconds=15).content)
+    assert text_only["seconds"] == "15" and "images" not in text_only
+    for invalid in (14, 16, 30):
+        with pytest.raises(VideoModelInputError):
+            prepare_video_generation_request(**opts, seconds=invalid)
+    with pytest.raises(VideoModelInputError):
+        prepare_video_generation_request(**opts, seconds=15, images=["x"] * 10)

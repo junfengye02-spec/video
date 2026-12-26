@@ -382,6 +382,11 @@ export function EpisodeStudio({ script, title, textModel, onScript, onTitle, onT
                   min={1} max={7200} disabled={busy} onChange={e => setSeconds(e.target.value)} />
               </label>}
             </div>
+            {videoModel === "lumen-h3-30s-stitch" && videoProfile?.duration_mode === "fixed" && (
+              <small className={createStyles.help}>
+                每个视频单元固定请求 {videoProfile.fixed_duration_seconds} 秒。建议先试一段，确认渠道实际返回的时长。
+              </small>
+            )}
             {videoProfile?.duration_mode === "flexible" && videoProfile.step_duration_seconds === 1 && (
               <small className={createStyles.help}>
                 单次生成 {videoProfile.min_duration_seconds}–{videoProfile.max_duration_seconds} 秒，按内容时长向上取整到秒。成片可包含多段。

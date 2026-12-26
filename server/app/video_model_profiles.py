@@ -11,7 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
-from server.app.video_catalog import H3_PER_CALL_MODEL, H3_VIDEO_MODEL, MUSE_VIDEO_MODEL, VIDEO_CATALOG
+from server.app.video_catalog import H3_PER_CALL_MODEL, H3_VIDEO_MODEL, LUMEN_H3_STITCH, MUSE_VIDEO_MODEL, VIDEO_CATALOG
 
 VideoOperation = Literal[
     "text_to_video",
@@ -293,7 +293,7 @@ _CATALOG_OPERATIONS: tuple[VideoOperation, ...] = (
 )
 for _model_id, _contract in VIDEO_CATALOG.items():
     for _operation in _CATALOG_OPERATIONS:
-        if _model_id == MUSE_VIDEO_MODEL and _operation == "first_last_frame_to_video":
+        if _model_id in (MUSE_VIDEO_MODEL, LUMEN_H3_STITCH) and _operation == "first_last_frame_to_video":
             continue
         _native_pair = (
             _operation == "first_last_frame_to_video"
@@ -307,7 +307,7 @@ for _model_id, _contract in VIDEO_CATALOG.items():
                 _operation == "image_to_video"
                 and "image-to-video" in _contract["video_modes"]
                 and (
-                    _model_id in (MUSE_VIDEO_MODEL, H3_VIDEO_MODEL)
+                    _model_id in (MUSE_VIDEO_MODEL, H3_VIDEO_MODEL, LUMEN_H3_STITCH)
                     or "first-last-frame" in _contract["video_modes"]
                 )
             ),
@@ -371,7 +371,7 @@ def video_model_profile_revision(
     payload = configuration.model_dump(exclude_defaults=True)
     if configuration.provider == "newapi" and configuration.model_id in VIDEO_CATALOG:
         payload["catalog"] = VIDEO_CATALOG[configuration.model_id]
-    if configuration.provider == "newapi" and configuration.model_id in (H3_VIDEO_MODEL, H3_PER_CALL_MODEL):
+    if configuration.provider == "newapi" and configuration.model_id in (H3_VIDEO_MODEL, H3_PER_CALL_MODEL, LUMEN_H3_STITCH):
         payload["ordered_reference_version"] = 1
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

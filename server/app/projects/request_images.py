@@ -5,7 +5,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from server.app.video_catalog import H3_PER_CALL_MODEL, H3_VIDEO_MODEL
+from server.app.video_catalog import H3_PER_CALL_MODEL, H3_VIDEO_MODEL, LUMEN_H3_STITCH
 
 from server.app.media_files import (
     MAX_IMAGE_BYTES,
@@ -85,7 +85,7 @@ def bind_episode_references(units, requests, shots, assets, *, required):
         # in the prompt instead of attaching an image for each one.
         contextual = {
             aid for aid in request.get("text_reference_ids", [])
-            if (request.get("model") == H3_VIDEO_MODEL or (
+            if (request.get("model") in (H3_VIDEO_MODEL, LUMEN_H3_STITCH) or (
                 request.get("model") == H3_PER_CALL_MODEL and 0 < float(request.get("seconds") or 0) <= 15
             ))
             and aid in lookup and lookup[aid].get("kind") in {"scene", "prop"}

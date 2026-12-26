@@ -21,13 +21,16 @@ function setup(configured = true, initialScript = "推门。\n---\n回头。") {
     duration_configuration_status: "configured" as const,
   };
   vi.spyOn(generationService, "listModels").mockImplementation(async capability => ({
-    capability, models: capability === "video" ? ["Muse 2 Video", "muse-video-2.0", "Dreamina Seedance 2.6 flash"] : ["gpt-5.5", "gpt-image-2"],
+    capability, models: capability === "video" ? ["Muse 2 Video", "muse-video-2.0", "Dreamina Seedance 2.6 flash", "lumen-h3-30s-stitch"] : ["gpt-5.5", "gpt-image-2"],
     profiles: configured && capability === "video" ? [{
       ...profile, model_id: "muse-video-2.0", fixed_duration_seconds: null,
       duration_mode: "flexible", min_duration_seconds: 4, max_duration_seconds: 15, step_duration_seconds: 1,
     }, {
       ...profile, model_id: "Dreamina Seedance 2.6 flash", min_duration_seconds: null, max_duration_seconds: null,
       duration_mode: "fixed", fixed_duration_seconds: 10,
+    }, {
+      ...profile, model_id: "lumen-h3-30s-stitch", min_duration_seconds: null, max_duration_seconds: null,
+      duration_mode: "fixed", fixed_duration_seconds: 15,
     }] : [],
   }));
   vi.spyOn(batches, "list").mockResolvedValue({runs: []});
@@ -219,4 +222,13 @@ it("keeps an explicit saved video model and its own duration", async () => {
   fireEvent.click(await enabledButton("一键成片 · 2 集"));
   fireEvent.click(await enabledButton("确认并生成 2 集"));
   expect(start).toHaveBeenCalledWith(expect.objectContaining({video_model: "Dreamina Seedance 2.6 flash"}));
+});
+
+it("shows the 15 second request duration without replacing the Lumen model or starting a job", async () => {
+  localStorage.setItem(defaultsKey, JSON.stringify({video: "lumen-h3-30s-stitch"}));
+  const start = setup();
+  fireEvent.click(screen.getByText("高级设置"));
+  expect(await screen.findByText(/每个视频单元固定请求 15 秒/)).toBeVisible();
+  expect(screen.getByRole("button", {name: "分镜视频"})).toHaveTextContent("lumen-h3-30s-stitch");
+  expect(start).not.toHaveBeenCalled();
 });

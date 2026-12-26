@@ -64,7 +64,7 @@ from server.app.rendering import (
 from server.app.rendering.probe import probe_media
 from server.app.video_catalog import (
     DEFAULT_VIDEO_MODEL, H3_VIDEO_MODEL, H3_PER_CALL_MODEL,
-    H3_SHORT_REFERENCE_LIMIT, MUSE_VIDEO_MODEL, VIDEO_CATALOG,
+    H3_SHORT_REFERENCE_LIMIT, LUMEN_H3_STITCH, MUSE_VIDEO_MODEL, VIDEO_CATALOG,
 )
 from server.app.video_model_profiles import (
     operation_for_shot,
@@ -590,7 +590,7 @@ def build_video_selector_inputs(
     )
     duration = _generation_duration_seconds(shot, video_model, db=db)
     reference_image_limit = _provider_reference_image_limit(provider_contracts)
-    if video_model == MUSE_VIDEO_MODEL:
+    if video_model in (MUSE_VIDEO_MODEL, LUMEN_H3_STITCH):
         ceiling = VIDEO_CATALOG[video_model]["video_image_limit"]
         reference_image_limit = min(reference_image_limit or ceiling, ceiling)
     if video_model == H3_PER_CALL_MODEL and duration <= 15:
@@ -920,7 +920,12 @@ def prepare_video_generation_request(
         )
     body["aspect_ratio"] = aspect
     durations = contract["video_durations"]
-    # The two fixed H3 models encode their duration in the model ID.
+    if model == LUMEN_H3_STITCH:
+        # OpenAI-compatible video route. Preserve the ordered images array
+        # and override the duration suggested by the alias, including on quotes.
+        body["seconds"] = f"{seconds:g}"
+        body["size"] = "720x720" if aspect == "1:1" else VIDEO_GENERATION_SIZES[aspect]
+    # The two fixed 768p H3 models encode their duration in the model ID.
     fixed = len(durations) == 1
     if not fixed:
         body["seconds"] = str(int(seconds))
@@ -1560,7 +1565,8 @@ def _unit_request_inputs(
         and generation_unit["requested_duration_seconds"] <= 15
         and profile.get("verification_status") == "verified"
     )
-    h3 = model == H3_VIDEO_MODEL or h3_short
+    lumen = model == LUMEN_H3_STITCH
+    h3 = model == H3_VIDEO_MODEL or h3_short or lumen
     limit = _provider_reference_image_limit(providers)
     predecessor = generation_unit.get("predecessor_unit_id")
     inherited = bool(
@@ -1581,8 +1587,8 @@ def _unit_request_inputs(
             assets,
             has_start=inherited or bool(resolve_shot_keyframe_paths(project_dir, shot, assets)[0]),
             limit=limit,
-            preferred_images=limit if muse or h3_short else 3,
-            prefer_props=h3_short and inherited,
+            preferred_images=limit if muse or h3_short or lumen else 3,
+            prefer_props=(h3_short or lumen) and inherited,
             resolve=lambda path: _resolve_project_reference_image(Path(project_dir), path),
         )
         text_references = [
