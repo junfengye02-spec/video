@@ -15,6 +15,7 @@ def select_h3_references(
     has_start: bool,
     limit: int | None,
     resolve: Callable[[str], Path | None],
+    preferred_images: int = 3,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """One sheet per look, then optional context. Never drop a required asset.
 
@@ -22,7 +23,7 @@ def select_h3_references(
     cast plus required assets exceed the hard limit the normal request check
     will block the unit rather than silently removing a character.
     """
-    slots = min(3, limit if limit is not None else 9) - int(has_start)
+    slots = min(preferred_images, limit if limit is not None else 9) - int(has_start)
     selected = []
     optional = []
     lookup = dict(assets)

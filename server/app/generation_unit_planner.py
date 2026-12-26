@@ -1330,8 +1330,15 @@ def _group_rejection(
         return "下一镜指定了独立帧"
     if profile.max_reference_images is not None:
         refs = {ref for shot in shots[start:end] for ref in shot.get("asset_ids") or []}
-        if len(refs) > profile.max_reference_images:
-            return f"需要 {len(refs)} 张引用图，当前模式上限为 {profile.max_reference_images} 张"
+        # A carry frame shares the attachment budget with the shot assets.
+        # Views cropped from a sheet are optional and added only after binding.
+        slots = len(refs)
+        if profile.model_id == "muse-video-2.0" and operations[start] == "image_to_video":
+            frame = (shots[start].get("continuity") or {}).get("first_frame") or {}
+            if not isinstance(frame, Mapping) or frame.get("asset_id") not in refs:
+                slots += 1
+        if slots > profile.max_reference_images:
+            return f"需要 {slots} 张引用图，当前模式上限为 {profile.max_reference_images} 张"
     if end - start > 1:
         enforce_limits = (
             director

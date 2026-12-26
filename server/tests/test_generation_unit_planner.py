@@ -1281,3 +1281,20 @@ def test_strict_missing_recommendations_honor_both_ends_of_each_natural_range():
     assert (
         not impossible.can_generate and impossible.timeline_total_duration_seconds == 8
     )
+
+
+def test_muse_carry_reserves_one_slot_before_planning_a_merge():
+    shots = [
+        _shot("opening", 1, recommended_duration_seconds=15, duration_range_seconds=[15, 15]),
+        _shot("next", 2, asset_ids=[f"a{i}" for i in range(6)]),
+        _shot("last", 3, asset_ids=[f"b{i}" for i in range(4)]),
+    ]
+    def groups():
+        plan = build_generation_plan(
+            storyboard={"shots": shots, "duration_policy": "director"}, model_id="muse-video-2.0"
+        )
+        return _source_shot_groups(plan)
+
+    assert groups() == [["opening"], ["next"], ["last"]]
+    shots[2]["asset_ids"].pop()
+    assert groups() == [["opening"], ["next", "last"]]

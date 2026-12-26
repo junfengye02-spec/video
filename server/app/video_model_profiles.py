@@ -434,6 +434,10 @@ def video_model_profile(
                 rule.supports_multi_shot_prompt
             )
         contract = VIDEO_CATALOG.get(model_id) if provider == "newapi" else None
+        if contract and (ceiling := contract["video_image_limit"]):
+            capability_values["max_reference_images"] = min(
+                capability_values.get("max_reference_images") or ceiling, ceiling
+            )
         valid = contract is None or catalog_allows_duration(
             rule, rule.call_duration_seconds, contract["video_durations"]
         )

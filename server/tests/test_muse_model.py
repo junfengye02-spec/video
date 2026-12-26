@@ -203,3 +203,38 @@ def test_muse_upgrade_skips_existing_operation_overrides_and_different_models(tm
             text.fixed_duration_seconds == 7 and text.max_narrative_beats_per_unit == 2
         )
     engine.dispose()
+
+
+def test_muse_limits_hold_for_existing_profiles_and_raw_payloads():
+    from server.app.video_model_profiles import VideoModelDurationConfiguration
+
+    for value in (None, 19, 7):
+        profile = video_model_profile(
+            MUSE, "image_to_video",
+            duration_configuration=VideoModelDurationConfiguration(
+                provider="newapi", model_id=MUSE, version=3, call_duration_seconds=8,
+                operation_rules={"image_to_video": OperationRule(
+                    call_duration_seconds=8, max_reference_images=value,
+                )},
+            ),
+        )
+        assert profile.max_reference_images == min(value or 10, 10)
+    options = dict(model=MUSE, prompt="walk", seconds=8, size="1080x1080")
+    valid = prepare_video_generation_request(**options, images=["a"] * 10)
+    assert json.loads(valid.content)["size"] == "720x720"
+    with pytest.raises(VideoModelInputError, match="10"):
+        prepare_video_generation_request(**options, images=["a"] * 11)
+
+
+def test_legacy_preview_trims_only_redundant_outfit_bindings():
+    from server.app.openmontage_runner import _bounded_muse_preview
+
+    first = {"asset_id": "a", "role": "character", "view": "face", "source_sha256": "abc"}
+    extra = {**first, "view": "full_body", "image_index": 11}
+    prompt = "Image 1: character (a)\n" * 10
+    old = {"images": [first] * 10 + [extra],
+           "prompt": prompt + "Image 11: character (a) — current outfit and build\nwalk"}
+    assert _bounded_muse_preview(old, 10) == {"images": [first] * 10, "prompt": prompt + "walk"}
+    for changes in ({"source_sha256": "changed"}, {"view": "face"}, {"asset_id": "b"}):
+        edited = {**old, "images": [first] * 10 + [{**extra, **changes}]}
+        assert _bounded_muse_preview(edited, 10) == edited

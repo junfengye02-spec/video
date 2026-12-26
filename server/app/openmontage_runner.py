@@ -80,6 +80,7 @@ VIDEO_GENERATION_SIZES = {
     "4:3": "960x720",
     "3:4": "720x960",
 }
+MUSE_SIZES = {**VIDEO_GENERATION_SIZES, "1:1": "720x720", "21:9": "1680x720"}
 VIDEO_OUTPUT_SIZES = {
     "16:9": (1920, 1080),
     "9:16": (1080, 1920),
@@ -235,7 +236,7 @@ def _newapi_provider_contracts(video_model: str) -> list[dict[str, Any]]:
                     first_last.supports_start_frame and first_last.supports_end_frame
                 ),
             },
-            "max_reference_images": first_last.max_reference_images,
+            "max_reference_images": image.max_reference_images or first_last.max_reference_images,
         }
     ]
 
@@ -586,6 +587,9 @@ def build_video_selector_inputs(
     )
     duration = _generation_duration_seconds(shot, video_model, db=db)
     reference_image_limit = _provider_reference_image_limit(provider_contracts)
+    if video_model == MUSE_VIDEO_MODEL:
+        ceiling = VIDEO_CATALOG[video_model]["video_image_limit"]
+        reference_image_limit = min(reference_image_limit or ceiling, ceiling)
     if video_model == "MiniMax H3 30s 按次" and duration <= 15:
         reference_image_limit = min(reference_image_limit or 7, 7)
     operation = resolve_video_frame_operation(
@@ -596,13 +600,19 @@ def build_video_selector_inputs(
     if operation == "text_to_video" and ordinary_references:
         operation = "reference_to_video"
     aspect_ratio = _shot_aspect_ratio(shot, project_aspect_ratio)
+    if video_model == MUSE_VIDEO_MODEL:
+        aspect_ratio = str(shot.get("aspect_ratio") or project_aspect_ratio or aspect_ratio).replace("/", ":")
+        if aspect_ratio not in VIDEO_CATALOG[video_model]["video_aspect_ratios"]:
+            raise VideoModelInputError("video_aspect_ratio_unsupported", "Muse 不支持当前画幅")
     inputs: dict[str, Any] = {
         "prompt": prompt,
         "preferred_provider": "syapi",
         "operation": operation,
         "model_variant": video_model,
         "aspect_ratio": aspect_ratio,
-        "size": video_generation_size(aspect_ratio),
+        "size": (
+            MUSE_SIZES[aspect_ratio] if video_model == MUSE_VIDEO_MODEL else video_generation_size(aspect_ratio)
+        ),
         "duration": str(duration) if video_model in VIDEO_CATALOG else f"{duration:g}",
         "output_path": str(output_path),
     }
@@ -867,6 +877,20 @@ def prepare_video_generation_request(
             "video_duration_unsupported",
             f"{model} 不支持当前单次时长，请在模型管理中调整时长后重新规划。",
         )
+    ceiling = contract and contract["video_image_limit"]
+    if ceiling and len(images or []) > ceiling:
+        raise VideoModelInputError(
+            "video_reference_limit_exceeded",
+            f"{model} 最多接收 {ceiling} 份参考素材（含接力帧），请减少素材或拆分单元。",
+        )
+    if model == MUSE_VIDEO_MODEL:
+        sizes = MUSE_SIZES
+        if aspect_ratio:
+            size = sizes.get(aspect_ratio)
+        if size == "1080x1080":
+            size = sizes["1:1"]
+        if size not in sizes.values():
+            raise VideoModelInputError("video_aspect_ratio_unsupported", "Muse 不支持当前画幅")
     # Keep the existing NewAPI wire format for this exact model ID. Its
     # planning defaults do not establish an alternative provider protocol.
     if contract is None or model == MUSE_VIDEO_MODEL:
@@ -1526,25 +1550,26 @@ def _unit_request_inputs(
     muse = model == MUSE_VIDEO_MODEL
     h3 = model == H3_VIDEO_MODEL
     limit = _provider_reference_image_limit(providers)
-    if muse and (generation_unit.get("predecessor_unit_id") or limit):
-        shot["asset_ids"].sort(
-            key=lambda aid: assets.get(str(aid), {}).get("kind") != "character"
-        )
     predecessor = generation_unit.get("predecessor_unit_id")
     inherited = bool(
         predecessor and not shot["continuity"].get("explicit_user_first_frame_asset_id")
     )
     text_references = []
-    if h3:
-        ceiling = VIDEO_CATALOG[H3_VIDEO_MODEL]["video_image_limit"]
-        limit = min(limit or ceiling, ceiling)
+    if h3 or muse:
+        ceiling = VIDEO_CATALOG[model]["video_image_limit"]
+        limit = min(limit or ceiling, profile.get("max_reference_images") or ceiling, ceiling)
         providers = [{**provider, "max_reference_images": limit} for provider in providers]
+    if muse:
+        shot["asset_ids"].sort(key=lambda aid: assets.get(str(aid), {}).get("kind") != "character")
+    # Preserve existing Muse ordering when the actual sheets already fit.
+    if h3 or (muse and len(shot["asset_ids"]) + int(inherited) > limit):
         linked = shot["asset_ids"]
         shot["asset_ids"], assets = select_h3_references(
             shot["asset_ids"],
             assets,
             has_start=inherited or bool(resolve_shot_keyframe_paths(project_dir, shot, assets)[0]),
             limit=limit,
+            preferred_images=limit if muse else 3,
             resolve=lambda path: _resolve_project_reference_image(Path(project_dir), path),
         )
         text_references = [
@@ -1725,6 +1750,10 @@ def _unit_request_inputs(
                     "Do not add or transfer clothing between actors. Never show the sheets, "
                     "panels, duplicate people or reference backgrounds in the footage."
                 )
+            if muse and text_references:
+                labels = [assets[aid].get("label") for aid in text_references]
+                if any(labels):
+                    bindings.append("场景与道具保持一致：" + "、".join(filter(None, labels)) + "。")
             selector["prompt"] = "\n".join([*bindings, compiled_prompt])
     elif selector.get("frame_reference_roles") and not error:
         selector["prompt"] = _reference_guided_frame_prompt(compiled_prompt, selector)
@@ -1750,6 +1779,37 @@ def _unit_request_inputs(
 def preview_generation_unit_request(**kwargs: Any) -> dict[str, Any]:
     _, summary = _unit_request_inputs(**kwargs, preview=True)
     return summary
+
+
+def _bounded_muse_preview(expected: dict, ceiling: int) -> dict:
+    """Adapt only redundant outfit crops in a pre-limit frozen request.
+
+    Keep every identity, digest, binding and content line under the normal
+    equality check. A changed primary asset still requires a fresh preview.
+    """
+    rows = expected.get("images") or []
+    if len(rows) <= ceiling:
+        return expected
+    faces = {
+        row.get("asset_id"): row.get("source_sha256") for row in rows[:ceiling]
+        if row.get("role") == "character" and row.get("view") == "face"
+    }
+    lines = expected.get("prompt", "").split("\n")
+    if len(lines) < len(rows):
+        return expected
+    for index, row in enumerate(rows[ceiling:], start=ceiling + 1):
+        if (
+            row.get("role") != "character" or row.get("view") != "full_body"
+            or row.get("image_index") != index or not row.get("source_sha256")
+            or faces.get(row.get("asset_id")) != row["source_sha256"]
+            or not lines[index - 1].startswith(f"Image {index}: character (")
+            or not lines[index - 1].endswith(") — current outfit and build")
+        ):
+            return expected
+    return {
+        **expected, "images": rows[:ceiling],
+        "prompt": "\n".join(lines[:ceiling] + lines[len(rows):]),
+    }
 
 
 def generate_billed_generation_unit(
@@ -1796,6 +1856,8 @@ def generate_billed_generation_unit(
         project_aspect_ratio=project_aspect_ratio,
     )
     expected = generation_unit.get("request_preview")
+    if model_id == MUSE_VIDEO_MODEL and expected:
+        expected = _bounded_muse_preview(expected, VIDEO_CATALOG[model_id]["video_image_limit"])
     if summary["error"] or (expected and expected != summary):
         raise VideoFrameContractUnsupported(
             generation_unit["operation"], summary["operation"]

@@ -231,6 +231,9 @@ class VideoModelDurationService:
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("call_duration_seconds must be a finite positive number")
         contract = VIDEO_CATALOG.get(model_id) if provider == "newapi" else None
+        if contract and options and (ceiling := contract["video_image_limit"]):
+            if any((rule.max_reference_images or 0) > ceiling for rule in options.operation_rules.values()):
+                raise ValueError(f"{model_id} 每次最多传入 {ceiling} 张参考图（含接力帧）")
         if contract is not None and (
             not catalog_allows_duration(
                 options or DurationOptions(), duration, contract["video_durations"]

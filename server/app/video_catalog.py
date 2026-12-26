@@ -152,14 +152,14 @@ VIDEO_CATALOG: dict[str, VideoContract] = {
         "video_image_limit": 9,
         "video_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "3:2", "2:3"],
     },
-    # Application planning settings, not a provider verification or an alias
-    # for Muse 2 Video. No aspect-ratio list or image count was supplied.
+    # Meta supports more media and longer clips directly. The gateway for this
+    # exact ID caps total attachments at 10. Retain the studio's 4–15s policy.
     MUSE_VIDEO_MODEL: {
         "video_default_seconds": 4,
         "video_durations": list(range(4, 16)),
         "video_modes": ["image-to-video", "text-to-video"],
-        "video_image_limit": None,
-        "video_aspect_ratios": [],
+        "video_image_limit": 10,
+        "video_aspect_ratios": ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9"],
     },
     "Muse 2 Video": {
         "video_default_seconds": 5,

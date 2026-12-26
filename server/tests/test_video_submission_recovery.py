@@ -382,3 +382,37 @@ def test_confirmed_task_failure_still_needs_terminal_zero_cost(e2e, receipt):
     poll(e2e, job)
     assert machine(e2e).last_error == "video_submission_unconfirmed"
     assert e2e.wallet().held_units > 0
+
+
+def test_missing_task_waits_for_accepted_quote_instead_of_polling_invalid_id(e2e):
+    job = submit(e2e)
+    client = e2e.newapi
+    client.get_video_task = Mock(side_effect=ProviderTaskNotFound("private"))
+    poll(e2e, job)
+    for _ in range(4):
+        row = machine(e2e)
+        row.next_retry_at = None
+        e2e.db.commit()
+        poll(e2e, job)
+    assert client.get_video_task.call_count == 1
+    row = machine(e2e)
+    assert (row.next_retry_at - row.updated_at).total_seconds() >= 295
+    assert e2e.wallet().held_units > 0
+    row.next_retry_at = None
+    e2e.db.commit()
+    client.get_quote_status.return_value = status("accepted")
+    poll(e2e, job)
+    assert client.get_video_task.call_count == 2
+    assert client.execute_quoted.call_count == 1
+
+
+def test_string_task_error_is_sanitized_without_changing_state(settings):
+    transport = api.SequenceTransport([
+        httpx.Response(200, json={"id": api.TASK_ID, "status": "failed", "error": "private"}),
+        httpx.Response(200, json={"id": api.TASK_ID, "status": "in_progress", "error": ""}),
+    ])
+    client = NewApiClient(settings, transport=transport)
+    value = client.get_video_task("video-v1", api.TASK_ID)
+    assert value.status == "failed"
+    assert value.error.code == "provider_error" and "private" not in repr(value)
+    assert client.get_video_task("video-v1", api.TASK_ID).error is None

@@ -1543,6 +1543,7 @@ def test_status_and_receipts_reject_malformed_provider_references(
     "payload",
     [
         {"error": {"code": "quote_stale"}},
+        {"code": "quote_stale", "message": "usage quote is stale", "data": None},
         {
             "error": {
                 "message": "usage quote is stale (request id: internal)",

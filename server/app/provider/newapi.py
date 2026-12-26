@@ -441,11 +441,15 @@ def _validate_quote_id(quote_id: str) -> str:
     return quote_id
 
 
-def _has_quote_stale_contract(response: httpx.Response) -> bool:
+def _has_quote_stale_contract(response: httpx.Response, *, video: bool = False) -> bool:
     try:
         payload = _load_unique_json(response.content)
     except Exception:
         return False
+    # New API's video task controller serializes TaskError directly.
+    # Execution still checks the original quote is unconsumed before replacing it.
+    if video and payload == {"code": "quote_stale", "message": "usage quote is stale", "data": None}:
+        return True
     if type(payload) is not dict or set(payload) != {"error"}:
         return False
     error = payload["error"]
@@ -808,7 +812,14 @@ class NewApiClient:
             allow_task_not_found_400=True,
         )
         try:
-            status = _validate_json_model(VideoTaskStatus, response.content)
+            payload = _load_unique_json(response.content)
+            if isinstance(payload, dict) and isinstance(payload.get("error"), str):
+                # Normalize at the transport boundary. Never retain echoed scripts.
+                payload["error"] = (
+                    {"code": "provider_error", "message": "视频服务返回错误"}
+                    if payload["error"].strip() else None
+                )
+            status = VideoTaskStatus.model_validate(payload)
         except Exception:
             raise InvalidNewApiResponse("invalid NewAPI response") from None
         if status.id != expected_task_id:
@@ -1240,7 +1251,7 @@ class NewApiClient:
                     content=normalized_content,
                 )
             if bounded.status_code == 409:
-                if _has_quote_stale_contract(bounded):
+                if _has_quote_stale_contract(bounded, video=kind == "video"):
                     raise QuoteStale("NewAPI quote is stale")
                 raise NewApiCallError("NewAPI request failed")
             return bounded

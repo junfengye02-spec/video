@@ -266,24 +266,27 @@ def _receipt_for(client: NewApiClient, snapshot: JobSnapshot) -> UsageReceipt:
     raise InvalidBillingState("receipt polling requires a provider reference")
 
 
-def _check_failed_video(db, client, snapshot, settings, claim, *, missing):
-    # A task can be absent even while the gateway is still consuming its quote.
-    # Only settle an explicit rejection corroborated by the original task's receipt.
+def _check_failed_video(db, client, snapshot, settings, claim, *, missing, allow_accepted=False):
+    """Return True only when a previously missing ID has become a real task."""
     signal = VIDEO_TASK_MISSING if missing else VIDEO_UNCONFIRMED
     try:
         if missing:
             quote = client.get_quote_status("video", snapshot.token_alias, snapshot.quote_id)
             if (
                 quote.quote_id != snapshot.quote_id
-                or quote.status != "failed"
                 or quote.reference_type not in (None, snapshot.provider_reference_type)
                 or quote.reference_id not in (None, snapshot.provider_reference_id)
             ):
+                raise _VideoWaiting(signal)
+            if allow_accepted and quote.status == "accepted" and quote.reference_id:
+                return True
+            if quote.status != "failed":
                 raise _VideoWaiting(signal)
         receipt = _receipt_for(client, snapshot)
     except NewApiError:
         raise _VideoWaiting(signal) from None
     _settle_no_charge_video(db, snapshot, receipt, settings, claim, signal)
+    return False
 
 
 def is_no_charge_video(receipt: UsageReceipt | CostReceipt, quoted: int | None) -> bool:
@@ -385,6 +388,13 @@ def reconcile_job_now(
         and not snapshot.result_staged
         and not refund_pending
     ):
+        if claim and claim.video_wait == VIDEO_TASK_MISSING:
+            # A quote can allocate an ID before submission. Do not query that
+            # nonexistent task again until the gateway acknowledges acceptance.
+            if not _check_failed_video(
+                db, client, snapshot, settings, claim, missing=True, allow_accepted=True
+            ):
+                return "completed"
         try:
             task_outcome = resume_billed_video_job(
                 db,
@@ -695,13 +705,19 @@ def resume_reconcile_publish_job(
         if pending_delay_seconds is None
         else pending_delay_seconds
     )
+    if video_wait == VIDEO_TASK_MISSING:
+        # Missing IDs are reconciliation work, not active rendering. A manual
+        # recheck may still advance the next check without authorizing a POST.
+        retry_delay = _retry_delay(claim.generation)
+    elif video_wait:
+        retry_delay = min(retry_delay, _VIDEO_POLL_INTERVAL_SECONDS)
     updated = (
         resolve_claim(db, claim)
         if outcome == "completed"
         else reschedule_claim(
             db,
             claim,
-            delay_seconds=min(retry_delay, _VIDEO_POLL_INTERVAL_SECONDS) if video_wait else retry_delay,
+            delay_seconds=retry_delay,
             last_error=video_wait,
         )
     )
