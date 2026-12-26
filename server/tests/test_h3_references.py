@@ -108,3 +108,51 @@ def test_more_than_three_character_looks_keep_priority_until_provider_limit(tmp_
     assert preview["status"] == "ready"
     assert len(preview["images"]) == 9
     assert all(row["role"] == "character" for row in preview["images"])
+
+
+def test_h3_per_call_fixed_15_retains_wire_model_and_carry_budget(tmp_path):
+    import json
+    import pytest
+    from server.app.openmontage_runner import VideoModelInputError, prepare_video_generation_request
+    from server.app.video_catalog import H3_PER_CALL_MODEL
+    from server.app.video_model_profiles import OperationRule, VideoModelDurationConfiguration
+
+    model = "MiniMax H3 30s 按次"
+    assert H3_PER_CALL_MODEL == model
+    cfg = VideoModelDurationConfiguration(
+        provider="newapi", model_id=model, version=2, call_duration_seconds=15,
+        operation_rules={"image_to_video": OperationRule(
+            call_duration_seconds=15, verification_status="verified",
+            supports_start_frame=True, max_reference_images=7,
+        )},
+    )
+    profile = video_model_profile(model, "image_to_video", duration_configuration=cfg)
+    assert profile.fixed_duration_seconds == 15 and profile.supports_start_frame
+    args = _example(tmp_path, relay=True)
+    args["generation_unit"].update(
+        model_id=model, requested_duration_seconds=15, profile=profile.model_dump()
+    )
+    assets = args["series_bible"]["assets"]
+    for i in range(3):
+        aid = f"prop{i}"
+        Image.new("RGB", (64, 64), (10, i, 90)).save(tmp_path / f"{aid}.png")
+        assets.append(dict(id=aid, label=aid, kind="prop", shot_ids=["a"], reference_images=[aid+".png"]))
+    preview = preview_generation_unit_request(**args)
+    assert preview["status"] == "waiting_dependency"
+    assert [v["role"] for v in preview["images"]] == ["start_frame", "character", "character"] + ["prop"] * 4
+    assert preview["text_reference_ids"] == ["hall"] and "hall" in preview["prompt"]
+    assert bind_episode_references([dict(id="u", shots=["a","b"])], [preview],
+                                   args["source_shots"], assets, required=True) is None
+    args["source_shots"][0]["continuity"] = {
+        "mode": "carry", "inherit_previous_tail": True, "inherited_first_frame_asset_id": "prior",
+        "first_frame": {"asset_id": "prior", "status": "ready", "source": "inherited"},
+    }
+    selector, request = _unit_request_inputs(**args)
+    assert request == preview
+    options = dict(model=model, size="720x1280", seconds=15, prompt=request["prompt"])
+    payload = json.loads(prepare_video_generation_request(
+        **options, images=selector["encoded_images"]).content)
+    assert payload["model"] == model and payload["seconds"] == "15"
+    assert len(payload["input_reference"]) == 7
+    with pytest.raises(VideoModelInputError, match="7"):
+        prepare_video_generation_request(**options, images=["test"] * 8)

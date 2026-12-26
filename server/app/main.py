@@ -9063,6 +9063,10 @@ def create_app(
 
     def advance_episode(db, run, row):
         pid, owner, opts = row.project_id, run.owner_user_id, run.options
+        # Retrying one episode with another model leaves the project default
+        # intact for unselected episodes and for future starts.
+        if row.details.get("video_model"):
+            opts = {**opts, "video_model": row.details["video_model"]}
         repo = ProjectRepository(db)
         if row.stage == "queued":
             if not repo.get_owned(pid, owner):

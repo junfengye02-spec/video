@@ -62,7 +62,10 @@ from server.app.rendering import (
     generation_unit_timeline_assets,
 )
 from server.app.rendering.probe import probe_media
-from server.app.video_catalog import DEFAULT_VIDEO_MODEL, H3_VIDEO_MODEL, MUSE_VIDEO_MODEL, VIDEO_CATALOG
+from server.app.video_catalog import (
+    DEFAULT_VIDEO_MODEL, H3_VIDEO_MODEL, H3_PER_CALL_MODEL,
+    H3_SHORT_REFERENCE_LIMIT, MUSE_VIDEO_MODEL, VIDEO_CATALOG,
+)
 from server.app.video_model_profiles import (
     operation_for_shot,
     request_duration_seconds,
@@ -590,8 +593,10 @@ def build_video_selector_inputs(
     if video_model == MUSE_VIDEO_MODEL:
         ceiling = VIDEO_CATALOG[video_model]["video_image_limit"]
         reference_image_limit = min(reference_image_limit or ceiling, ceiling)
-    if video_model == "MiniMax H3 30s 按次" and duration <= 15:
-        reference_image_limit = min(reference_image_limit or 7, 7)
+    if video_model == H3_PER_CALL_MODEL and duration <= 15:
+        reference_image_limit = min(
+            reference_image_limit or H3_SHORT_REFERENCE_LIMIT, H3_SHORT_REFERENCE_LIMIT
+        )
     operation = resolve_video_frame_operation(
         first_frame_path,
         last_frame_path,
@@ -878,6 +883,8 @@ def prepare_video_generation_request(
             f"{model} 不支持当前单次时长，请在模型管理中调整时长后重新规划。",
         )
     ceiling = contract and contract["video_image_limit"]
+    if model == H3_PER_CALL_MODEL and seconds <= 15:
+        ceiling = H3_SHORT_REFERENCE_LIMIT
     if ceiling and len(images or []) > ceiling:
         raise VideoModelInputError(
             "video_reference_limit_exceeded",
@@ -1548,7 +1555,12 @@ def _unit_request_inputs(
     # actual start frame, then one view per actor before secondary references.
     # Sorting here also covers reverse links from later shots in a merged unit.
     muse = model == MUSE_VIDEO_MODEL
-    h3 = model == H3_VIDEO_MODEL
+    h3_short = (
+        model == H3_PER_CALL_MODEL
+        and generation_unit["requested_duration_seconds"] <= 15
+        and profile.get("verification_status") == "verified"
+    )
+    h3 = model == H3_VIDEO_MODEL or h3_short
     limit = _provider_reference_image_limit(providers)
     predecessor = generation_unit.get("predecessor_unit_id")
     inherited = bool(
@@ -1556,7 +1568,7 @@ def _unit_request_inputs(
     )
     text_references = []
     if h3 or muse:
-        ceiling = VIDEO_CATALOG[model]["video_image_limit"]
+        ceiling = H3_SHORT_REFERENCE_LIMIT if h3_short else VIDEO_CATALOG[model]["video_image_limit"]
         limit = min(limit or ceiling, profile.get("max_reference_images") or ceiling, ceiling)
         providers = [{**provider, "max_reference_images": limit} for provider in providers]
     if muse:
@@ -1569,7 +1581,8 @@ def _unit_request_inputs(
             assets,
             has_start=inherited or bool(resolve_shot_keyframe_paths(project_dir, shot, assets)[0]),
             limit=limit,
-            preferred_images=limit if muse else 3,
+            preferred_images=limit if muse or h3_short else 3,
+            prefer_props=h3_short and inherited,
             resolve=lambda path: _resolve_project_reference_image(Path(project_dir), path),
         )
         text_references = [

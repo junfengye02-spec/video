@@ -16,6 +16,7 @@ def select_h3_references(
     limit: int | None,
     resolve: Callable[[str], Path | None],
     preferred_images: int = 3,
+    prefer_props: bool = False,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """One sheet per look, then optional context. Never drop a required asset.
 
@@ -42,7 +43,10 @@ def select_h3_references(
             optional.append(aid)
 
     selected.sort(key=lambda aid: assets[aid].get("kind") != "character")
-    optional.sort(key=lambda aid: assets[aid].get("kind") != "scene")
+    # A carried frame already provides the scene. Keep individual props
+    # (e.g. different pendants worn by the cast) when the short template fills.
+    preferred = "prop" if prefer_props else "scene"
+    optional.sort(key=lambda aid: assets[aid].get("kind") != preferred)
     available = slots - sum(bool(assets[aid].get("reference_images")) for aid in selected)
     if available > 0:
         selected.extend(optional[:available])

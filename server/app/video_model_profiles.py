@@ -11,7 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
-from server.app.video_catalog import H3_VIDEO_MODEL, MUSE_VIDEO_MODEL, VIDEO_CATALOG
+from server.app.video_catalog import H3_PER_CALL_MODEL, H3_VIDEO_MODEL, MUSE_VIDEO_MODEL, VIDEO_CATALOG
 
 VideoOperation = Literal[
     "text_to_video",
@@ -371,7 +371,7 @@ def video_model_profile_revision(
     payload = configuration.model_dump(exclude_defaults=True)
     if configuration.provider == "newapi" and configuration.model_id in VIDEO_CATALOG:
         payload["catalog"] = VIDEO_CATALOG[configuration.model_id]
-    if configuration.provider == "newapi" and configuration.model_id == H3_VIDEO_MODEL:
+    if configuration.provider == "newapi" and configuration.model_id in (H3_VIDEO_MODEL, H3_PER_CALL_MODEL):
         payload["ordered_reference_version"] = 1
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

@@ -188,10 +188,15 @@ def _response(db, run):
             **{k: v for k, v in row.details.items() if k != "script_context"},
             **({"provider_progress": readings.get(task.id, [])} if task and row.stage == "videos" else {}),
         })
+    selected_models = {
+        row.details.get("video_model") or run.options["video_model"]
+        for row in rows if row.stage != "draft"
+    }
     return {"id": run.id, "status": run.status, "episodes": episodes, "spent_units": spent,
             "held_units": held, "budget_units": run.options.get("budget_units"), "auto": run.options["auto"],
             "review_requests": run.options.get("review_requests", False),
-            "video_model": run.options["video_model"], "created_at": run.created_at}
+            "video_model": next(iter(selected_models)) if len(selected_models) == 1 else run.options["video_model"],
+            "created_at": run.created_at}
 
 
 def configure_episode_runs(app, worker, advance, preflight, restore_plan):
