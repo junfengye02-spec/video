@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -135,15 +136,27 @@ def video_output_size(aspect_ratio: Any) -> tuple[int, int]:
     return VIDEO_OUTPUT_SIZES[normalize_aspect_ratio(aspect_ratio)]
 
 
+@lru_cache(maxsize=512)
+def _media_dimensions(
+    path: Path, file_version: tuple[int, int, int, int, int]
+) -> tuple[int, int]:
+    # The cache key includes file identity and timestamps for replacement and
+    # in-place updates. Probe exceptions never populate the cache.
+    media = probe_media(path)
+    return int(media.get("video_width") or 0), int(media.get("video_height") or 0)
+
+
 def media_matches_aspect_ratio(path: str | Path, aspect_ratio: Any) -> bool:
     try:
-        media = probe_media(path)
+        file = Path(path).absolute()
+        stat = file.stat()
+        width, height = _media_dimensions(
+            file, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        )
     except Exception:
         # Leave opaque test doubles and not-yet-probed media reusable; the
         # authoritative render probe will reject unreadable files later.
         return True
-    width = int(media.get("video_width") or 0)
-    height = int(media.get("video_height") or 0)
     if width <= 0 or height <= 0:
         return False
     target_width, target_height = (

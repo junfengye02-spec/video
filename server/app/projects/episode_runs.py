@@ -27,6 +27,8 @@ from server.app.projects.episode_export import export_episodes
 from server.app.projects import asset_retry
 from server.app.projects.models import EpisodeItem, EpisodeRun
 from server.app.projects.shared_assets import previous_episode_tail
+from server.app.projects.repository import ProjectRepository
+from server.app.tasks import script_repair
 from server.app.projects.video_wait import (
     request_recheck, retry_candidates, retry_failed_units, waiting_states,
 )
@@ -43,6 +45,14 @@ Database = Annotated[Session, Depends(get_db)]
 
 class EpisodeRetry(CredentialFreeRequest):
     retry_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ReviewRelease(CredentialFreeRequest):
+    review_token: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ConfirmEpisode(CredentialFreeRequest):
+    plan_id: str = Field(min_length=1, max_length=128)
 
 
 class ScriptInfo(CredentialFreeRequest):
@@ -130,17 +140,51 @@ def _plan_retry(db, task):
     if not task or task.task_type != "storyboard.plan" or task.status != "failed":
         return None, None
     item = db.scalar(select(TaskItem).where(TaskItem.batch_id == task.id, TaskItem.position == 0))
-    if not item or item.status != "failed" or item.attempt_count >= 10 or not item.billing_job_id:
+    if not item or item.status != "failed" or item.attempt_count >= 10:
         return None, None
+    if item.billing_job_id is None:
+        key = TaskService(db).unsubmitted_plan_retry_key(item)
+        return (item, key) if key else (None, None)
     job = db.get(GenerationJob, item.billing_job_id)
     if not _is_uncharged_storyboard(item, job) or job.result_visible:
         return None, None
     return item, hashlib.sha256(f"{item.id}:{job.id}".encode()).hexdigest()
 
 
-def _response(db, run):
+def _review_state(store, run, row):
+    """Only an explicit release of this exact plan can move a manual review on."""
+    if (store is None or row.stage != "review" or row.task_id
+            or run.status not in ("review", "attention", "running", "requests")):
+        return {}
+    if run.options["auto"] and not row.error:
+        return {}
+    pid = row.project_id
+    try:
+        workflow = store.read_artifact(pid, "creative_workflow.json") or {}
+        board = store.read_artifact(pid, "episode_storyboard.json") or {}
+        approved = workflow.get("phase") == "approved"
+        if (not board.get("shots") or workflow.get("phase") not in ("approved", "plan_review")
+                or workflow.get("revision_session")
+                or any(s.get("status") == "changes_requested"
+                       for s in workflow.get("plan_sections", {}).values())
+                or (not approved and (row.error or any(
+                    script_repair.blocking(i) for i in board.get("review_issues", [])
+                )))):
+            return {}
+        token = script_repair.fingerprint([
+            run.id, pid, run.options, workflow, board,
+            store.read_artifact(pid, "series_bible.json"),
+            store.read_artifact(pid, "asset_library.json"),
+        ])
+        return {"review_approved": approved, "review_token": token}
+    except (HTTPException, OSError, ValueError, KeyError):
+        # Incomplete legacy workspaces can still be opened for manual review.
+        return {}
+
+
+def _response(db, run, *, store=None, only=None):
     from server.app.wallet.service import episode_run_cost
-    rows = list(db.scalars(_items(run.id)))
+    rows = [only] if only is not None else list(db.scalars(_items(run.id)))
     tasks = {t.id: t for t in db.scalars(select(TaskBatch).where(
         TaskBatch.owner_user_id == run.owner_user_id,
         TaskBatch.id.in_([row.task_id for row in rows if row.task_id]),
@@ -156,13 +200,12 @@ def _response(db, run):
         ):
             if type(progress) is int and 0 <= progress <= 100:
                 readings.setdefault(batch_id, []).append({"position": position, "progress": progress})
-    held, spent = episode_run_cost(db, run.id)
     episodes = []
     for row in rows:
         task = tasks.get(row.task_id)
         if task and task.project_id != row.project_id:
             task = None
-        recovery = {}
+        recovery = _review_state(store, run, row)
         error = row.error
         if row.stage == "images" and row.error and task:
             recovery = asset_retry.describe(db, task)
@@ -172,9 +215,15 @@ def _response(db, run):
                 failures = recovery["asset_failures"]
                 error = f"「{failures[0]['label']}」{failures[0]['reason']}" if len(failures) == 1 else f"{len(failures)} 张参考图未完成"
         if row.stage == "planning" and row.error and run.status in ("attention", "running"):
-            _, key = _plan_retry(db, task)
+            plan, key = _plan_retry(db, task)
             if key:
                 recovery["plan_retry_key"] = key
+                if plan.billing_job_id:
+                    error = "分镜规划未返回可用结果，本次规划未扣费。可沿用原剧本和模型重试。"
+                elif plan.error_code in {"storyboard_quote_rejected", "provider_pricing_unavailable"}:
+                    error = "导演模型询价未通过，本次规划未扣费。请检查模型权限和计费配置后重试。"
+                else:
+                    error = "导演文本服务暂时不可用，分镜请求尚未提交，本次规划未扣费。可稍后重试。"
         if task and row.stage == "videos":
             recovery = waits.get(task.id, {})
             if row.error and not recovery and run.status in ("attention", "running"):
@@ -185,9 +234,7 @@ def _response(db, run):
             "title": row.title, "project_id": None if row.stage in ("draft", "queued") else row.project_id,
             "stage": row.stage, "error": (
                 "视频生成失败，已确认失败单元未扣费，可单独重试。"
-                if recovery.get("retryable_video") else
-                "分镜规划未返回可用结果，本次规划未扣费。可沿用原剧本和模型重试。"
-                if recovery.get("plan_retry_key") else error
+                if recovery.get("retryable_video") else error
             ), "task_id": row.task_id,
             **recovery,
             "completed": task.completed_items if task else 0, "total": task.total_items if task else 0,
@@ -195,10 +242,14 @@ def _response(db, run):
             **{k: v for k, v in row.details.items() if k not in ("script_context", "original_script")},
             **({"provider_progress": readings.get(task.id, [])} if task and row.stage == "videos" else {}),
         })
-    return {"id": run.id, "status": run.status, "episodes": episodes, "spent_units": spent,
-            "held_units": held, "budget_units": run.options.get("budget_units"), "auto": run.options["auto"],
-            "review_requests": run.options.get("review_requests", False),
-            "video_model": run.options["video_model"], "created_at": run.created_at}
+    state = {"id": run.id, "status": run.status, "auto": run.options["auto"],
+             "review_requests": run.options.get("review_requests", False),
+             "video_model": run.options["video_model"]}
+    if only is not None:
+        return {**state, "position": only.position, "episode": episodes[0]}
+    held, spent = episode_run_cost(db, run.id)
+    return {**state, "episodes": episodes, "spent_units": spent, "held_units": held,
+            "budget_units": run.options.get("budget_units"), "created_at": run.created_at}
 
 
 def stage_run(db, owner_id, payload: RunInput, *, draft: bool, fingerprint: str):
@@ -222,8 +273,11 @@ def stage_run(db, owner_id, payload: RunInput, *, draft: bool, fingerprint: str)
     return run
 
 
-def configure_episode_runs(app, worker, advance, preflight, restore_plan):
+def configure_episode_runs(app, worker, advance, preflight, restore_plan, *, approve=None):
     wake, stop = threading.Event(), threading.Event()
+
+    def view(db, run):
+        return _response(db, run, store=getattr(app.state, "store", None))
 
     @app.post("/api/episode-runs", status_code=202)
     def start(payload: RunInput, current: Current, db: Database):
@@ -266,7 +320,7 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
         if run.fingerprint != fingerprint:
             raise HTTPException(409, "Start key already used for a different script or configuration")
         wake.set()
-        return _response(db, run)
+        return view(db, run)
 
     @app.get("/api/episode-runs")
     def history(current: Reader, db: Database):
@@ -306,7 +360,59 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
 
     @app.get("/api/episode-runs/{run_id}")
     def detail(run_id: str, current: Reader, db: Database):
-        return _response(db, _owned(db, current.id, run_id))
+        return view(db, _owned(db, current.id, run_id))
+
+    @app.get("/api/projects/{project_id}/episode-progress")
+    def episode_progress(project_id: str, current: Reader, db: Database):
+        entry = db.execute(select(EpisodeRun, EpisodeItem).join(
+            EpisodeItem, EpisodeItem.run_id == EpisodeRun.id
+        ).where(EpisodeItem.project_id == project_id, EpisodeRun.owner_user_id == current.id,
+                EpisodeItem.stage.not_in(("draft", "queued")))).first()
+        if not entry:
+            return None
+        run, row = entry
+        return _response(db, run, store=app.state.store, only=row)
+
+    @app.post("/api/episode-runs/{run_id}/episodes/{project_id}/continue-review", status_code=202)
+    def continue_review(run_id: str, project_id: str, payload: ReviewRelease, current: Current, db: Database):
+        run = _owned(db, current.id, run_id, lock=True)
+        row = db.scalar(_items(run_id).where(EpisodeItem.project_id == project_id).with_for_update())
+        if row is None:
+            raise HTTPException(404, "Episode not found")
+        project = ProjectRepository(db).require_owned_for_update(project_id, current.id)
+        store = app.state.store
+        store.assert_project_available(project_id)
+        if approve is None or _review_state(store, run, row).get("review_token") != payload.review_token:
+            raise HTTPException(409, "本集方案或审核状态已变化，请刷新后核对")
+        preflight(db)
+        frozen = run.options.get("template_versions")
+        with using_templates(db, frozen or {}):
+            require_versions(frozen)
+            # The approval journal commits the row and workflow together. Do
+            # not switch the batch to auto or waive pre-video confirmation.
+            row.stage = "images" if run.options["references"] else "preview"
+            row.error = None
+            run.status = "running"
+            approve(project_id, project, store, db, auto=True)
+            db.commit()
+        wake.set()
+        return view(db, run)
+
+    @app.post("/api/episode-runs/{run_id}/episodes/{project_id}/confirm-video", status_code=202)
+    def confirm_episode(run_id: str, project_id: str, payload: ConfirmEpisode, current: Current, db: Database):
+        run = _owned(db, current.id, run_id, lock=True)
+        row = db.scalar(_items(run_id).where(EpisodeItem.project_id == project_id).with_for_update())
+        if row is None:
+            raise HTTPException(404, "Episode not found")
+        if (run.status not in ("requests", "attention", "running") or row.stage != "requests"
+                or row.task_id or row.error or row.details.get("plan_id") != payload.plan_id):
+            raise HTTPException(409, "本集待确认的视频方案已变化，请刷新后核对")
+        preflight(db)
+        row.stage = "videos"
+        run.status = "running"
+        db.commit()
+        wake.set()
+        return view(db, run)
 
     def video_batch(db, owner, run_id, project_id):
         run = _owned(db, owner, run_id, lock=True)
@@ -328,7 +434,7 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
         run, _, batch = video_batch(db, current.id, run_id, project_id)
         request_recheck(db, batch)
         db.commit()
-        return _response(db, run)
+        return view(db, run)
 
     @app.post("/api/episode-runs/{run_id}/episodes/{project_id}/retry-plan", status_code=202)
     def retry_plan(run_id: str, project_id: str, payload: EpisodeRetry, current: Current, db: Database):
@@ -351,6 +457,7 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
             TaskService(db).retry_owned_item(
                 batch_id=task.id, item_id=item.id, owner_user_id=current.id,
                 project_id=project_id, commit=False,
+                unsubmitted_plan_key=key if item.billing_job_id is None else None,
             )
         except TaskConflict:
             db.rollback()
@@ -362,7 +469,7 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
         db.commit()
         worker.notify()
         wake.set()
-        return _response(db, run)
+        return view(db, run)
 
     @app.post("/api/episode-runs/{run_id}/episodes/{project_id}/retry-assets", status_code=202)
     def retry_assets(run_id: str, project_id: str, payload: EpisodeRetry, current: Current, db: Database):
@@ -381,7 +488,7 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
             raise
         worker.notify()
         wake.set()
-        return _response(db, run)
+        return view(db, run)
 
     @app.post("/api/episode-runs/{run_id}/episodes/{project_id}/retry-video", status_code=202)
     def retry_video(run_id: str, project_id: str, payload: EpisodeRetry, current: Current, db: Database):
@@ -395,7 +502,7 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
             raise HTTPException(409, "任务状态已变化，请刷新后重试") from None
         worker.notify()
         wake.set()
-        return _response(db, run)
+        return view(db, run)
 
     @app.post("/api/episode-runs/{run_id}/episodes/{position}/prioritize", status_code=202)
     def prioritize_episode(run_id: str, position: int, current: Current, db: Database):
@@ -417,7 +524,7 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
             raise HTTPException(409, "仅可优先安排已选且尚未开始的分集")
         db.commit()
         wake.set()
-        return _response(db, run)
+        return view(db, run)
 
     @app.post("/api/episode-runs/{run_id}/episodes/{position}/start", status_code=202)
     def start_episode(
@@ -474,7 +581,7 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
         db.commit()
         db.refresh(run)
         wake.set()
-        return _response(db, run)
+        return view(db, run)
 
     @app.post("/api/episode-runs/{run_id}/episodes/{position}/regroup")
     def regroup(run_id: str, position: int, payload: RegroupInput, current: Current, db: Database):
@@ -511,7 +618,7 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
             raise HTTPException(409, "方案已更新或已提交，请先刷新")
         db.commit()
         db.refresh(row)
-        return _response(db, run)
+        return view(db, run)
 
     @app.post("/api/episode-runs/{run_id}/{action}")
     def control(run_id: str, action: Literal["pause", "resume", "cancel", "review", "auto", "confirm"],
@@ -556,7 +663,7 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan):
             run.status = "running"
         db.commit()
         wake.set()
-        return _response(db, run)
+        return view(db, run)
 
     def tick(run_id):
         token = uuid.uuid4().hex

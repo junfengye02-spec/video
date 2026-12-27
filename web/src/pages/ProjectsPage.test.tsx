@@ -333,9 +333,9 @@ describe("ProjectsPage", () => {
       }),
     ));
     expect(projectRepositoryMocks.projectRepository.importBackup).toHaveBeenCalledTimes(2);
-    expect(await screen.findByRole("status")).toHaveTextContent(
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(
       "/projects/p1/storyboard",
-    );
+    ));
   });
 
   it("retries a conflicting directory import through the directory facade", async () => {

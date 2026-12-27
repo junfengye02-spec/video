@@ -42,6 +42,9 @@ class AppSettings(BaseSettings):
     )
     environment: Literal["development", "test", "production"] = "development"
     database_url: str = "postgresql+psycopg://openmontage:openmontage@127.0.0.1:5432/openmontage"
+    database_pool_size: int = Field(default=5, gt=0)
+    database_max_overflow: int = Field(default=10, ge=0)
+    database_pool_timeout_seconds: int = Field(default=5, gt=0)
     redis_url: str = "redis://127.0.0.1:6379/4"
     redis_prefix: str = "openmontage:"
     public_origin: str = "http://127.0.0.1:5173"

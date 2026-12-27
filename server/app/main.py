@@ -23,7 +23,9 @@ from pydantic import BaseModel, Field
 from python_multipart.exceptions import MultipartParseError
 from redis import Redis
 from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.exc import TimeoutError as DatabaseTimeout
+from sqlalchemy.orm import Session, load_only, sessionmaker
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
 
 from server.app.admin.billing_router import router as admin_billing_router
@@ -3167,7 +3169,16 @@ def _latest_task_items_by_target(
     project_id: str,
 ) -> dict[tuple[str, str, str | None], tuple[TaskBatch, TaskItem]]:
     rows = (
-        db.query(TaskBatch, TaskItem)
+        # Repeating a full batch snapshot for every shot is expensive for
+        # multi-episode projects. Only the control-frame discriminator is needed.
+        db.query(TaskBatch, TaskItem, TaskItem.input_snapshot["frame_target"].as_string())
+        .options(
+            load_only(TaskBatch.id),
+            load_only(
+                TaskItem.id, TaskItem.status, TaskItem.target_entity_type,
+                TaskItem.target_entity_id, TaskItem.error_message, TaskItem.retryable,
+            ),
+        )
         .join(TaskItem, TaskItem.batch_id == TaskBatch.id)
         .filter(
             TaskBatch.owner_user_id == owner_user_id,
@@ -3180,11 +3191,11 @@ def _latest_task_items_by_target(
         .all()
     )
     latest: dict[tuple[str, str, str | None], tuple[TaskBatch, TaskItem]] = {}
-    for batch, item in rows:
+    for batch, item, frame in rows:
         frame_target = (
-            str(item.input_snapshot.get("frame_target"))
+            frame
             if item.target_entity_type == "shot_frame"
-            and item.input_snapshot.get("frame_target") in {"first", "last"}
+            and frame in {"first", "last"}
             else None
         )
         key = (
@@ -3261,6 +3272,7 @@ def _task_readiness_blocker(
 
 def _composition_readiness(
     *,
+    unit_state: dict[str, Any] | None,
     workbench: WorkbenchStore,
     project: ProjectRecord,
     db: Session,
@@ -3275,13 +3287,6 @@ def _composition_readiness(
         if isinstance(shot, dict) and shot.get("id")
     ]
     selected = set(selected_shot_ids)
-    unit_state = _generation_unit_render_state(
-        workbench=workbench,
-        project_id=project.id,
-        db=db,
-        scoped_storyboard=scoped_storyboard,
-        project_aspect_ratio=project_aspect_ratio,
-    )
     if unit_state is not None:
         active_units = unit_state["active_units"]
         return {
@@ -3380,21 +3385,26 @@ def _production_snapshot(
         project_aspect_ratio=project_aspect_ratio,
     )
 
-    def reusable(shot: dict[str, Any]) -> bool:
-        return _usable_shot_media(
-            workbench=workbench,
-            project_id=project.id,
-            shot=shot,
-            aspect_ratio=project_aspect_ratio,
-        ) is not None
-
-    reusable_count = sum(1 for shot in shots if reusable(shot))
-    completed_count = sum(
-        1 for shot in shots if shot.get("status") == "complete" and reusable(shot)
+    readiness = _composition_readiness(
+        unit_state=generation_unit_state,
+        workbench=workbench,
+        project=project,
+        db=db,
+        scoped_storyboard=scoped_storyboard,
+        selected_shot_ids=resolved_shot_ids,
+        creative_workflow=workflow,
+        project_aspect_ratio=project_aspect_ratio,
     )
-    if generation_unit_state is not None:
-        reusable_count = len(generation_unit_state["covered_shot_ids"])
-        completed_count = reusable_count
+    reusable_ids = set(readiness["reusable_shot_ids"])
+    reusable_count = len(reusable_ids)
+    completed_count = (
+        reusable_count
+        if generation_unit_state is not None
+        else sum(
+            1 for shot in shots
+            if shot.get("status") == "complete" and str(shot.get("id")) in reusable_ids
+        )
+    )
     bound_assets = {
         str(asset_id)
         for shot in shots
@@ -3474,15 +3484,6 @@ def _production_snapshot(
     output_spec["render_runtime"] = read_workflow_settings(
         workbench, project.id
     )["render_runtime"]
-    readiness = _composition_readiness(
-        workbench=workbench,
-        project=project,
-        db=db,
-        scoped_storyboard=scoped_storyboard,
-        selected_shot_ids=resolved_shot_ids,
-        creative_workflow=workflow,
-        project_aspect_ratio=project_aspect_ratio,
-    )
     latest_composition = (
         db.query(TaskBatch)
         .filter(
@@ -3568,6 +3569,8 @@ def _require_owned_csrf(
     return project
 
 
+# Async handlers must await this in the thread pool. FOR UPDATE can wait for
+# a Range reader whose remaining bytes must be sent by the same event loop.
 def _lock_owned_project_after_parse(
     *,
     request: Request,
@@ -4284,6 +4287,14 @@ def create_app(
         redacted_validation_exception_handler,
     )
 
+    @app.exception_handler(DatabaseTimeout)
+    async def database_busy_handler(_request, _exc):
+        return JSONResponse(
+            status_code=503,
+            content={"code": "database_busy"},
+            headers={"Retry-After": "2"},
+        )
+
     @app.exception_handler(PaymentRequiredQuote)
     async def payment_required_quote_handler(_request, exc):
         return JSONResponse(
@@ -4364,6 +4375,25 @@ def create_app(
     asset_publish_lock = threading.RLock()
     storyboard_plan_publish_lock = threading.RLock()
     composition_publish_lock = threading.RLock()
+
+    # Finite readers must hold their ownership lock through the response.
+    # Admit them BEFORE auth checks out a connection. Separate limits keep
+    # slow Range transfers from starving snapshots, task polling and workers.
+    def reader_slots(divisor: int):
+        slots: asyncio.Semaphore | None = None
+
+        async def acquire(settings: AppSettings = Depends(get_settings)):
+            nonlocal slots
+            if slots is None:
+                capacity = settings.database_pool_size + settings.database_max_overflow
+                slots = asyncio.Semaphore(max(1, capacity // divisor))
+            async with slots:
+                yield
+
+        return acquire
+
+    media_slot = Depends(reader_slots(3))
+    snapshot_slot = Depends(reader_slots(4))
 
     def task_settings() -> AppSettings:
         override = app.dependency_overrides.get(get_settings)
@@ -5133,7 +5163,8 @@ def create_app(
         db: Session = Depends(get_db),
     ) -> TaskAcceptedResponse:
         payload = await parse_json_request(request, ImageGenerationRequest)
-        project = _lock_owned_project_after_parse(
+        project = await run_in_threadpool(
+            _lock_owned_project_after_parse,
             request=request,
             db=db,
             project_id=project_id,
@@ -5455,7 +5486,8 @@ def create_app(
             return {"attachment": record}
 
     @app.get(
-        "/api/projects/{project_id}/inspiration/attachments/{attachment_id}"
+        "/api/projects/{project_id}/inspiration/attachments/{attachment_id}",
+        dependencies=[media_slot],
     )
     def download_inspiration_attachment(
         project_id: str,
@@ -5521,12 +5553,17 @@ def create_app(
                 bind=db.get_bind(), expire_on_commit=False
             )
 
+            # The worker rechecks ownership in a new transaction. Release the
+            # authorization connection before waiting for any stream events.
+            owner_user_id = authorized_project.owner_user_id
+            db.close()
+
             def run_stream() -> None:
                 worker_db = stream_session_factory()
                 streamed_reply = False
                 try:
                     worker_project = ProjectRepository(worker_db).require_owned_for_update(
-                        project_id, authorized_project.owner_user_id
+                        project_id, owner_user_id
                     )
                     with task_newapi(settings) as worker_newapi:
                         def emit_delta(value: str) -> None:
@@ -6045,7 +6082,8 @@ def create_app(
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         payload = await parse_json_request(request, PlanSectionUpdateRequest)
-        project = _lock_owned_project_after_parse(
+        project = await run_in_threadpool(
+            _lock_owned_project_after_parse,
             request=request,
             db=db,
             project_id=project_id,
@@ -6318,7 +6356,8 @@ def create_app(
         if "storyboard" in affected_sections and not generated_storyboard.get("shots"):
             raise HTTPException(status_code=502, detail=STORYBOARD_GENERATION_FAILED)
 
-        project = _lock_owned_project_after_parse(
+        project = await run_in_threadpool(
+            _lock_owned_project_after_parse,
             request=request,
             db=db,
             project_id=project_id,
@@ -6686,7 +6725,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Global latest project is disabled")
         raise HTTPException(status_code=404, detail="Global latest project is disabled")
 
-    @app.get("/api/projects/{project_id}")
+    @app.get("/api/projects/{project_id}", dependencies=[snapshot_slot])
     def get_project(
         project_id: str,
         project: Annotated[ProjectRecord, Depends(_require_owned_reader)],
@@ -6773,7 +6812,8 @@ def create_app(
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         payload = await parse_json_request(request, ContinuityPlan)
-        project = _lock_owned_project_after_parse(
+        project = await run_in_threadpool(
+            _lock_owned_project_after_parse,
             request=request,
             db=db,
             project_id=project_id,
@@ -6840,7 +6880,8 @@ def create_app(
                 f"asset-{asset_id}{suffix}",
             )
             relative_path = relative_project_path(project_dir, output_path)
-            project = _lock_owned_project_after_parse(
+            project = await run_in_threadpool(
+                _lock_owned_project_after_parse,
                 request=request,
                 db=db,
                 project_id=project_id,
@@ -6960,7 +7001,8 @@ def create_app(
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         payload = await parse_json_request(request, PlannedAssetPromptUpdateRequest)
-        project = _lock_owned_project_after_parse(
+        project = await run_in_threadpool(
+            _lock_owned_project_after_parse,
             request=request,
             db=db,
             project_id=project_id,
@@ -7098,7 +7140,7 @@ def create_app(
             "library_asset": repository.serialize(library_asset),
         }
 
-    @app.get("/api/projects/{project_id}/media/{relative_path:path}")
+    @app.get("/api/projects/{project_id}/media/{relative_path:path}", dependencies=[media_slot])
     def project_media(
         project_id: str,
         relative_path: str,
@@ -7188,7 +7230,8 @@ def create_app(
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
         payload = await parse_json_request(request, ShotSaveRequest)
-        project = _lock_owned_project_after_parse(
+        project = await run_in_threadpool(
+            _lock_owned_project_after_parse,
             request=request,
             db=db,
             project_id=project_id,
@@ -7493,7 +7536,10 @@ def create_app(
                 )
         return plan
 
-    @app.get("/api/projects/{project_id}/generation-plan/{plan_id}/requests")
+    @app.get(
+        "/api/projects/{project_id}/generation-plan/{plan_id}/requests",
+        dependencies=[snapshot_slot],
+    )
     def preview_generation_requests(
         project_id: str,
         plan_id: str,
@@ -8257,7 +8303,8 @@ def create_app(
                 status_code=422,
                 detail={"code": "idempotency_key_required"},
             )
-        project = _lock_owned_project_after_parse(
+        project = await run_in_threadpool(
+            _lock_owned_project_after_parse,
             request=request,
             db=db,
             project_id=project_id,
@@ -8536,7 +8583,8 @@ def create_app(
         newapi: NewApiClient = Depends(get_newapi_client),
     ) -> dict[str, Any]:
         payload = await parse_json_request(request, RenderProjectRequest)
-        project = _lock_owned_project_after_parse(
+        project = await run_in_threadpool(
+            _lock_owned_project_after_parse,
             request=request,
             db=db,
             project_id=project_id,
@@ -9330,6 +9378,8 @@ def create_app(
             ):
                 store.write_artifact(row.project_id, "creative_workflow.json", restored)
 
-    configure_episode_runs(app, task_worker, advance_episode, episode_preflight, restore_episode_plan)
+    configure_episode_runs(
+        app, task_worker, advance_episode, episode_preflight, restore_episode_plan, approve=approve_plan,
+    )
 
     return app

@@ -89,10 +89,14 @@ it("resumes only checked drafts and keeps completed episodes out of the request"
   home(data);
   const submit = vi.spyOn(batches, "continueEpisodes").mockResolvedValue({...data,status:"running"});
   fireEvent.click(await screen.findByText("渡口"));
-  fireEvent.click(await screen.findByRole("button", { name: "选择集数" }));
+  fireEvent.click(await screen.findByRole("button", { name: "选择待制作集数 · 3 集" }));
+  fireEvent.click(screen.getByRole("button", {name:"全选"}));
   fireEvent.click(screen.getByRole("checkbox",{name:/^第 3 集/}));
   expect(submit).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button",{name:"开始生成这 2 集"}));
+  expect(submit).not.toHaveBeenCalled();
+  expect(screen.getByRole("dialog")).toHaveTextContent("第 2、4 集");
+  fireEvent.click(screen.getByRole("button",{name:"确认开始制作"}));
   expect(submit).toHaveBeenCalledWith("story",[1,3]);
   await screen.findByText("暂停制作");
 });
@@ -112,7 +116,72 @@ it("resumes a paused project once, only from its primary action", async () => {
   home({...run,status:"paused"});
   const send=vi.spyOn(batches,"control").mockResolvedValue({...run,status:"running"});
   fireEvent.click(await screen.findByRole("button",{name:"继续制作"}));
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(await screen.findByRole("button",{name:"确认恢复制作"}));
   await screen.findByText("暂停制作");
   expect(send).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledWith("story","resume");
+});
+
+it.each([
+  [false, "审核通过并继续成片"],
+  [true, "继续本集成片"],
+] as const)("审核入口只继续指定集，保留视频确认和其余 59 集草稿（%s）", async (approved, label) => {
+  const data: Run = {...run, status: "review", auto: false, review_requests: true, episodes: [
+    {...episode, stage:"review", review_token:"review-version", review_approved:approved},
+    ...Array.from({length:59}, () => ({...episode, stage:"draft", project_id:null})),
+  ]};
+  home(data);
+  const control = vi.spyOn(batches, "control");
+  const more = vi.spyOn(batches, "continueEpisodes");
+  const submit = vi.spyOn(batches, "continueReview").mockResolvedValue({...data, status:"running"});
+  fireEvent.click(await screen.findByText("渡口"));
+  fireEvent.click(await screen.findByRole("button",{name:label}));
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("生成视频前仍需你确认");
+  expect(dialog).toHaveTextContent("不会启动其余 59 集");
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole("button", {name:"返回"}));
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button",{name:label}));
+  fireEvent.click(screen.getByRole("button",{name:"确认继续本集"}));
+  expect(submit).toHaveBeenCalledWith("story", "child", "review-version");
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(control).not.toHaveBeenCalled();
+  expect(more).not.toHaveBeenCalled();
+  await screen.findByText("暂停制作");
+});
+
+it("多集等待视频确认时能仅确认其中一集，并保留原批量入口", async () => {
+  home();
+  const all = vi.spyOn(batches, "control");
+  const current = vi.spyOn(batches, "confirmEpisode").mockResolvedValue({...run, status:"running"});
+  fireEvent.click(await screen.findByText("渡口"));
+  fireEvent.click(await screen.findByText(/第二集/));
+  expect(screen.getByRole("button", {name: "核对 2 集视频"})).toBeVisible();
+  fireEvent.click(screen.getByRole("button", {name:"确认并生成本集成片"}));
+  const dialog = screen.getByRole("dialog", {name: "核对第 2 集视频"});
+  expect(dialog).toHaveTextContent("仅生成第 2 集视频并合成");
+  expect(dialog).not.toHaveTextContent("雨夜");
+  expect(current).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole("button", {name:"确认生成第 2 集成片"}));
+  expect(current).toHaveBeenCalledWith("story","child2","p2");
+  expect(all).not.toHaveBeenCalled();
+  await screen.findByText("暂停制作");
+});
+
+it("同一项目有待确认视频时，其他集的方案审核仍可独立继续", async () => {
+  home({...run, auto:false, review_requests:true, episodes: [
+    episode, {...episode, project_id:"p2", stage:"review", review_token:"current-version"},
+  ]});
+  const submit = vi.spyOn(batches,"continueReview").mockResolvedValue({...run,status:"running"});
+  const videos = vi.spyOn(batches,"control");
+  fireEvent.click(await screen.findByText("渡口"));
+  expect(await screen.findByRole("button",{name:"核对 1 集视频"})).toBeVisible();
+  fireEvent.click(screen.getByRole("button",{name:"审核通过并继续成片"}));
+  expect(screen.getByRole("dialog")).toHaveTextContent("仅处理第 2 集");
+  fireEvent.click(screen.getByRole("button",{name:"确认继续本集"}));
+  expect(submit).toHaveBeenCalledWith("story","p2","current-version");
+  expect(videos).not.toHaveBeenCalled();
+  await screen.findByText("暂停制作");
 });

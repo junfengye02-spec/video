@@ -72,6 +72,10 @@ class NewApiCallError(NewApiError):
     pass
 
 
+class NewApiQuoteUnavailable(NewApiCallError):
+    """Temporary failure of a text quote, before the billable execution."""
+
+
 class NewApiReadTimeout(NewApiCallError):
     """A read timeout is not evidence that a video submission failed."""
 
@@ -1146,6 +1150,7 @@ class NewApiClient:
             raise CapabilityAliasUnavailable(
                 "NewAPI capability token is unavailable"
             )
+        text_quote = kind == "text" and control_headers.get("X-OneAPI-Quote-Only") == "1"
         response: httpx.Response | None = None
         try:
             request_options: dict[str, Any] = {}
@@ -1171,14 +1176,18 @@ class NewApiClient:
                 **request_options,
             )
             response = self._client.send(provider_request, stream=True)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-            raise NewApiCallError("NewAPI connection failed") from None
-        except httpx.TransportError:
+        except httpx.TransportError as exc:
+            if text_quote and isinstance(exc, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)):
+                raise NewApiQuoteUnavailable("Text quote temporarily unavailable") from None
+            if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                raise NewApiCallError("NewAPI connection failed") from None
             raise AmbiguousNewApiResult("ambiguous NewAPI result") from None
 
         try:
             if response.status_code == 429:
                 raise NewApiRateLimited("NewAPI rate limited")
+            if text_quote and response.status_code in {408, 500, 502, 503, 504}:
+                raise NewApiQuoteUnavailable("Text quote temporarily unavailable")
             if response.status_code not in {200, 409}:
                 raise NewApiCallError("NewAPI request failed")
 
@@ -1213,6 +1222,8 @@ class NewApiClient:
             except NewApiError:
                 raise
             except httpx.TransportError:
+                if text_quote and response.status_code == 200:
+                    raise NewApiQuoteUnavailable("Text quote temporarily unavailable") from None
                 if response.status_code == 200:
                     raise AmbiguousNewApiResult(
                         "ambiguous NewAPI result"

@@ -3,6 +3,7 @@ import { AlertCircle, MoreHorizontal, Pause, Play, RefreshCw } from "lucide-reac
 import { projectRoutes } from "../../app/routes";
 import { Button, Dialog, Menu, MenuItem, Surface } from "../../shared/ui";
 import { batches, labels, errorText, type EpisodeProgress, type Run } from "./episodeBatch";
+import { currentAction, followUp, performCurrent, type CurrentAction } from "./currentAction";
 import { ScriptEpisodeRow } from "./ProjectTree";
 import { EpisodeAssets } from "./EpisodeAssets";
 import { EpisodeRow } from "./EpisodeRow";
@@ -35,6 +36,11 @@ function episodeName(title: string) {
     .replace(/\s*·\s*第\s*\d+\s*集$/, "");
 }
 
+type Confirmation =
+  | {kind: "current"; target: CurrentAction}
+  | {kind: "resume"; status: string}
+  | {kind: "drafts"; positions: number[]; inherit?: boolean};
+
 export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = false }: {
   quick?: string;
   assetsOnly?: boolean;
@@ -44,8 +50,11 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [relay, setRelay] = useState<Record<number, boolean>>({});
+  const [confirmation, setConfirmation] = useState<Confirmation>();
   const [confirmCancel, setConfirmCancel] = useState(false);
-  const [confirmRequests, setConfirmRequests] = useState(false);
+  const [requestScope, setRequestScope] = useState<"all" | {index: number; pid: string; plan: string}>();
+  const confirmRequests = !!requestScope;
+  const singleRequest = requestScope === "all" ? undefined : requestScope;
   const [confirmAuto, setConfirmAuto] = useState(false);
   const [showContinue, setShowContinue] = useState(false);
   const [statusNotice, setStatusNotice] = useState("");
@@ -92,8 +101,9 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
     try {
       const updated = await request();
       setRun(updated);
+      setConfirmation(undefined);
       setConfirmCancel(false);
-      setConfirmRequests(false);
+      setRequestScope(undefined);
       setConfirmAuto(false);
       after?.();
     } catch (reason) {
@@ -108,12 +118,16 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
   useEffect(() => {
     if (!quick || handled.current || !run || assetsOnly || busy) return;
     handled.current = true;
-    if (quick === "requests" && run.status === "requests") setConfirmRequests(true);
+    if (quick === "requests" && run.status === "requests") setRequestScope("all");
     if (quick === "partial" && run.status === "complete") setShowContinue(true);
-    if (quick === "paused" && run.status === "paused") void perform(() => batches.control(run.id, "resume"));
+    if (quick === "paused" && run.status === "paused") setConfirmation({kind: "resume", status: run.status});
     const index = run.episodes.findIndex(e => quick === "attention" ? !!e.error || e.provider_wait === "unconfirmed" :
       quick === "review" ? e.stage === "review" : quick === "complete" && e.stage === "complete");
-    if (index >= 0) focusEpisode(index, quick === "complete" ? "成片" : quick === "review" ? "审核方案" : "处理异常");
+    if (index >= 0) {
+      const target = currentAction(run, run.episodes[index], index);
+      if (target && target.kind !== "recheck") setConfirmation({kind: "current", target});
+      else focusEpisode(index, quick === "complete" ? "成片" : quick === "review" ? "审核方案" : "处理异常");
+    }
   }, [quick, run, busy, assetsOnly]);
 
   if (!run) return error
@@ -135,21 +149,55 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
   const draft = run.status === "draft";
   const singleDraft = draft && totalCount === 1 && oneClick;
   const closed = draft || cancelled || run.status === "complete";
-  function addEpisodes(positions: number[]) {
-    void perform(() => isPartial ? batches.continueEpisodes(id, positions) : batches.continueEpisodes(id, positions, true), () => {
+  function addEpisodes(positions: number[], inherit?: boolean) {
+    void perform(() => inherit !== undefined
+      ? batches.startEpisode(id, positions[0], inherit, !isPartial)
+      : isPartial ? batches.continueEpisodes(id, positions) : batches.continueEpisodes(id, positions, true), () => {
       setShowContinue(false);
       setStatusNotice(paused ? `已加入 ${positions.length} 集，恢复制作后启动。` : `已加入 ${positions.length} 集，按项目设置自动推进。`);
     });
   }
-  const recoveryPending = run.episodes.some(e => e.provider_wait || e.retryable_video || e.plan_retry_key || e.asset_failures?.length);
-  const canResume = !recoveryPending || run.episodes.some(e => e.error && !e.provider_wait && !e.retryable_video && !e.plan_retry_key && !e.asset_failures?.length);
+  const actions = run.episodes.map((episode, index) => currentAction(run, episode, index));
+  const featured = actions.find(a => a && a.kind !== "review") ?? actions.find(Boolean);
+  const canResume = !featured && run.episodes.some(e => e.error && e.stage !== "review" &&
+    !e.provider_wait && !e.retryable_video && !e.plan_retry_key && !e.asset_failures?.length);
+  const target = confirmation?.kind === "current" ? confirmation.target : undefined;
+  const active = target && actions[target.index];
+  const stale = target
+    ? !active || active.kind !== target.kind || active.pid !== target.pid || active.token !== target.token
+    : confirmation?.kind === "resume" ? confirmation.status !== run.status || (!paused && !canResume)
+    : confirmation?.kind === "drafts" && (!canAdd || confirmation.positions.some(i => !drafts.includes(i)));
+  const scopeNote = drafts.length ? `不会启动其余 ${drafts.length} 集。` : "";
 
-  const pendingEntries = run.episodes
+  function offer(choice: Confirmation) {
+    setError("");
+    setConfirmation(choice);
+  }
+
+  function actOnEpisode(item: CurrentAction) {
+    if (item.kind === "recheck") {
+      void perform(() => performCurrent(id, item), () => setStatusNotice(`第 ${item.index + 1} 集已查询，请查看最新状态。`));
+    } else {
+      offer({kind: "current", target: item});
+    }
+  }
+
+  function confirmAction() {
+    if (!confirmation || stale || busy) return;
+    if (confirmation.kind === "drafts") return addEpisodes(confirmation.positions, confirmation.inherit);
+    if (confirmation.kind === "resume") return action("resume");
+    void perform(() => performCurrent(id, confirmation.target));
+  }
+
+  const waitingEntries = run.episodes
     .map((episode, index) => ({ episode, index }))
     .filter(({ episode }) => episode.stage === "requests");
+  const pendingEntries = singleRequest ? waitingEntries.filter(entry => entry.index === singleRequest.index) : waitingEntries;
   const pendingEpisodes = pendingEntries.map(entry => entry.episode);
-  const canConfirmRequests = pendingEntries.length > 0 && ["requests", "attention"].includes(run.status);
-  const missingPlanId = pendingEntries.some(({ episode }) => !episode.plan_id);
+  const canConfirmRequests = waitingEntries.length > 0 && ["requests", "attention"].includes(run.status);
+  const invalidRequest = !pendingEpisodes.length || pendingEpisodes.some(e => !e.plan_id || e.error || e.provider_wait || e.task_id)
+    || (singleRequest ? !(running || canConfirmRequests) || pendingEpisodes[0]?.plan_id !== singleRequest.plan ||
+        pendingEpisodes[0]?.project_id !== singleRequest.pid : !canConfirmRequests);
   const pendingUnitsKnown = pendingEpisodes.every(e => Array.isArray(e.units));
   const pendingUnits = pendingEpisodes.reduce((sum, e) => sum + (e.units?.length ?? 0), 0);
   const pendingRequestedKnown = pendingEpisodes.every(e => typeof e.requested_seconds === "number");
@@ -166,8 +214,12 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
 
   const action = (name: Parameters<typeof batches.control>[1]) => {
     if (name === "confirm") {
-      if (missingPlanId) {
+      if (invalidRequest) {
         setError("部分分集缺少制作方案，请刷新后重试。");
+        return;
+      }
+      if (singleRequest) {
+        void perform(() => batches.confirmEpisode(id, singleRequest.pid, singleRequest.plan));
         return;
       }
       const plans = pendingEpisodes.map(e => e.plan_id!);
@@ -192,7 +244,7 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
   }
 
   return <div className={styles.studio}>
-    {error && !confirmAuto && !confirmRequests && <div className={styles.alert} role="alert">
+    {error && !confirmation && !confirmAuto && !confirmRequests && <div className={styles.alert} role="alert">
       <AlertCircle size={15} aria-hidden />
       <span>{error}</span>
     </div>}
@@ -221,18 +273,18 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
             </Button>}
 
             {!running && !cancelled && run.status === "paused" && (
-              <Button variant="primary" disabled={busy} icon={<Play size={14} />} onClick={() => action("resume")}>
-                继续制作
+              <Button variant="primary" disabled={busy} icon={<Play size={14} />} onClick={() => offer({kind: "resume", status: run.status})}>
+                继续已选集制作
               </Button>
             )}
 
             {canConfirmRequests && (
-              <Button variant="primary" disabled={busy} onClick={() => setConfirmRequests(true)}>
-                核对 {pendingEntries.length} 集视频
+              <Button variant="primary" disabled={busy} onClick={() => setRequestScope("all")}>
+                核对 {waitingEntries.length} 集视频
               </Button>
             )}
 
-            {!canConfirmRequests && !running && run.status === "review" && reviewEntry && (
+            {!featured && !canConfirmRequests && !running && run.status === "review" && reviewEntry && (
               reviewEntry.episode.project_id ? (
                 <a className={runStyles.primaryLink} href={projectRoutes.planReview(reviewEntry.episode.project_id)}>
                   打开待审集
@@ -244,22 +296,28 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
               )
             )}
 
-            {!canConfirmRequests && !running && run.status === "attention" && attentionEntry && (
-              <Button variant={canAdd && oneClick ? "ghost" : "primary"} onClick={() => focusEpisode(attentionEntry.index, "待处理")}>
-                定位待处理
-              </Button>
+            {!featured && !canConfirmRequests && !running && run.status === "attention" && attentionEntry && (
+              attentionEntry.episode.stage === "review" && attentionEntry.episode.project_id ? (
+                <a className={runStyles.primaryLink} href={projectRoutes.planReview(attentionEntry.episode.project_id)}>
+                  去工作台核对方案
+                </a>
+              ) : (
+                <Button variant={canResume ? "ghost" : "primary"} onClick={() => focusEpisode(attentionEntry.index, "待处理")}>
+                  查看待处理集
+                </Button>
+              )
             )}
 
-            {canAdd && <>
-              {oneClick && !showContinue && (
-                <Button variant="primary" icon={<Play size={14} />} disabled={busy} onClick={() => addEpisodes(drafts)}>
-                  {singleDraft ? "一键成片" : `一键成片 · ${draft ? "共" : "剩余"} ${drafts.length} 集`}
-                </Button>
-              )}
-              {!singleDraft && <Button disabled={busy} aria-expanded={showContinue} onClick={() => setShowContinue(current => !current)}>
-                {showContinue ? "收起选集" : oneClick ? "选择集数" : paused ? "添加待制作集" : `生成剩余 ${drafts.length} 集`}
-              </Button>}
-            </>}
+            {canAdd && singleDraft && (
+              <Button variant="primary" icon={<Play size={14} />} disabled={busy}
+                onClick={() => offer({kind:"drafts", positions: drafts})}>一键成片</Button>
+            )}
+            {canAdd && !singleDraft && (
+              <Button variant={draft ? "primary" : "ghost"} disabled={busy} aria-expanded={showContinue}
+                onClick={() => setShowContinue(current => !current)}>
+                {showContinue ? "收起选集" : draft ? "选择集数" : `选择待制作集数 · ${drafts.length} 集`}
+              </Button>
+            )}
 
             {doneCount > 0 && (isPartial || (run.status === "complete" && drafts.length === 0)) && (
               <a className={run.status === "complete" && drafts.length === 0 ? runStyles.primaryLink : runStyles.workbenchLink}
@@ -268,9 +326,8 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
               </a>
             )}
 
-            {run.status === "review" && !run.auto && <Button disabled={busy} onClick={() => setConfirmAuto(true)}>批量通过并继续</Button>}
             {run.status === "attention" && canResume &&
-              <Button disabled={busy} onClick={() => action("resume")}>修复后继续</Button>}
+              <Button disabled={busy} onClick={() => offer({kind: "resume", status: run.status})}>修复后继续</Button>}
             <Menu label="更多项目操作" trigger={(props) => (
               <Button {...props} variant="ghost" icon={<MoreHorizontal size={15} />} aria-label="更多项目操作" disabled={busy}>
                 更多
@@ -289,7 +346,9 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
                   下载已完成
                 </MenuItem>
               )}
-              {!closed && !["requests", "review"].includes(run.status) && (
+              {run.status === "review" && !run.auto && actions.filter(a => a?.kind === "review").length > 1 &&
+                <MenuItem disabled={busy} onSelect={() => setConfirmAuto(true)}>批量通过并继续</MenuItem>}
+              {!closed && !["requests", "review", "attention"].includes(run.status) && (
                 <MenuItem disabled={busy} onSelect={() => {
                   if (run.auto) action("review");
                   else setConfirmAuto(true);
@@ -305,6 +364,19 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
             </Menu>
           </div>
         </div>
+
+        {featured && <div className={runStyles.currentAction}>
+          <div>
+            <strong>第 {featured.index + 1} 集 · {featured.kind === "review" ? "方案审核" :
+              featured.kind === "recheck" ? "等待供应商" : "待处理"}</strong>
+            <small>{featured.note}{followUp(run, featured.kind)}</small>
+          </div>
+          <div className={runStyles.headActions}>
+            {featured.kind === "review" &&
+              <a className={runStyles.workbenchLink} href={projectRoutes.planReview(featured.pid)}>查看方案</a>}
+            <Button disabled={busy} variant="primary" onClick={() => actOnEpisode(featured)}>{featured.label}</Button>
+          </div>
+        </div>}
 
         {running && (
           <div className={runStyles.runningStrip}>
@@ -336,7 +408,7 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
       {!assetsOnly && canAdd && showContinue && (
         <ContinueEpisodes key={drafts.join(",")} drafts={drafts} episodes={run.episodes} busy={busy}
           onClose={() => setShowContinue(false)}
-          paused={paused} start={addEpisodes} />
+          paused={paused} start={positions => offer({kind:"drafts", positions})} />
       )}
 
       <div className={runStyles.episodeList}>
@@ -346,17 +418,22 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
               taskStatus={episode.task_status} providerProgress={episode.provider_progress} providerWait={episode.provider_wait}
               status={episode.error ? "attention" : episode.priority ? "优先排队" : episode.stage} completed={episode.completed}
               total={episode.total} seconds={episode.timeline_seconds} shots={episode.shots} error={episodeError(episode)}>
-              {!assetsOnly && !closed && episode.plan_retry_key && episode.project_id &&
-                <Button disabled={busy} onClick={() => void perform(() =>
-                  batches.retryPlan(run.id, episode.project_id!, episode.plan_retry_key!))}>
-                  {oneClick ? "重试规划并自动成片" : "重试规划"}
-                </Button>}
-              {!assetsOnly && <AssetRecovery episode={episode} busy={busy} oneClick={oneClick}
-                retry={(pid, key) => void perform(() => batches.retryAssets(run.id, pid, key))} />}
-              {!assetsOnly && !closed && <VideoRecovery episode={episode} status={run.status} busy={busy}
-                recheck={pid => void perform(() => batches.recheck(run.id, pid),
-                  () => setStatusNotice(`第 ${i + 1} 集已查询，请查看最新状态。`))}
-                retry={(pid, key) => void perform(() => batches.retryVideo(run.id, pid, key))} />}
+              {!assetsOnly && (running || (canConfirmRequests && waitingEntries.length > 1)) &&
+                episode.stage === "requests" && episode.project_id && episode.plan_id &&
+                !episode.error && !episode.task_id && !episode.provider_wait && (
+                <Button disabled={busy} onClick={() => {
+                  setError("");
+                  setRequestScope({ index: i, pid: episode.project_id!, plan: episode.plan_id! });
+                }}>确认并生成本集成片</Button>
+              )}
+              {!assetsOnly && actions[i] && actions[i] !== featured && (
+                <div className={runStyles.scopeBar}>
+                  <small>{actions[i]!.note}{followUp(run, actions[i]!.kind)}</small>
+                  <Button disabled={busy} onClick={() => actOnEpisode(actions[i]!)}>{actions[i]!.label}</Button>
+                </div>
+              )}
+              {!assetsOnly && <AssetRecovery episode={episode} />}
+              {!assetsOnly && !closed && <VideoRecovery episode={episode} status={run.status} />}
               {!assetsOnly && episode.completion_status && (
                 <small className={runStyles.helperNote}>{completionLabels[episode.completion_status]}</small>
               )}
@@ -379,8 +456,7 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
                       <input type="checkbox" checked={!!relay[i]} disabled={busy}
                         onChange={e => setRelay({ ...relay, [i]: e.target.checked })} />承接上集采用尾帧
                     </label>}
-                    <Button variant="primary" disabled={busy} onClick={() => void perform(() =>
-                      batches.startEpisode(run.id, i, !!relay[i], !isPartial))}>
+                    <Button disabled={busy} onClick={() => offer({kind: "drafts", positions: [i], inherit: !!relay[i]})}>
                       {paused ? "加入队列" : oneClick ? "一键成片" : "开始制作"} · 第 {i + 1} 集
                     </Button>
                   </> : <small>项目已取消</small>}
@@ -395,16 +471,45 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
       </div>
     </Surface>
 
+    <Dialog open={!!confirmation} closeDisabled={busy} onClose={() => setConfirmation(undefined)}
+      title={target ? `第 ${target.index + 1} 集 · ${target.label}` :
+        confirmation?.kind === "resume" ? "确认恢复制作" : paused ? "确认加入队列" : "确认开始制作"}>
+      <div className={runStyles.dialogStack}>
+        {error && <div role="alert" className={styles.alert}>{error}</div>}
+        {stale && <div role="alert" className={styles.alert}>任务状态已变化，请返回后重新核对。</div>}
+        {target && <>
+          <p className={runStyles.dialogNote}>仅处理第 {target.index + 1} 集。{target.note}{followUp(run, target.kind)}{scopeNote}</p>
+          {target.kind === "review" && <a className={runStyles.workbenchLink} href={projectRoutes.planReview(target.pid)}>查看方案</a>}
+        </>}
+        {confirmation?.kind === "resume" && <p className={runStyles.dialogNote}>
+          恢复本项目中尚未完成的 {activeCount - doneCount} 集，沿用原审核设置，已提交的任务会先核对结果。{scopeNote}
+        </p>}
+        {confirmation?.kind === "drafts" && <p className={runStyles.dialogNote}>
+          {paused ? "仅加入队列，恢复制作后启动" : "仅启动所选分集"}（第 {confirmation.positions.map(i => i + 1).join("、")} 集）。
+          {confirmation.inherit && "承接上集尾帧。"}其他分集不受影响。{followUp(run, "plan")}
+        </p>}
+        <small className={runStyles.helperNote}>后续生成按实际用量计费。</small>
+        <div className={runStyles.dialogFooter}>
+          <Button disabled={busy} onClick={() => setConfirmation(undefined)}>返回</Button>
+          <Button variant="primary" disabled={busy || !!stale} loading={busy} onClick={confirmAction}>
+            {target ? target.kind === "review" ? "确认继续本集" : "确认重试本集"
+              : confirmation?.kind === "resume" ? "确认恢复制作" : paused ? "确认加入队列" : "确认开始制作"}
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+
     <Dialog
       open={confirmRequests}
-      title={`核对 ${pendingEntries.length} 集视频`}
+      title={singleRequest ? `核对第 ${singleRequest.index + 1} 集视频` : `核对 ${pendingEntries.length} 集视频`}
       closeDisabled={busy}
-      onClose={() => setConfirmRequests(false)}
+      onClose={() => setRequestScope(undefined)}
     >
       <div className={runStyles.dialogStack}>
         {error && <div role="alert" className={styles.alert}>{error}</div>}
         <p className={runStyles.dialogNote}>
-          以下分集将一起生成视频，按实际用量计费。
+          {singleRequest ? `仅生成第 ${singleRequest.index + 1} 集视频并合成。` : "仅生成下列分集的视频并合成。"}
+          按实际用量计费。{scopeNote}
         </p>
 
         <div className={runStyles.dialogTableWrap}>
@@ -446,17 +551,17 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
           </table>
         </div>
 
-        {missingPlanId && (
+        {invalidRequest && (
           <div className={styles.alert} role="alert">
             <AlertCircle size={14} aria-hidden />
-            <span>部分分集缺少方案快照，请关闭后刷新状态再核对。</span>
+            <span>待确认方案缺失或已变化，请关闭后刷新状态再核对。</span>
           </div>
         )}
 
         <div className={runStyles.dialogFooter}>
-          <Button disabled={busy} onClick={() => setConfirmRequests(false)}>返回</Button>
-          <Button variant="primary" disabled={busy || missingPlanId} loading={busy} onClick={() => action("confirm")}>
-            确认并生成这 {pendingEntries.length} 集视频
+          <Button disabled={busy} onClick={() => setRequestScope(undefined)}>返回</Button>
+          <Button variant="primary" disabled={busy || invalidRequest} loading={busy} onClick={() => action("confirm")}>
+            {singleRequest ? `确认生成第 ${singleRequest.index + 1} 集成片` : `确认并生成这 ${pendingEntries.length} 集视频`}
           </Button>
         </div>
       </div>
@@ -489,7 +594,7 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
 function ContinueEpisodes({ drafts, episodes, busy, paused, onClose, start }: {
   paused: boolean; drafts: number[]; episodes: EpisodeProgress[]; busy: boolean; onClose: () => void; start: (positions: number[]) => void;
 }) {
-  const [selected, setSelected] = useState(drafts);
+  const [selected, setSelected] = useState<number[]>([]);
   const allSelected = selected.length === drafts.length;
 
   return <section className={runStyles.continuePanel} aria-label="选择剩余分集">
@@ -522,10 +627,8 @@ function ContinueEpisodes({ drafts, episodes, busy, paused, onClose, start }: {
 }
 
 
-function AssetRecovery({ episode, busy, oneClick, retry }: {
-  episode: EpisodeProgress; busy: boolean; oneClick: boolean; retry: (pid: string, key: string) => void;
-}) {
-  const { project_id: pid, asset_failures: failures, asset_retry_key: key } = episode;
+function AssetRecovery({ episode }: {episode: EpisodeProgress}) {
+  const {asset_failures: failures, asset_retry_key: key} = episode;
   if (episode.stage !== "images") return null;
   if (!episode.error && ["failed", "partial_failure"].includes(episode.task_status ?? "")) {
     return <small role="status" className={runStyles.helperNote}>正在核对出图回执，已完成的参考图会保留。</small>;
@@ -540,19 +643,13 @@ function AssetRecovery({ episode, busy, oneClick, retry }: {
       </div>)}
       {key && <small className={runStyles.helperNote}>
         只补 {count} 张图，保留已完成的 {episode.completed} 张。
-        {oneClick ? "补齐后会自动生成视频并合成，按实际用量计费。" : "补齐后沿用原审核设置，按实际用量计费。"}
       </small>}
     </div>
-    {pid && key && <Button variant="primary" disabled={busy} icon={<RefreshCw size={14} />}
-      onClick={() => retry(pid, key)}>{oneClick ? "重试失败资产并继续成片" : "重试失败资产"}</Button>}
   </div>;
 }
 
-function VideoRecovery({ episode, status, busy, recheck, retry }: {
-  episode: EpisodeProgress; status: string; busy: boolean;
-  recheck: (pid: string) => void; retry: (pid: string, key: string) => void;
-}) {
-  const { project_id: pid, provider_wait: wait, video_retry_key: key } = episode;
+function VideoRecovery({ episode, status }: {episode: EpisodeProgress; status: string}) {
+  const { provider_wait: wait } = episode;
   const seconds = Math.floor(episode.provider_wait_seconds ?? 0);
   const elapsed = [
     seconds >= 3600 && `${Math.floor(seconds / 3600)} 小时`,
@@ -564,14 +661,9 @@ function VideoRecovery({ episode, status, busy, recheck, retry }: {
       {seconds > 0 && `已等待 ${elapsed}。`}
       {wait === "checking" ? "正在核对已提交的任务。" : "尚未收到明确结果。查询只核对原任务，不会重新生成。"}
     </small>
-    {wait === "unconfirmed" && pid && <Button disabled={busy} icon={<RefreshCw size={14} />}
-      onClick={() => recheck(pid)}>重新查询</Button>}
   </div>;
-  if (!episode.error || !episode.retryable_video || !pid || !key) return null;
-  if (status === "paused") return <div className={runStyles.scopeBar}><small>如需重试失败单元，请先恢复制作。</small></div>;
-  if (status !== "running" && status !== "attention") return null;
-  return <div className={runStyles.scopeBar}>
-    <small>仅重试本集失败的视频单元，按实际用量计费。</small>
-    <Button disabled={busy} icon={<RefreshCw size={14} />} onClick={() => retry(pid, key)}>重试失败单元</Button>
-  </div>;
+  if (episode.retryable_video && status === "paused") {
+    return <div className={runStyles.scopeBar}><small>如需重试失败单元，请先恢复制作。</small></div>;
+  }
+  return null;
 }

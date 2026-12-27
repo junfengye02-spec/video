@@ -174,7 +174,7 @@ def _await_image_payment(item: TaskItem, job: GenerationJob) -> None:
     item.completed_at = None
 
 
-def _is_uncharged_storyboard(item: TaskItem, job: GenerationJob | None) -> bool:
+def _matches_storyboard_job(item: TaskItem, job: GenerationJob | None) -> bool:
     return (
         item.task_type == "storyboard.plan"
         and job is not None
@@ -187,6 +187,12 @@ def _is_uncharged_storyboard(item: TaskItem, job: GenerationJob | None) -> bool:
         and (item.model is None or job.model == item.model)
         and job.provider_method == "POST"
         and job.provider_route == "/v1/chat/completions"
+    )
+
+
+def _is_uncharged_storyboard(item: TaskItem, job: GenerationJob | None) -> bool:
+    return (
+        job is not None and _matches_storyboard_job(item, job)
         and job.status in RETRYABLE_NO_CHARGE_STATUSES
     )
 
@@ -491,6 +497,40 @@ class TaskService:
             item=item, batch=batch, billing_job=job, lock=lock, strict=False,
         ) is not None
 
+    def unsubmitted_plan_retry_key(self, item: TaskItem) -> str | None:
+        """A failed quote predates both a reservation and a model submission."""
+        key = item.settlement_key
+        if (
+            item.task_type != "storyboard.plan" or item.status != "failed"
+            or item.billing_job_id or item.batch.billing_job_id or not item.retryable
+            or not 0 < item.attempt_count < 10
+            or (item.attempt_count != item.max_attempts and item.error_code != "storyboard_quote_rejected")
+            or item.input_snapshot.get("repair") or item.result_snapshot
+            or item.provider_wait_started_at or item.provider_next_poll_at or item.provider_poll_count
+            or item.claimed_by or item.lease_expires_at
+            or item.error_code not in {
+                "storyboard_gateway_unavailable",
+                "storyboard_quote_rejected",
+                "storyboard_generation_failed",  # older gateways lost the quote status
+                "provider_pricing_unavailable",
+            }
+            or len(key) != 32 or any(c not in "0123456789abcdef" for c in key)
+        ):
+            return None
+        # A task can fail between the reservation commit and the worker
+        # binding its job. Other stages have their own independent receipts.
+        blocked = self.db.scalar(select(GenerationJob.id).where(or_(
+            GenerationJob.id == key,
+            and_(
+                GenerationJob.project_id == item.batch.project_id,
+                GenerationJob.operation == "storyboard_generation",
+                GenerationJob.status.not_in(RETRYABLE_NO_CHARGE_STATUSES),
+            ),
+        )).limit(1))
+        if blocked:
+            return None
+        return hashlib.sha256(f"{item.id}:quote:{key}:{item.attempt_count}".encode()).hexdigest()
+
     def retry_owned_item(
         self,
         *,
@@ -499,6 +539,7 @@ class TaskService:
         owner_user_id: str,
         project_id: str,
         commit: bool = True,
+        unsubmitted_plan_key: str | None = None,
     ) -> TaskItem:
         batch = self.require_owned_batch(batch_id, owner_user_id, project_id)
         item = self.db.scalar(
@@ -559,6 +600,22 @@ class TaskService:
         )
         if item.attempt_count >= 10 and not fresh_generation_execution:
             raise TaskStateError("task_retry_limit", "Task item retry limit reached")
+        if unsubmitted_plan_key is not None:
+            if billing_job is not None or self.unsubmitted_plan_retry_key(item) != unsubmitted_plan_key:
+                raise TaskStateError("task_not_retryable", "Planning request changed")
+            # Admit exactly one attempt. The conditional write also fences
+            # concurrent clicks on SQLite, where FOR UPDATE is a no-op.
+            changed = self.db.execute(update(TaskItem).where(
+                TaskItem.id == item.id, TaskItem.status == "failed",
+                TaskItem.attempt_count == item.attempt_count,
+                TaskItem.max_attempts == item.max_attempts,
+                TaskItem.billing_job_id.is_(None),
+                TaskItem.settlement_key == item.settlement_key,
+                ~select(GenerationJob.id).where(GenerationJob.id == item.settlement_key).exists(),
+            ).values(max_attempts=item.attempt_count + 1).execution_options(synchronize_session=False))
+            if changed.rowcount != 1:
+                raise TaskStateError("task_not_retryable", "Planning request changed")
+            self.db.refresh(item)
         if not fresh_generation_execution and item.attempt_count >= item.max_attempts:
             item.max_attempts = item.attempt_count + 1
 
@@ -1475,6 +1532,23 @@ class TaskService:
         if item is None:
             self.db.rollback()
             return False
+        job = (
+            self._generation_job_for_item(item)
+            if item.task_type in {"storyboard.plan", RESOURCE_IMAGE_TASK_TYPE}
+            else None
+        )
+        if job is not None:
+            # A gateway failure after reservation is not a failed quote.
+            # Keep the existing provider job until reconciliation decides it.
+            self.db.refresh(job, with_for_update=True)
+            if _matches_storyboard_job(item, job) and job.status in ACTIVE_BILLING_JOB_STATUSES:
+                if job.status in {"payment_required_quote", "payment_required"}:
+                    return self.pause_claim_for_payment(
+                        item_id, worker_id, attempt_count, billing_job_id=job.id,
+                    )
+                return self.pause_claim_for_provider(
+                    item_id, worker_id, attempt_count, billing_job_id=job.id, next_poll_at=_now(),
+                )
         item.error_code = error_code
         item.error_message = error_message
         item.retryable = retryable and item.attempt_count < 10
@@ -1482,14 +1556,9 @@ class TaskService:
             item.result_snapshot = result
         item.claimed_by = None
         item.lease_expires_at = None
-        job = (
-            self._generation_job_for_item(item)
-            if item.task_type in {"storyboard.plan", RESOURCE_IMAGE_TASK_TYPE}
-            else None
-        )
-        if job is not None and item.task_type == RESOURCE_IMAGE_TASK_TYPE:
-            # Serialize with reconciliation before parking a pending image.
-            self.db.refresh(job, with_for_update=True)
+        if (item.task_type == "storyboard.plan" and error_code == "storyboard_gateway_unavailable"
+                and (job is not None or item.billing_job_id)):
+            item.retryable = False
         if job is not None and _is_uncharged_image(item, job):
             _fail_uncharged_image(item, job)
             message = "Image generation failed"
@@ -1534,6 +1603,10 @@ class TaskService:
             message = "Task item scheduled for retry"
         else:
             item.status = "failed"
+            if (item.task_type == "storyboard.plan" and error_code == "storyboard_quote_rejected"
+                    and job is None and item.billing_job_id is None):
+                # A user may retry once after restoring access or pricing.
+                item.retryable = item.attempt_count < 10
             item.next_attempt_at = None
             item.completed_at = _now()
             message = "Task item failed"

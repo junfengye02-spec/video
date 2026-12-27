@@ -84,7 +84,7 @@ function TreePanel({open, id, className, children}: {
 }
 
 const primary: Record<string,string> = {
-  requests:"核对视频", review:"审核方案", paused:"继续制作", running:"查看进度",
+  requests:"核对视频", review:"审核并继续", paused:"继续制作", running:"查看进度",
   draft:"展开项目", attention:"处理异常", partial:"继续制作", complete:"查看成片",
 };
 export function ScriptProjectRow(props: {
@@ -105,7 +105,7 @@ export function ScriptProjectRow(props: {
   const selectedCount = props.selectedCount || episodeCount;
   const percent = clampPercent(completedCount, selectedCount);
   const [quick, setQuick] = useState(false);
-  const action = status === "partial" ? "生成剩余 " + (episodeCount-completedCount) + " 集" : primary[status];
+  const action = status === "partial" ? "选择待制作集" : primary[status];
 
   return (
     <section

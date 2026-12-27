@@ -17,6 +17,8 @@ export interface EpisodeProgress {
   retryable_video?: boolean;
   video_retry_key?: string;
   plan_retry_key?: string;
+  review_approved?: boolean;
+  review_token?: string;
   asset_retry_key?: string;
   asset_failures?: {label: string; reason: string; retryable: boolean}[];
   provider_progress?: { position: number; progress: number }[];
@@ -37,6 +39,9 @@ export interface Run extends Omit<RunSummary, "title"> {
   episodes: EpisodeProgress[]; budget_units: number | null; spent_units: number;
   held_units: number; auto: boolean; review_requests?: boolean; video_model: string;
 }
+export type EpisodeState = Pick<Run, "id" | "status" | "auto" | "video_model" | "review_requests"> & {
+  position: number; episode: EpisodeProgress;
+};
 export const labels: Record<string, string> = {
   partial: "待续制", draft: "待制作", queued: "待启动", planning: "规划分镜与资产", review: "待审核", images: "准备参考图",
   preview: "组合镜头", requests: "待确认视频", videos: "生成视频", compose: "检查素材", rendering: "合成中",
@@ -59,6 +64,15 @@ export const batches = {
   recheck: (id: string, project: string) =>
     httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/recheck",
       { method: "POST" }),
+  progress: (project: string, signal?: AbortSignal) =>
+    httpClient.json<EpisodeState | null>("/api/projects/" + encodeURIComponent(project) + "/episode-progress",
+      { method: "GET", signal }),
+  continueReview: (id: string, project: string, token: string) =>
+    httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/continue-review",
+      { method: "POST", body: { review_token: token } }),
+  confirmEpisode: (id: string, project: string, plan: string) =>
+    httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/confirm-video",
+      { method: "POST", body: { plan_id: plan } }),
   retryAssets: (id: string, project: string, key: string) =>
     httpClient.json<Run>(root + "/" + encodeURIComponent(id) + "/episodes/" + encodeURIComponent(project) + "/retry-assets",
       { method: "POST", body: { retry_key: key } }),

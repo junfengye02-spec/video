@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, Outlet, useLocation, useParams } from "react-router-dom";
 import { DomainErrorBoundary } from "../../components/feedback/DomainErrorBoundary";
 import { AppShell } from "../../components/shell/AppShell";
+import { WorkbenchEpisode } from "../../features/episodes/WorkbenchEpisode";
 import { AccountShellAction } from "../../features/account/AccountShellAction";
 import { BillingShellAction } from "../../features/billing/BillingShellAction";
 import { getStrings } from "../../i18n";
@@ -30,10 +31,10 @@ type ProjectLoadState = {
 export function ProjectLayout() {
   const { projectId } = useParams();
   const location = useLocation();
-  const { openLocalProject, snapshot } = useWorkbench();
+  const { openLocalProject, snapshot, busy, readOnly } = useWorkbench();
   const requestGenerationRef = useRef(0);
   const requestedProjectId = projectId ?? null;
-  const { confirmNavigation, onDirtyChange } = useDirtyNavigation(
+  const { confirmNavigation, onDirtyChange, dirty } = useDirtyNavigation(
     requestedProjectId,
     zh.storyboardPage.discardChangesConfirm,
   );
@@ -118,6 +119,11 @@ export function ProjectLayout() {
       <WorkbenchErrorSurface />
       <LocalBackupStatusSurface />
       <DomainErrorBoundary resetKeys={[projectId, location.pathname]}>
+        {activeSnapshot && !readOnly && <WorkbenchEpisode
+          key={activeSnapshot.project.id + ":" + creativeWorkflowFor(activeSnapshot).phase}
+          projectId={activeSnapshot.project.id}
+          disabled={dirty || Object.values(busy).some(Boolean)}
+        />}
         {content}
       </DomainErrorBoundary>
     </AppShell>

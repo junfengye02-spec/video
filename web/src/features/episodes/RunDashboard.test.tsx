@@ -1,5 +1,5 @@
 import { httpClient } from "../../platform/http/HttpClient";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Run } from "./episodeBatch";
 import { RunDashboard } from "./RunDashboard";
@@ -109,12 +109,15 @@ it.each(["running", "paused", "attention"])("only retries a confirmed failure fo
   fireEvent.click(screen.getByRole("button", {name:/夜车/}));
   if (status === "paused") {
     expect(screen.getByText(/先恢复制作/)).toBeVisible();
-    expect(screen.queryByText("重试失败单元")).toBeNull();
+    expect(screen.queryByText("重试失败单元并继续成片")).toBeNull();
     return;
   }
-  const button = screen.getByRole("button", {name:"重试失败单元"});
+  const button = screen.getByRole("button", {name:"重试失败单元并继续成片"});
   fireEvent.click(button);
-  fireEvent.click(button);
+  expect(control).not.toHaveBeenCalled();
+  const retry = screen.getByRole("button", {name:"确认重试本集"});
+  fireEvent.click(retry);
+  fireEvent.click(retry);
   expect(control).toHaveBeenCalledTimes(1);
   expect(control).toHaveBeenCalledWith("/api/episode-runs/r/episodes/pid/retry-video", {method:"POST",body:{retry_key:"key-1"}});
   await screen.findByText("等待供应商");
@@ -125,7 +128,7 @@ it("does not offer video retry for a non-retryable failure", () => {
   initial.status = "attention";
   render(<RunDashboard id={initial.id} initial={initial} />);
   fireEvent.click(screen.getByRole("button", {name:/夜车/}));
-  expect(screen.queryByText("重试失败单元")).toBeNull();
+  expect(screen.queryByText("重试失败单元并继续成片")).toBeNull();
 });
 
 it.each([
@@ -137,7 +140,7 @@ it.each([
   initial.status = "attention";
   render(<RunDashboard id={initial.id} initial={initial} />);
   fireEvent.click(screen.getByRole("button", {name:/夜车/}));
-  expect(screen.queryByRole("button", {name:"重试失败单元"})).toBeNull();
+  expect(screen.queryByRole("button", {name:"重试失败单元并继续成片"})).toBeNull();
 });
 
 it("leaves an unconfirmed episode available for manual lookup after an error", async () => {
@@ -163,7 +166,13 @@ it.each(["running", "attention"])("starts only the 49 remaining episodes while t
   const send = vi.spyOn(httpClient, "json").mockResolvedValue(initial);
   render(<RunDashboard id="r" initial={initial} />);
   expect(screen.getByText(/已完成 0 \/ 1 集.*待制作 49 集/)).toBeVisible();
-  fireEvent.click(screen.getByRole("button", {name: "一键成片 · 剩余 49 集"}));
+  expect(screen.queryByText("一键成片 · 剩余 49 集")).toBeNull();
+  fireEvent.click(screen.getByRole("button", {name: "选择待制作集数 · 49 集"}));
+  expect(screen.getByText(/已选 0 \/ 49/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", {name: "全选"}));
+  fireEvent.click(screen.getByRole("button", {name: "开始生成这 49 集"}));
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", {name: "确认开始制作"}));
   expect(send).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledWith("/api/episode-runs/r/episodes/start?append=true", {method:"POST", body:{positions}});
   await screen.findByText(/已加入 49 集/);
@@ -179,11 +188,13 @@ it("offers single-episode start and keeps director recovery separate from starti
   expect(screen.getByText("一键成片 · 第 2 集")).toBeVisible();
   fireEvent.click(screen.getByRole("button",{name:/夜车/}));
   expect(screen.queryByText(/进入工作台|修复后继续/)).toBeNull();
-  fireEvent.click(screen.getByRole("button",{name:"重试规划并自动成片"}));
+  fireEvent.click(screen.getByRole("button",{name:"重试规划并继续成片"}));
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button",{name:"确认重试本集"}));
   expect(send).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledWith("/api/episode-runs/r/episodes/pid/retry-plan",
     {method:"POST",body:{retry_key:"original"}});
-  await screen.findByText("重试规划并自动成片");
+  await screen.findByText("重试规划并继续成片");
 });
 
 it("names the missing prop and only retries the affected asset batch", async () => {
@@ -203,6 +214,8 @@ it("names the missing prop and only retries the affected asset batch", async () 
   expect(screen.queryByText("修复后继续")).toBeNull();
   expect(send).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", {name:"重试失败资产并继续成片"}));
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button",{name:"确认重试本集"}));
   expect(send).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledWith("/api/episode-runs/r/episodes/pid/retry-assets",
     {method:"POST",body:{retry_key:"old-key"}});
@@ -230,6 +243,8 @@ it("leaves a new single episode draft idle until its own one-click action", asyn
   expect(screen.queryByText(/选择集数|剩余 1 集|部分完成/)).toBeNull();
   expect(send).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", {name: "一键成片"}));
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", {name: "确认开始制作"}));
   expect(send).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledWith("/api/episode-runs/r/episodes/start?append=true", {method:"POST", body:{positions:[0]}});
   await screen.findByText(/已加入 1 集/);
@@ -244,4 +259,44 @@ it.each([
   render(<RunDashboard id={initial.id} initial={initial} />);
   fireEvent.click(screen.getByRole("button", {name: /夜车/}));
   expect(screen.getByText(label)).toBeVisible();
+});
+
+function withDrafts(run: Run, count = 59) {
+  for (let i = 0; i < count; i++) run.episodes.push({
+    title: "待制作" + i, stage: "draft", task_id: null, project_id: null, error: null, completed: 0, total: 0,
+  });
+  return run;
+}
+
+it("一集规划失败时在顶部确认重试该集，不会直接启动另 59 集", async () => {
+  const initial = withDrafts(videoRun({stage:"planning", task_status:"failed", error:"规划失败", plan_retry_key:"original"}));
+  initial.status = "attention";
+  const send = vi.spyOn(httpClient,"json").mockResolvedValue(videoRun({stage: "planning", task_status: "running"}));
+  render(<RunDashboard id="r" initial={initial} />);
+  expect(screen.getByRole("button", {name: /夜车/})).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByText("一键成片 · 剩余 59 集")).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"重试规划并继续成片"}));
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("仅处理第 1 集");
+  expect(dialog).toHaveTextContent("不会启动其余 59 集");
+  expect(dialog).toHaveTextContent("按实际用量计费");
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole("button",{name:"确认重试本集"}));
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledWith("/api/episode-runs/r/episodes/pid/retry-plan",
+    {method:"POST",body:{retry_key:"original"}});
+  await screen.findByText("暂停制作");
+});
+
+it.each([
+  {stage:"planning", plan_retry_key:"  ", error:"规划失败"},
+  {stage:"planning", plan_retry_key:"key", error:null},
+  {stage:"images", asset_retry_key:"key", error:"待核对", asset_failures:[{label:"车", reason:"回执未知", retryable:false}]},
+  {stage:"review", error:null, review_token:"key", task_id:"repair"},
+  {stage:"review", error:null, task_id:null},
+])("缺少安全回执或审核未结束不提供继续提交 %o", episode => {
+  const initial = videoRun(episode);
+  initial.status = "attention";
+  render(<RunDashboard id="r" initial={initial} />);
+  expect(screen.queryByRole("button",{name:/重试规划|重试失败|审核通过并继续成片|继续本集成片/})).toBeNull();
 });

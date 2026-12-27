@@ -61,6 +61,7 @@ export function useDirtyNavigation(projectId: string | null, confirmation: strin
   }, [confirmation, dirty, location.hash, location.pathname, location.search, navigate]);
 
   return {
+    dirty,
     confirmNavigation,
     onDirtyChange: setDirty,
   };

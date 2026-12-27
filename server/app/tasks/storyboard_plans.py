@@ -21,6 +21,7 @@ from server.app.projects.repository import ProjectRepository
 from server.app.provider.newapi import (
     InvalidNewApiResponse,
     NewApiCallError,
+    NewApiQuoteUnavailable,
     NewApiRateLimited,
 )
 from server.app.script_cleanup_billing import billed_cleanup
@@ -133,26 +134,27 @@ def execute_storyboard_plan(
         raise TaskWaitingProvider(
             exc.job_id or context.billing_job_id or context.settlement_key
         ) from None
-    except (
-        ProviderPricingUnstable,
-        ProviderPricingUnavailable,
-        NewApiRateLimited,
-    ) as exc:
+    except (NewApiQuoteUnavailable, NewApiRateLimited) as exc:
+        # The queue releases the worker during backoff. A normal three-attempt
+        # plan waits 5s and 15s, then stops until an explicit manual retry.
         raise RetryableTaskError(
-            "provider_pricing_unavailable",
-            "Storyboard provider pricing is temporarily unavailable",
-            retry_delay_seconds=0.5,
+            "storyboard_gateway_unavailable",
+            "导演文本服务暂时不可用，请稍后重试。",
+            retry_delay_seconds=min(60, 5 * 3 ** max(0, context.attempt_count - 1)),
+        ) from exc
+    except (ProviderPricingUnstable, ProviderPricingUnavailable, NewApiCallError) as exc:
+        # Manual recovery is offered only after checking that no provider
+        # job was reserved. Configuration errors must never loop on their own.
+        raise PermanentTaskError(
+            "storyboard_quote_rejected", "导演模型询价失败，请检查模型权限和计费配置。"
         ) from exc
     except (
         ProviderResultUnavailable,
-        NewApiCallError,
         InvalidNewApiResponse,
         ValueError,
     ) as exc:
-        raise RetryableTaskError(
-            "storyboard_generation_failed",
-            "Text model storyboard generation failed",
-            retry_delay_seconds=0.5,
+        raise PermanentTaskError(
+            "storyboard_generation_failed", "导演规划未完成，请检查模型及剧本设置。"
         ) from exc
 
     if payload.get("script_ratio"):
