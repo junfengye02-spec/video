@@ -84,7 +84,7 @@ def test_stale_and_cross_owner_release_do_not_advance(review):
     assert client.post(url, json=body).status_code == 409
     other = CurrentUser(id="f" * 32, email="other@example.org", role="user")
     app.dependency_overrides[require_user] = app.dependency_overrides[require_csrf] = lambda: other
-    assert client.get(f"/api/projects/{pid}/episode-progress").json() is None
+    assert client.get(f"/api/projects/{pid}/episode-progress").status_code == 404
     assert client.post(url, json=body).status_code == 404
 
 

@@ -162,7 +162,7 @@ from server.app.settings import (
     DEFAULT_PROJECTS_ROOT,
     PUBLIC_DISABLE_GLOBAL_LATEST,
 )
-from server.app.projects.episode_runs import configure_episode_runs
+from server.app.projects.episode_runs import configure_episode_runs, episode_progress
 from server.app.projects.request_images import bind_episode_references, preview_images
 from server.app.lianjing import assess_evidence, storyboard_versions, template_versions
 from server.app.lianjing.router import router as episode_templates_router
@@ -6724,6 +6724,14 @@ def create_app(
         if PUBLIC_DISABLE_GLOBAL_LATEST:
             raise HTTPException(status_code=404, detail="Global latest project is disabled")
         raise HTTPException(status_code=404, detail="Global latest project is disabled")
+
+    @app.get("/api/projects/{project_id}/episode-progress", dependencies=[snapshot_slot])
+    def get_episode_progress(
+        project: Annotated[ProjectRecord, Depends(_require_owned_reader)],
+        workbench: WorkbenchStore = Depends(get_store),
+        db: Session = Depends(get_db),
+    ) -> dict[str, Any] | None:
+        return episode_progress(db, workbench, project)
 
     @app.get("/api/projects/{project_id}", dependencies=[snapshot_slot])
     def get_project(

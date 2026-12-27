@@ -536,6 +536,7 @@ SURFACE_CASES = [
         {"json": {"idempotency_key": "owned-composition"}},
     ),
     ("POST", "/render/prepare", {"json": {"render_runtime": "ffmpeg"}}),
+    ("GET", "/episode-progress", {}),
     ("GET", "/events", {}),
 ]
 
@@ -1417,6 +1418,7 @@ def test_project_route_inventory_has_expected_surfaces(ownership_context):
         ("POST", "/api/projects/{project_id}/render"),
         ("POST", "/api/projects/{project_id}/composition"),
         ("POST", "/api/projects/{project_id}/render/prepare"),
+        ("GET", "/api/projects/{project_id}/episode-progress"),
         ("GET", "/api/projects/{project_id}/events"),
     }
 

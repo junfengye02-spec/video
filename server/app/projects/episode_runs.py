@@ -252,6 +252,22 @@ def _response(db, run, *, store=None, only=None):
             "budget_units": run.options.get("budget_units"), "created_at": run.created_at}
 
 
+def episode_progress(db, store, project):
+    entry = db.execute(
+        select(EpisodeRun, EpisodeItem)
+        .join(EpisodeItem, EpisodeItem.run_id == EpisodeRun.id)
+        .where(
+            EpisodeItem.project_id == project.id,
+            EpisodeRun.owner_user_id == project.owner_user_id,
+            EpisodeItem.stage.not_in(("draft", "queued")),
+        )
+    ).first()
+    if not entry:
+        return None
+    run, row = entry
+    return _response(db, run, store=store, only=row)
+
+
 def stage_run(db, owner_id, payload: RunInput, *, draft: bool, fingerprint: str):
     """Reserve script and episode IDs. A draft has no work eligible for dispatch."""
     run = EpisodeRun(id=uuid.uuid4().hex, owner_user_id=owner_id,
@@ -369,17 +385,6 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan, *, app
     @app.get("/api/episode-runs/{run_id}")
     def detail(run_id: str, current: Reader, db: Database):
         return view(db, _owned(db, current.id, run_id))
-
-    @app.get("/api/projects/{project_id}/episode-progress")
-    def episode_progress(project_id: str, current: Reader, db: Database):
-        entry = db.execute(select(EpisodeRun, EpisodeItem).join(
-            EpisodeItem, EpisodeItem.run_id == EpisodeRun.id
-        ).where(EpisodeItem.project_id == project_id, EpisodeRun.owner_user_id == current.id,
-                EpisodeItem.stage.not_in(("draft", "queued")))).first()
-        if not entry:
-            return None
-        run, row = entry
-        return _response(db, run, store=app.state.store, only=row)
 
     @app.post("/api/episode-runs/{run_id}/episodes/{project_id}/continue-review", status_code=202)
     def continue_review(run_id: str, project_id: str, payload: ReviewRelease, current: Current, db: Database):
