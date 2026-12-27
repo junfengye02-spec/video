@@ -58,6 +58,7 @@ def test_release_one_plan_preserves_other_drafts_and_second_gate(review, already
         state = client.get(path + "/episode-progress").json()
         assert state["status"] == "review"
         assert state["episode"]["review_approved"]
+        assert client.get("/api/episode-runs").json()["runs"][0]["review_approved"] is True
         token = state["episode"]["review_token"]
     released = client.post(url + "/continue-review", json={"review_token": token})
     assert released.status_code == 202, released.text

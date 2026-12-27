@@ -89,6 +89,7 @@ const primary: Record<string,string> = {
 };
 export function ScriptProjectRow(props: {
   actions?: boolean;
+  reviewApproved?: boolean;
   title: string;
   episodeCount: number;
   selectedCount?: number;
@@ -100,12 +101,13 @@ export function ScriptProjectRow(props: {
   const { title, episodeCount, completedCount, status, updatedAt, children } = props;
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
-  const statusLabel = getStatusLabel(status);
+  const approved = status === "review" && props.reviewApproved;
+  const statusLabel = approved ? "待继续" : getStatusLabel(status);
   const tone = getStatusTone(status);
   const selectedCount = props.selectedCount || episodeCount;
   const percent = clampPercent(completedCount, selectedCount);
   const [quick, setQuick] = useState(false);
-  const action = status === "partial" ? "选择待制作集" : primary[status];
+  const action = approved ? "继续制作" : status === "partial" ? "选择待制作集" : primary[status];
 
   return (
     <section

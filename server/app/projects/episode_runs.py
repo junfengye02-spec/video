@@ -352,6 +352,14 @@ def configure_episode_runs(app, worker, advance, preflight, restore_plan, *, app
             item["completed_count"] += int(row.stage == "complete")
             if row.stage != "draft":
                 item["project_ids"].append(row.project_id)
+            # Older workbenches saved approval in the workflow without changing
+            # the batch. Show that distinction without releasing any work.
+            if row.status == row.stage == "review" and item.get("review_approved", True):
+                try:
+                    workflow = app.state.store.read_artifact(row.project_id, "creative_workflow.json")
+                    item["review_approved"] = isinstance(workflow, dict) and workflow.get("phase") == "approved"
+                except (OSError, ValueError, HTTPException):
+                    item["review_approved"] = False
         return {"runs": list(runs.values())}
 
     @app.get("/api/episode-runs/{run_id}/export")

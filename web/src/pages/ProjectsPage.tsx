@@ -7,7 +7,7 @@ import {
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { projectRoutes } from "../app/routes";
-import { batches, type Run, type RunSummary } from "../features/episodes/episodeBatch";
+import { batches, waitingToContinue, type Run, type RunSummary } from "../features/episodes/episodeBatch";
 import { ModelDefaults, ProjectCollection } from "../features/episodes/ProjectTools";
 import { EpisodeTemplates } from "../features/episodes/EpisodeTemplates";
 import { ScriptProjectRow } from "../features/episodes/ProjectTree";
@@ -93,7 +93,7 @@ export function ProjectsPage({
 
   const onProgress = useCallback((data: Run) => {
     setRuns(current => current.map(item => item.id === data.id ? {
-      ...item, status: data.status, episode_count: data.episodes.length,
+      ...item, status: data.status, review_approved: waitingToContinue(data), episode_count: data.episodes.length,
       selected_count: data.episodes.filter(e => e.stage !== "draft").length,
       completed_count: data.episodes.filter(e => e.stage === "complete").length,
       project_ids: data.episodes.flatMap(e => e.project_id ? [e.project_id] : []),
@@ -401,7 +401,7 @@ export function ProjectsPage({
             </div>
             <div key={section} className={styles.scripts}>
               {visibleRuns.map(item => (
-                <ScriptProjectRow key={item.id} actions={!assets && !collection} title={item.title} status={projectStatus(item)}
+                <ScriptProjectRow key={item.id} actions={!assets && !collection} title={item.title} status={projectStatus(item)} reviewApproved={item.review_approved}
                   episodeCount={item.episode_count ?? 1} selectedCount={item.selected_count ?? item.project_ids?.length} completedCount={item.completed_count ?? 0}
                   updatedAt={formatUpdatedAt(item.updated_at ?? item.created_at)}>
                   {collection ? <ProjectCollection id={item.id} films={films}/> :

@@ -33,6 +33,7 @@ export interface EpisodeProgress {
 }
 export interface RunSummary {
   id: string; title: string; status: string; created_at: string;
+  review_approved?: boolean;
   updated_at?: string; episode_count?: number; selected_count?: number; completed_count?: number; project_ids?: string[];
 }
 export interface Run extends Omit<RunSummary, "title"> {
@@ -42,6 +43,11 @@ export interface Run extends Omit<RunSummary, "title"> {
 export type EpisodeState = Pick<Run, "id" | "status" | "auto" | "video_model" | "review_requests"> & {
   position: number; episode: EpisodeProgress;
 };
+export function waitingToContinue(run: Run) {
+  const waiting = run.episodes.filter(e => e.stage === "review");
+  return run.status === "review" && waiting.length > 0 && waiting.every(e => e.review_approved);
+}
+
 export const labels: Record<string, string> = {
   partial: "待续制", draft: "待制作", queued: "待启动", planning: "规划分镜与资产", review: "待审核", images: "准备参考图",
   preview: "组合镜头", requests: "待确认视频", videos: "生成视频", compose: "检查素材", rendering: "合成中",

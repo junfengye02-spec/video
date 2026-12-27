@@ -137,6 +137,10 @@ it.each([
   const submit = vi.spyOn(batches, "continueReview").mockResolvedValue({...data, status:"running"});
   fireEvent.click(await screen.findByText("渡口"));
   fireEvent.click(await screen.findByRole("button",{name:label}));
+  if (approved) {
+    expect(screen.getAllByText(/待继续/).length).toBeGreaterThan(0);
+    expect(screen.queryByText("待审核")).not.toBeInTheDocument();
+  }
   const dialog = screen.getByRole("dialog");
   expect(dialog).toHaveTextContent("生成视频前仍需你确认");
   expect(dialog).toHaveTextContent("不会启动其余 59 集");

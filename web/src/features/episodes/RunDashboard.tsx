@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertCircle, MoreHorizontal, Pause, Play, RefreshCw } from "lucide-react";
 import { projectRoutes } from "../../app/routes";
 import { Button, Dialog, Menu, MenuItem, Surface } from "../../shared/ui";
-import { batches, labels, errorText, type EpisodeProgress, type Run } from "./episodeBatch";
+import { batches, labels, waitingToContinue, errorText, type EpisodeProgress, type Run } from "./episodeBatch";
 import { currentAction, followUp, performCurrent, type CurrentAction } from "./currentAction";
 import { ScriptEpisodeRow } from "./ProjectTree";
 import { EpisodeAssets } from "./EpisodeAssets";
@@ -255,7 +255,7 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
           <div className={runStyles.runSummary}>
             <strong className={runStyles.runHeadline}>
               {draft ? `待制作 · 共 ${totalCount} 集` : <>
-                {isPartial ? "部分完成" : labels[run.status] ?? run.status} · 已完成 {doneCount} / {activeCount} 集{drafts.length > 0 && ` · 待制作 ${drafts.length} 集`}
+                {isPartial ? "部分完成" : waitingToContinue(run) ? "待继续" : labels[run.status] ?? run.status} · 已完成 {doneCount} / {activeCount} 集{drafts.length > 0 && ` · 待制作 ${drafts.length} 集`}
               </>}
             </strong>
             <span className={runStyles.runMeta}>
@@ -367,7 +367,7 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
 
         {featured && <div className={runStyles.currentAction}>
           <div>
-            <strong>第 {featured.index + 1} 集 · {featured.kind === "review" ? "方案审核" :
+            <strong>第 {featured.index + 1} 集 · {featured.kind === "review" ? (run.episodes[featured.index].review_approved ? "方案已通过" : "方案审核") :
               featured.kind === "recheck" ? "等待供应商" : "待处理"}</strong>
             <small>{featured.note}{followUp(run, featured.kind)}</small>
           </div>
@@ -416,7 +416,7 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
           <div key={run.id + "-" + i} ref={el => { episodeRefs.current[i] = el; }} className={runStyles.episodeAnchor}>
             <ScriptEpisodeRow number={i + 1} title={episode.title}
               taskStatus={episode.task_status} providerProgress={episode.provider_progress} providerWait={episode.provider_wait}
-              status={episode.error ? "attention" : episode.priority ? "优先排队" : episode.stage} completed={episode.completed}
+              status={episode.error ? "attention" : episode.review_approved ? "待继续" : episode.priority ? "优先排队" : episode.stage} completed={episode.completed}
               total={episode.total} seconds={episode.timeline_seconds} shots={episode.shots} error={episodeError(episode)}>
               {!assetsOnly && (running || (canConfirmRequests && waitingEntries.length > 1)) &&
                 episode.stage === "requests" && episode.project_id && episode.plan_id &&
