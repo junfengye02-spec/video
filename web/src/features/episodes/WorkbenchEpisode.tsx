@@ -3,6 +3,7 @@ import { Button, Dialog } from "../../shared/ui";
 import { batches, errorText, labels, type EpisodeState } from "./episodeBatch";
 import { currentAction, followUp, performCurrent } from "./currentAction";
 import { EpisodeRow } from "./EpisodeRow";
+import { ProviderWaitNotice } from "./ProviderWaitNotice";
 import styles from "./WorkbenchEpisode.module.css";
 import runStyles from "./EpisodeRun.module.css";
 
@@ -10,11 +11,11 @@ function nextAction(state: EpisodeState) {
   const { id, episode, position, status } = state;
   const pid = episode.project_id;
   if (!pid || ["draft", "complete", "cancelled"].includes(status)) return;
-  if (status === "paused") return {
+  if (!episode.provider_wait && status === "paused") return {
     label: "继续已选集制作", note: "恢复项目中已选的分集，不会添加待制作的分集。",
     execute: () => batches.control(id, "resume"),
   };
-  if (episode.stage === "requests" && episode.plan_id && !episode.error && !episode.task_id) {
+  if (!episode.provider_wait && episode.stage === "requests" && episode.plan_id && !episode.error && !episode.task_id) {
     const plan = episode.plan_id;
     return {
       label: "确认并生成本集成片",
@@ -54,7 +55,10 @@ export function WorkbenchEpisode({ projectId, disabled }: { projectId: string; d
           return;
         }
         setState(data);
-        if (data.status === "running" && !data.episode.error && !nextAction(data)) {
+        if (data.episode.provider_wait) {
+          // Read the existing episode only. The server owns the provider check schedule.
+          timer = setTimeout(read, data.episode.provider_wait === "checking" ? 6000 : 15000);
+        } else if (data.status === "running" && !data.episode.error && !nextAction(data)) {
           timer = setTimeout(read, 6000);
         }
       } catch {
@@ -87,6 +91,7 @@ export function WorkbenchEpisode({ projectId, disabled }: { projectId: string; d
   if (["cancelled", "complete", "draft"].includes(status) || episode.stage === "complete") return null;
   const action = nextAction(confirmation ?? state);
   const summary = status === "paused" ? "已暂停"
+    : episode.provider_wait_reason ? "上游订单待核对"
     : episode.error ? episode.error
     : episode.stage === "review" && episode.review_approved ? "方案已通过，等待继续制作"
     : labels[episode.stage] ?? episode.stage;
@@ -116,6 +121,7 @@ export function WorkbenchEpisode({ projectId, disabled }: { projectId: string; d
     <div className={styles.summary}>
       <strong>第 {position + 1} 集</strong>
       <span>{summary}</span>
+      {episode.provider_wait && <ProviderWaitNotice episode={episode} />}
       {error && <span role="alert">{error}</span>}
     </div>
     {action && <Button variant="primary" disabled={busy || disabled}

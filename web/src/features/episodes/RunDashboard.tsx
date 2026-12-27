@@ -7,6 +7,7 @@ import { currentAction, followUp, performCurrent, type CurrentAction } from "./c
 import { ScriptEpisodeRow } from "./ProjectTree";
 import { EpisodeAssets } from "./EpisodeAssets";
 import { EpisodeRow } from "./EpisodeRow";
+import { ProviderWaitNotice } from "./ProviderWaitNotice";
 import styles from "./EpisodeStudio.module.css";
 import runStyles from "./EpisodeRun.module.css";
 
@@ -74,7 +75,9 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
 
   useEffect(() => {
     if (!run || busy) return;
-    if (run.status !== "running" && !run.episodes.some(e => e.provider_wait === "checking")) return;
+    const checking = run.episodes.some(e => e.provider_wait === "checking");
+    const awaiting = run.episodes.some(e => e.provider_wait === "unconfirmed");
+    if (run.status !== "running" && !checking && !awaiting) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function refresh(runId: string) {
@@ -88,7 +91,7 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
         }
       }
     }
-    timer = setTimeout(() => void refresh(run.id), 2500);
+    timer = setTimeout(() => void refresh(run.id), checking || run.status === "running" ? 2500 : 15000);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [run, busy]);
 
@@ -159,6 +162,8 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
   }
   const actions = run.episodes.map((episode, index) => currentAction(run, episode, index));
   const featured = actions.find(a => a && a.kind !== "review") ?? actions.find(Boolean);
+  const highlightedWait = featured?.kind === "recheck" ? featured.index :
+    !featured && !closed ? run.episodes.findIndex(e => e.provider_wait) : -1;
   const canResume = !featured && run.episodes.some(e => e.error && e.stage !== "review" &&
     !e.provider_wait && !e.retryable_video && !e.plan_retry_key && !e.asset_failures?.length);
   const target = confirmation?.kind === "current" ? confirmation.target : undefined;
@@ -176,7 +181,7 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
 
   function actOnEpisode(item: CurrentAction) {
     if (item.kind === "recheck") {
-      void perform(() => performCurrent(id, item), () => setStatusNotice(`第 ${item.index + 1} 集已查询，请查看最新状态。`));
+      void perform(() => performCurrent(id, item), () => setStatusNotice(`已申请核对第 ${item.index + 1} 集的原任务。`));
     } else {
       offer({kind: "current", target: item});
     }
@@ -368,13 +373,22 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
         {featured && <div className={runStyles.currentAction}>
           <div>
             <strong>第 {featured.index + 1} 集 · {featured.kind === "review" ? (run.episodes[featured.index].review_approved ? "方案已通过" : "方案审核") :
-              featured.kind === "recheck" ? "等待供应商" : "待处理"}</strong>
-            <small>{featured.note}{followUp(run, featured.kind)}</small>
+              featured.kind === "recheck" ? "上游订单待核对" : "待处理"}</strong>
+            {featured.kind === "recheck"
+              ? <ProviderWaitNotice episode={run.episodes[featured.index]} projectHeld={run.held_units} />
+              : <small>{featured.note}{followUp(run, featured.kind)}</small>}
           </div>
           <div className={runStyles.headActions}>
             {featured.kind === "review" &&
               <a className={runStyles.workbenchLink} href={projectRoutes.planReview(featured.pid)}>查看方案</a>}
             <Button disabled={busy} variant="primary" onClick={() => actOnEpisode(featured)}>{featured.label}</Button>
+          </div>
+        </div>}
+
+        {!featured && highlightedWait >= 0 && <div className={runStyles.currentAction}>
+          <div>
+            <strong>第 {highlightedWait + 1} 集 · 上游订单核对中</strong>
+            <ProviderWaitNotice episode={run.episodes[highlightedWait]} projectHeld={run.held_units} />
           </div>
         </div>}
 
@@ -428,12 +442,15 @@ export function RunDashboard({ id, initial, onProgress, quick, assetsOnly = fals
               )}
               {!assetsOnly && actions[i] && actions[i] !== featured && (
                 <div className={runStyles.scopeBar}>
-                  <small>{actions[i]!.note}{followUp(run, actions[i]!.kind)}</small>
+                  {actions[i]!.kind !== "recheck" && <small>{actions[i]!.note}{followUp(run, actions[i]!.kind)}</small>}
                   <Button disabled={busy} onClick={() => actOnEpisode(actions[i]!)}>{actions[i]!.label}</Button>
                 </div>
               )}
               {!assetsOnly && <AssetRecovery episode={episode} />}
-              {!assetsOnly && !closed && <VideoRecovery episode={episode} status={run.status} />}
+              {!assetsOnly && !closed && highlightedWait !== i && episode.provider_wait &&
+                <ProviderWaitNotice episode={episode} projectHeld={run.held_units} />}
+              {!assetsOnly && paused && !episode.provider_wait && episode.retryable_video &&
+                <small className={runStyles.helperNote}>如需重试失败单元，请先恢复制作。</small>}
               {!assetsOnly && episode.completion_status && (
                 <small className={runStyles.helperNote}>{completionLabels[episode.completion_status]}</small>
               )}
@@ -646,24 +663,4 @@ function AssetRecovery({ episode }: {episode: EpisodeProgress}) {
       </small>}
     </div>
   </div>;
-}
-
-function VideoRecovery({ episode, status }: {episode: EpisodeProgress; status: string}) {
-  const { provider_wait: wait } = episode;
-  const seconds = Math.floor(episode.provider_wait_seconds ?? 0);
-  const elapsed = [
-    seconds >= 3600 && `${Math.floor(seconds / 3600)} 小时`,
-    seconds % 3600 >= 60 && `${Math.floor(seconds % 3600 / 60)} 分`,
-    seconds % 60 > 0 && `${seconds % 60} 秒`,
-  ].filter(Boolean).join(" ");
-  if (wait) return <div className={runStyles.scopeBar}>
-    <small role="status">
-      {seconds > 0 && `已等待 ${elapsed}。`}
-      {wait === "checking" ? "正在核对已提交的任务。" : "尚未收到明确结果。查询只核对原任务，不会重新生成。"}
-    </small>
-  </div>;
-  if (episode.retryable_video && status === "paused") {
-    return <div className={runStyles.scopeBar}><small>如需重试失败单元，请先恢复制作。</small></div>;
-  }
-  return null;
 }

@@ -14,6 +14,10 @@ export interface EpisodeProgress {
   task_status?: string | null;
   provider_wait?: "checking" | "unconfirmed";
   provider_wait_seconds?: number;
+  provider_wait_reason?: "unconfirmed" | "task_missing";
+  provider_wait_positions?: number[];
+  provider_next_check_at?: string;
+  provider_manual_review?: boolean;
   retryable_video?: boolean;
   video_retry_key?: string;
   plan_retry_key?: string;

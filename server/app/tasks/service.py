@@ -19,6 +19,7 @@ from server.app.core.config import VideoConcurrencyLimits
 from server.app.events import EventBus
 from server.app.projects.models import EpisodeItem, EpisodeRun
 from server.app.tasks.models import TaskBatch, TaskDependency, TaskItem
+from server.app.wallet.models import WalletHold
 from server.app.tasks.schemas import (
     TaskBatchResponse,
     TaskDependencyResponse,
@@ -102,6 +103,40 @@ RETRYABLE_NO_CHARGE_STATUSES = {
     "receipt_missing_no_charge",
     "failed_no_charge",
 }
+
+
+def _matches_unit_job(item: TaskItem, batch: TaskBatch, job: GenerationJob) -> bool:
+    return (
+        item.task_type == batch.task_type == GENERATION_UNIT_VIDEO_TASK_TYPE
+        and item.target_entity_type == "generation_unit"
+        and item.target_entity_id is not None
+        and item.target_entity_version is not None
+        and item.billing_job_id in (None, job.id)
+        and job.id == item.settlement_key
+        and (not item.generation_key or job.id == item.generation_key[:32])
+        and job.user_id == batch.owner_user_id
+        and job.project_id == batch.project_id
+        and job.chargeable
+        and job.capability == job.token_kind == "video"
+        and job.operation == f"generation_unit:{item.target_entity_id}:v{item.target_entity_version}"
+        and job.model == item.model
+        and (job.provider_method, job.provider_route) == ("POST", "/v1/videos")
+    )
+
+
+def _fail_unit_after_settlement(item: TaskItem, job: GenerationJob) -> None:
+    # Restore the task projection after a crash between the committed receipt
+    # and task synchronization. Only a manual retry may rotate execution keys.
+    item.billing_job_id = job.id
+    item.status = "failed"
+    item.retryable = False
+    item.error_code = job.status
+    item.error_message = "视频生成未完成，请核对原任务的结算状态。"
+    item.claimed_by = None
+    item.lease_expires_at = None
+    item.next_attempt_at = None
+    item.provider_next_poll_at = None
+    item.completed_at = _now()
 
 
 def image_settlement_key(item_id: str, settlement_key: str) -> str:
@@ -482,17 +517,6 @@ class TaskService:
         if item.batch_id != batch.id or not item.billing_job_id:
             return False
         job = self._generation_job_for_item(item)
-        # Deadline-based missing receipt/result statuses are not evidence
-        # that a provider failed to generate the original clip.
-        if not job or job.status not in {
-            "provider_pricing_unstable_no_charge",
-            "provider_quote_rate_limited_no_charge",
-            "provider_pricing_unavailable_no_charge",
-            "provider_not_submitted_no_charge",
-            "provider_rejected_no_charge",
-            "failed_no_charge",
-        }:
-            return False
         return self._rotatable_failed_generation_unit(
             item=item, batch=batch, billing_job=job, lock=lock, strict=False,
         ) is not None
@@ -593,6 +617,15 @@ class TaskService:
             raise TaskStateError(
                 "task_billing_job_invalid", "Image billing job does not match the task"
             )
+        if (
+            item.status == "failed"
+            and item.task_type == GENERATION_UNIT_VIDEO_TASK_TYPE
+            and (
+                (item.billing_job_id and billing_job is None)
+                or (billing_job and billing_job.status in ACTIVE_BILLING_JOB_STATUSES)
+            )
+        ):
+            raise TaskStateError("video_unconfirmed", "原任务尚未结清，请先核对。")
         fresh_generation_execution = self._rotate_failed_generation_unit_execution(
             item=item,
             batch=batch,
@@ -766,32 +799,39 @@ class TaskService:
             or billing_job.status not in RETRYABLE_NO_CHARGE_STATUSES
         ):
             return None
+        if lock:
+            self.db.refresh(billing_job, with_for_update=True)
+        # Legacy deadline-based terminal states are not evidence of failure.
+        # Enforce this here for both direct task and episode retries.
         if (
-            item.target_entity_type != "generation_unit"
-            or item.target_entity_id is None
-            or item.target_entity_version is None
-            or item.generation_key is None
+            not _matches_unit_job(item, batch, billing_job)
+            or not item.generation_key
             or billing_job.id != item.billing_job_id
-            or billing_job.id != item.settlement_key
-            or billing_job.user_id != batch.owner_user_id
-            or billing_job.project_id != batch.project_id
-            or not billing_job.chargeable
-            or billing_job.capability != "video"
-            or billing_job.operation
-            != (
-                f"generation_unit:{item.target_entity_id}:"
-                f"v{item.target_entity_version}"
-            )
-            or billing_job.model != item.model
-            or billing_job.provider_method != "POST"
-            or billing_job.provider_route != "/v1/videos"
             or billing_job.result_visible
+            or billing_job.result_staged
+            or billing_job.status not in {
+                "provider_pricing_unstable_no_charge", "provider_quote_rate_limited_no_charge",
+                "provider_pricing_unavailable_no_charge", "provider_not_submitted_no_charge",
+                "provider_rejected_no_charge", "failed_no_charge",
+            }
+            or (billing_job.provider_reference_id and billing_job.status != "failed_no_charge")
         ):
             if strict:
                 raise TaskStateError(
                     "generation_unit_retry_identity_invalid",
                     "Failed generation unit billing identity cannot be replaced safely",
                 )
+            return None
+
+        hold_query = select(WalletHold.status).where(
+            WalletHold.job_id == billing_job.id, WalletHold.user_id == batch.owner_user_id
+        )
+        hold_status = self.db.scalar(hold_query.with_for_update() if lock else hold_query)
+        # Some legacy jobs never had a local hold. A matching zero-cost
+        # receipt is still mandatory, and an existing hold must be released.
+        if hold_status is not None and hold_status != "released":
+            if strict:
+                raise TaskStateError("video_hold_unresolved", "原任务冻结款尚未确认释放。")
             return None
 
         if billing_job.status == "failed_no_charge":
@@ -897,7 +937,7 @@ class TaskService:
             select(TaskItem, GenerationJob)
             .join(GenerationJob, GenerationJob.id == job_id)
             .where(
-                TaskItem.task_type.in_({"storyboard.plan", RESOURCE_IMAGE_TASK_TYPE}),
+                TaskItem.task_type.in_({"storyboard.plan", RESOURCE_IMAGE_TASK_TYPE, GENERATION_UNIT_VIDEO_TASK_TYPE}),
                 TaskItem.status == "waiting_provider",
                 or_(
                     GenerationJob.status.in_(RETRYABLE_NO_CHARGE_STATUSES),
@@ -908,7 +948,9 @@ class TaskService:
             .with_for_update(of=TaskItem, skip_locked=True)
         )
         for item, job in stranded:
-            if _is_uncharged_storyboard(item, job):
+            if _matches_unit_job(item, item.batch, job) and not job.result_visible:
+                _fail_unit_after_settlement(item, job)
+            elif _is_uncharged_storyboard(item, job):
                 _fail_uncharged_storyboard(item, job)
             elif _is_uncharged_image(item, job):
                 _fail_uncharged_image(item, job)
@@ -1343,6 +1385,13 @@ class TaskService:
             self.db.rollback()
             return False
         job = self._validate_claim_billing_job(item, batch, billing_job_id)
+        if item.task_type == GENERATION_UNIT_VIDEO_TASK_TYPE:
+            self.db.refresh(job, with_for_update=True)
+            if job.status in RETRYABLE_NO_CHARGE_STATUSES and _matches_unit_job(item, batch, job):
+                _fail_unit_after_settlement(item, job)
+                self._refresh_batch_fields(batch)
+                self.db.commit()
+                return True
         if item.task_type == "storyboard.plan":
             # Reconciliation may have finished between the provider exception
             # and this worker recording its wait. Serialize with that update.
@@ -1508,7 +1557,8 @@ class TaskService:
             item.provider_next_poll_at = None
             item.completed_at = _now()
             batch_ids.add(item.batch_id)
-        batch_ids.update(self._resolve_dependencies_in_transaction())
+        if batch_ids:
+            self._resolve_dependencies_in_transaction(batch_ids)
         batches = [self.db.get(TaskBatch, batch_id) for batch_id in batch_ids]
         for batch in batches:
             if batch is not None:
@@ -1534,14 +1584,16 @@ class TaskService:
             return False
         job = (
             self._generation_job_for_item(item)
-            if item.task_type in {"storyboard.plan", RESOURCE_IMAGE_TASK_TYPE}
+            if item.task_type in {"storyboard.plan", RESOURCE_IMAGE_TASK_TYPE, GENERATION_UNIT_VIDEO_TASK_TYPE}
             else None
         )
         if job is not None:
             # A gateway failure after reservation is not a failed quote.
             # Keep the existing provider job until reconciliation decides it.
             self.db.refresh(job, with_for_update=True)
-            if _matches_storyboard_job(item, job) and job.status in ACTIVE_BILLING_JOB_STATUSES:
+            if (
+                _matches_storyboard_job(item, job) or _matches_unit_job(item, item.batch, job)
+            ) and job.status in ACTIVE_BILLING_JOB_STATUSES:
                 if job.status in {"payment_required_quote", "payment_required"}:
                     return self.pause_claim_for_payment(
                         item_id, worker_id, attempt_count, billing_job_id=job.id,
@@ -1559,7 +1611,14 @@ class TaskService:
         if (item.task_type == "storyboard.plan" and error_code == "storyboard_gateway_unavailable"
                 and (job is not None or item.billing_job_id)):
             item.retryable = False
-        if job is not None and _is_uncharged_image(item, job):
+        if (
+            job is not None
+            and job.status in RETRYABLE_NO_CHARGE_STATUSES
+            and _matches_unit_job(item, item.batch, job)
+        ):
+            _fail_unit_after_settlement(item, job)
+            message = "Video generation failed"
+        elif job is not None and _is_uncharged_image(item, job):
             _fail_uncharged_image(item, job)
             message = "Image generation failed"
         elif job is not None and _is_uncharged_storyboard(item, job):
@@ -1998,6 +2057,21 @@ class TaskService:
             item.lease_expires_at = None
             item.next_attempt_at = None
             job = self._generation_job_for_item(item)
+            if item.task_type == GENERATION_UNIT_VIDEO_TASK_TYPE and (
+                job is not None or item.billing_job_id
+            ):
+                if job is None or not _matches_unit_job(item, item.batch, job):
+                    item.status = "failed"
+                    item.retryable = False
+                    item.error_code = "task_billing_job_invalid"
+                    item.error_message = "原视频账单无法匹配，需核对后处理。"
+                    item.completed_at = now
+                    batch_ids.add(item.batch_id)
+                    continue
+                if job.status in RETRYABLE_NO_CHARGE_STATUSES:
+                    _fail_unit_after_settlement(item, job)
+                    batch_ids.add(item.batch_id)
+                    continue
             if job is not None and item.task_type == RESOURCE_IMAGE_TASK_TYPE:
                 self.db.refresh(job, with_for_update=True)
                 if _is_uncharged_image(item, job):
@@ -2057,16 +2131,13 @@ class TaskService:
             batch_ids.add(item.batch_id)
         return expired, batch_ids
 
-    def _resolve_dependencies_in_transaction(self) -> set[str]:
+    def _resolve_dependencies_in_transaction(self, batch_ids: set[str] | None = None) -> set[str]:
         changed_batches: set[str] = set()
+        query = select(TaskItem).where(TaskItem.status == "waiting_dependency")
+        if batch_ids is not None:
+            query = query.where(TaskItem.batch_id.in_(batch_ids))
         while True:
-            waiting = list(
-                self.db.scalars(
-                    select(TaskItem)
-                    .where(TaskItem.status == "waiting_dependency")
-                    .with_for_update(skip_locked=True)
-                )
-            )
+            waiting = list(self.db.scalars(query.with_for_update(skip_locked=True)))
             statuses = self._dependency_statuses([item.id for item in waiting])
             changed = False
             for item in waiting:

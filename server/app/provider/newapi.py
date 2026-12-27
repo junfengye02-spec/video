@@ -802,6 +802,33 @@ class NewApiClient:
             raise InvalidNewApiResponse("invalid NewAPI response")
         return receipt
 
+    def get_rejected_video_request_receipt(
+        self, token_alias: str, request_id: str
+    ) -> UsageReceipt:
+        """Audit only: require a terminal zero-cost video rejection receipt."""
+        expected = _validate_request_id(request_id)
+        receipt = self._get_model(
+            "video",
+            token_alias,
+            f"/api/usage/receipt/request/{url_quote(expected, safe='')}",
+            UsageReceipt,
+            ReceiptNotFound,
+        )
+        if (
+            receipt.reference_type != "request"
+            or receipt.reference_id != expected
+            or receipt.status != "not_chargeable"
+            or receipt.quota != 0
+            or receipt.refunded_quota != 0
+            or receipt.cost_amount_micro != 0
+            or not receipt.settled_at
+            or not receipt.model
+            or not receipt.pricing_version
+            or receipt.quota_per_unit <= 0
+        ):
+            raise InvalidNewApiResponse("invalid NewAPI rejection receipt")
+        return receipt
+
     def get_video_task(
         self,
         token_alias: str,

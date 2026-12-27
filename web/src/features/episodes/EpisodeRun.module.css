@@ -745,3 +745,20 @@
   line-height: 1.6;
   color: var(--color-ink-secondary);
 }
+
+.waitNotice {
+  display: grid;
+  flex: 1 1 100%;
+  min-width: 0;
+  gap: 2px;
+  font-size: .8125rem;
+  line-height: 1.6;
+  color: var(--color-ink-secondary);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.waitNotice strong {
+  color: var(--color-ink);
+  font-weight: 600;
+}

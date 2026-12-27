@@ -1034,7 +1034,7 @@ def test_retired_alias_retries_then_leaves_durable_operator_reconciliation(
     assert "text-retired" not in operator.last_error
 
 
-def test_reference_and_result_deadlines_release_without_charge(
+def test_video_lookup_deadlines_alone_never_release_holds(
     billing_context, monkeypatch
 ):
     db, service, store, user_id, project_id = billing_context
@@ -1049,9 +1049,8 @@ def test_reference_and_result_deadlines_release_without_charge(
         settings=SETTINGS,
         media_store=store,
     )
-    assert db.get(GenerationJob, missing_reference.id).status == (
-        "provider_reference_missing_no_charge"
-    )
+    assert db.get(GenerationJob, missing_reference.id).status == "reference_recovery_pending"
+    assert db.scalar(select(WalletHold.status).where(WalletHold.job_id == missing_reference.id)) == "active"
 
     result_child = reserve(service, user_id, project_id)
     task_id = f"task_{uuid.uuid4().hex}"
@@ -1067,10 +1066,11 @@ def test_reference_and_result_deadlines_release_without_charge(
         settings=SETTINGS,
         media_store=store,
     )
-    assert db.get(GenerationJob, result_child.id).status == "provider_result_missing_no_charge"
+    assert db.get(GenerationJob, result_child.id).status == "receipt_pending"
+    assert db.scalar(select(WalletHold.status).where(WalletHold.job_id == result_child.id)) == "active"
 
 
-def test_malformed_quote_status_stops_at_reference_deadline(billing_context):
+def test_failed_video_quote_with_task_id_requires_a_receipt_even_after_deadline(billing_context):
     db, service, store, user_id, project_id = billing_context
     child = reserve(service, user_id, project_id)
     client = fake_client()
@@ -1084,6 +1084,7 @@ def test_malformed_quote_status_stops_at_reference_deadline(billing_context):
         consumed_at=int(NOW.timestamp()),
         updated_at=int(NOW.timestamp()),
     )
+    client.get_task_receipt.side_effect = ReceiptNotFound("not settled")
 
     reconcile_due_jobs(
         db,
@@ -1094,9 +1095,10 @@ def test_malformed_quote_status_stops_at_reference_deadline(billing_context):
         media_store=store,
     )
 
-    assert db.get(GenerationJob, child.id).status == (
-        "provider_reference_missing_no_charge"
-    )
+    assert db.get(GenerationJob, child.id).status == "receipt_pending"
+    assert db.scalar(select(WalletHold.status).where(WalletHold.job_id == child.id)) == "active"
+    client.get_task_receipt.assert_called_once()
+    client.get_video_task.assert_not_called()
 
 
 def test_invalid_receipt_identity_stops_at_receipt_deadline(billing_context):

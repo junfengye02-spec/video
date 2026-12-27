@@ -80,3 +80,28 @@ it("shows no paid action without a safe retry or approval token", async () => {
   await screen.findByText("等待回执");
   expect(screen.queryByText(/重试|继续成片/)).toBeNull();
 });
+
+it.each(["attention", "paused"])("待确认时仅查询原任务，不会生成或恢复整个项目（%s）", async status => {
+  const state: EpisodeState = {...review, status, episode: {
+    ...review.episode, stage:"videos", total:3, completed:1, task_id:"task",
+    provider_wait:"unconfirmed", provider_wait_reason:"task_missing", provider_wait_positions:[1],
+    provider_wait_seconds:965, provider_manual_review:true, provider_next_check_at:"2099-06-01T00:45:12Z",
+    error:"上游异常", retryable_video:true, video_retry_key:"stale",
+  }};
+  vi.spyOn(batches,"progress").mockResolvedValue(state);
+  const recheck = vi.spyOn(batches,"recheck").mockResolvedValue({...sent, episodes:[state.episode]});
+  const resume = vi.spyOn(batches,"control");
+  const retry = vi.spyOn(batches,"retryVideo");
+  render(<WorkbenchEpisode projectId="e/first" disabled={false}/>);
+  const query = await screen.findByRole("button",{name:"重新查询"});
+  expect(screen.getByText(/视频单元 2/)).toBeVisible();
+  expect(screen.getByText(/暂未查到上游订单/)).toHaveTextContent("已等待 16 分 5 秒");
+  expect(screen.getByText(/冻结金额以钱包为准/)).toHaveTextContent(/不会重新生成/);
+  expect(screen.getByText(/联系管理员人工核对/)).toBeVisible();
+  expect(screen.queryByText(/重试失败单元|继续已选集制作/)).toBeNull();
+  expect(recheck).not.toHaveBeenCalled();
+  fireEvent.click(query);
+  await waitFor(() => expect(recheck).toHaveBeenCalledWith("run/one","e/first"));
+  expect(resume).not.toHaveBeenCalled();
+  expect(retry).not.toHaveBeenCalled();
+});

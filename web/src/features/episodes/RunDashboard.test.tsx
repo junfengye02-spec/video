@@ -300,3 +300,48 @@ it.each([
   render(<RunDashboard id="r" initial={initial} />);
   expect(screen.queryByRole("button",{name:/重试规划|重试失败|审核通过并继续成片|继续本集成片/})).toBeNull();
 });
+
+it("明确显示等待的单元、项目冻结金额、自动查询时间及人工核对建议", async () => {
+  const next = "2099-01-01T01:35:40+00:00";
+  const initial = videoRun({
+    completed: 1, total: 3, provider_wait: "unconfirmed", provider_wait_reason: "task_missing",
+    provider_wait_positions: [1], provider_wait_seconds: 1201, provider_next_check_at: next,
+    provider_manual_review: true, retryable_video: true, video_retry_key: "old", error: "未知",
+  });
+  initial.status = "attention";
+  initial.held_units = 3200000;
+  const send = vi.spyOn(httpClient, "json").mockResolvedValue(videoRun({
+    provider_wait: "checking", provider_wait_reason: "task_missing", provider_wait_positions: [1],
+  }));
+  render(<RunDashboard id="r" initial={initial} />);
+  expect(screen.getByText(/视频单元 2/)).toBeVisible();
+  expect(screen.getByText(/暂未查到上游订单/)).toHaveTextContent("已等待 20 分 1 秒");
+  expect(screen.getByText(/本项目共冻结/)).toHaveTextContent(/3\.20.*待核对.*不会重新生成/);
+  expect(screen.getByText(/下次自动查询/).querySelector("time")).toHaveAttribute("datetime", next);
+  expect(screen.getByText(/联系管理员人工核对/)).toBeVisible();
+  expect(screen.queryByText(/重试失败单元|修复后继续/)).toBeNull();
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", {name:"重新查询"}));
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledWith("/api/episode-runs/r/episodes/pid/recheck", {method:"POST"});
+  await screen.findByText(/正在查询原任务/);
+  expect(screen.queryByText(/重试失败单元|重新查询|下次自动查询/)).toBeNull();
+});
+
+it("核对期间显示多个单元，隐藏过期的预约时间，避免误报新提交", () => {
+  const initial = videoRun({total:4, provider_wait:"checking", provider_wait_reason:"unconfirmed",
+    provider_wait_positions:[0,2], provider_next_check_at:"2099-01-01T03:20:00Z",
+    provider_manual_review:false, retryable_video:true, video_retry_key:"stale",
+  });
+  render(<RunDashboard id="r" initial={initial} />);
+  expect(screen.getByText(/视频单元 1、3/)).toBeVisible();
+  expect(screen.queryByText(/下次自动查询|联系管理员|重新查询|重试失败单元/)).toBeNull();
+});
+
+it("普通供应商进度不出现异常提示、冻结金额或查询入口", () => {
+  const initial = videoRun({provider_progress:[{position:0, progress:42}]});
+  initial.held_units = 1000000;
+  render(<RunDashboard id="r" initial={initial}/>);
+  expect(screen.getByText("供应商 42%")).toBeVisible();
+  expect(screen.queryByText(/上游订单|冻结|人工核对|重新查询/)).toBeNull();
+});

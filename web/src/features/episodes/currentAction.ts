@@ -17,14 +17,14 @@ export function currentAction(
   index: number,
 ): CurrentAction | undefined {
   const {project_id: pid, stage} = episode;
-  if (!pid || !(["review", "running", "attention"].includes(run.status)
-    || (run.status === "requests" && stage === "review"))) return;
+  if (!pid || ["complete", "cancelled", "draft"].includes(run.status)) return;
   if (episode.provider_wait) {
-    if (episode.provider_wait === "unconfirmed") return {
-      kind: "recheck", index, pid, token: "", label: "重新查询", note: "结果尚未确认，仅查询原任务。",
+    if (stage === "videos" && episode.provider_wait === "unconfirmed") return {
+      kind: "recheck", index, pid, token: "", label: "重新查询", note: "仅查询原任务，不会重新生成。",
     };
     return;
   }
+  if (!["review", "running", "attention", "requests"].includes(run.status)) return;
   if (stage === "review" && !episode.task_id && episode.review_token?.trim() &&
       (!episode.error || episode.review_approved)) return {
     kind: "review", index, pid, token: episode.review_token,
